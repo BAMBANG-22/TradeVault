@@ -5112,7 +5112,7 @@ app.post('/api/agent-desk/chat', async (req, res) => {
       revisionTriggered: false,
       activeProviders: [],
       totalLatencyMs: 0,
-      error: 'Terjadi gangguan pada ruang rapat Multi-Agent AI. Silakan coba lagi.',
+      error: 'Maaf, saat ini saya belum bisa memberikan jawaban yang Anda mau. Coba tanyakan lagi beberapa saat lagi ya.',
     });
   }
 });

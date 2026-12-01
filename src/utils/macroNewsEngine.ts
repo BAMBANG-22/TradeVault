@@ -72,6 +72,8 @@ export interface PreNewsSystemState {
   dominantBias: MacroBiasDirection;
   thesisId: string;
   thesisEn: string;
+  reasonsId?: string[];
+  reasonsEn?: string[];
   reconstructedWithoutPreCapture?: boolean;
 }
 
@@ -341,6 +343,8 @@ export interface PreNewsScenarioMatrix {
   oilChannelDominance: 'INFLATION_CHANNEL_SELL_GOLD' | 'SAFE_HAVEN_BUY_GOLD' | 'NEUTRAL';
   buyArguments: PillarArgumentItem[];
   sellArguments: PillarArgumentItem[];
+  biasSummaryReasonsId?: string[];
+  biasSummaryReasonsEn?: string[];
   finalTakeId: string;
   finalTakeEn: string;
   actionPlanId: string;
@@ -831,7 +835,7 @@ export function isRelevantUsdMacroEvent(rawEvent: {
   const title = (rawEvent.title || '').toUpperCase();
 
   const coreKeywordMatch =
-    /\b(CPI|PPI|PCE|NFP|NON-FARM|UNEMPLOYMENT|EARNINGS|JOLTS|ADP|CLAIMS|JOBLESS|CHALLENGER|ISM|PMI|PRICES|GDP|FOMC|FEDERAL FUNDS|POWELL|RETAIL SALES)\b/i.test(
+    /\b(CPI|PPI|PCE|NFP|NON-FARM|UNEMPLOYMENT|EARNINGS|JOLTS|ADP|CLAIMS|JOBLESS|CHALLENGER|ISM|PMI|PRICES|GDP|FOMC|FEDERAL FUNDS|POWELL|RETAIL SALES|CONSUMER CONFIDENCE|UOM|DURABLE GOODS)\b/i.test(
       title
     );
 
@@ -1049,6 +1053,12 @@ export function evaluateEventSurpriseScale(ev: MacroCalendarEvent): number {
 
   const denom = Math.max(Math.abs(reference), 0.25);
   const relRatio = diff / denom;
+  if (Math.abs(reference) >= 15) {
+    if (relRatio >= 0.08) return 1.75;
+    if (relRatio >= 0.04) return 1.35;
+    if (relRatio >= 0.015) return 1.1;
+    return 0.85;
+  }
   if (relRatio >= 0.35 || diff >= 0.4) return 1.75;
   if (relRatio >= 0.18 || diff >= 0.2) return 1.35;
   if (relRatio >= 0.08 || diff >= 0.1) return 1.1;
@@ -2138,19 +2148,21 @@ export function isFedSpeechEvent(title: string): boolean {
 }
 
 /**
- * Strictly determines whether a USD calendar event is a Primary High-Impact Quantitative Target:
- * ONLY High-impact (Red Folder) quantitative releases:
- * - CPI, Core CPI, PPI, Core PPI
+ * Strictly determines whether a USD calendar event is a Primary Market-Moving Target:
+ * Includes Tier-1 High-Impact quantitative releases AND key market-moving USD Medium-impact catalysts:
+ * - CPI, Core CPI, PPI, Core PPI, PCE, Core PCE
  * - NFP (Non-Farm Employment Change), Unemployment Rate, Average Hourly Earnings
  * - FOMC Rate Decision / Federal Funds Rate / FOMC Statement / Economic Projections / Dot Plot
- * - PCE, Core PCE
- * - GDP (Advance, Prelim, Final, GDP Price Index)
- * - Retail Sales, Core Retail Sales
- * - ISM Manufacturing PMI, ISM Services PMI
+ * - GDP (Advance, Prelim, Final, GDP Price Index), Retail Sales, Core Retail Sales
+ * - Key Market-Moving Activity/Labor/Sentiment Catalysts (High or Medium):
+ *   ISM Manufacturing/Services PMI & Prices, JOLTS Job Openings, ADP Non-Farm,
+ *   Unemployment/Initial Jobless Claims, Flash Manufacturing/Services PMI (S&P Global),
+ *   CB Consumer Confidence, UoM Consumer Sentiment / Inflation Expectations, Durable Goods
  *
  * Strictly EXCLUDES:
  * - Fed Speeches (FOMC Member Speaks, Fed Chair Speaks, Testifies)
- * - Medium / Secondary indicators (Initial Jobless Claims, Unemployment Claims, ADP, JOLTS, Challenger, UoM, Consumer Confidence, ISM Prices)
+ * - Minor / low-impact Medium noise (Continuing Claims, Challenger, Empire State, Philly Fed,
+ *   Treasury Auctions, Trade Balance, Home Sales, Inventories, Consumer Credit) unless tagged High
  */
 export function isPrimaryHighImpactEvent(ev: {
   title?: string;
@@ -2158,50 +2170,57 @@ export function isPrimaryHighImpactEvent(ev: {
   country?: string;
   eventCategory?: 'PRIMARY_HIGH_IMPACT' | 'SUPPORTING_REFERENCE';
 }): boolean {
-  if (ev.eventCategory === 'SUPPORTING_REFERENCE') return false;
+  const country = (ev.country || 'USD').toUpperCase().trim();
+  if (country !== 'USD') return false;
+
   const title = (ev.title || '').toUpperCase().trim();
   const impact = (ev.impact || 'High').trim();
 
-  // 1. Never allow Fed speeches as primary target
+  // 1. Never allow Fed speeches as quantitative primary target
   if (isFedSpeechEvent(title)) {
     return false;
   }
 
-  // 2. Never allow Medium/Secondary supporting reference indicators as primary target
+  // 2. Always exclude noisy sub-tier regional/auction/secondary items unless ForexFactory flags them High
   if (
-    title.includes('CLAIMS') ||
-    title.includes('JOBLESS') ||
-    title.includes('ADP') ||
-    title.includes('JOLTS') ||
+    title.includes('CONTINUING') ||
     title.includes('CHALLENGER') ||
-    title.includes('UOM') ||
-    title.includes('CONSUMER CONFIDENCE') ||
     title.includes('EMPIRE STATE') ||
     title.includes('PHILLY FED') ||
-    title.includes('ISM MANUFACTURING PRICES') ||
-    title.includes('ISM SERVICES PRICES') ||
-    title.includes('FLASH MANUFACTURING PMI') ||
-    title.includes('FLASH SERVICES PMI')
+    title.includes('RICHMOND') ||
+    title.includes('CHICAGO PMI') ||
+    title.includes('BOND AUCTION') ||
+    title.includes('BILL AUCTION') ||
+    title.includes('EXISTING HOME') ||
+    title.includes('NEW HOME') ||
+    title.includes('PENDING HOME') ||
+    title.includes('BUILDING PERMITS') ||
+    title.includes('HOUSING STARTS') ||
+    title.includes('CRUDE OIL INVENTORIES') ||
+    title.includes('NATURAL GAS') ||
+    title.includes('CONSUMER CREDIT') ||
+    title.includes('WHOLESALE') ||
+    title.includes('FACTORY ORDERS')
   ) {
     return false;
   }
 
-  // 3. Must match one of the core Tier-1 quantitative volatility targets
+  // 3. Key Market-Moving USD Quantitative Catalysts (High or Medium impact)
   const isTier1Quantitative =
-    /\b(CPI|PPI|PCE|NFP|NON-FARM|UNEMPLOYMENT RATE|AVERAGE HOURLY EARNINGS|FOMC RATE|FOMC STATEMENT|FOMC ECONOMIC PROJECTIONS|FEDERAL FUNDS RATE|DOT PLOT|RATE DECISION|GDP|RETAIL SALES|ISM MANUFACTURING PMI|ISM SERVICES PMI)\b/i.test(
+    /\b(CPI|PPI|PCE|NFP|NON-FARM|UNEMPLOYMENT RATE|AVERAGE HOURLY EARNINGS|FOMC RATE|FOMC STATEMENT|FOMC ECONOMIC PROJECTIONS|FEDERAL FUNDS RATE|DOT PLOT|RATE DECISION|GDP|RETAIL SALES|ISM MANUFACTURING PMI|ISM SERVICES PMI|ISM MANUFACTURING PRICES|ISM SERVICES PRICES|JOLTS|ADP)\b/i.test(
       title
     );
 
-  if (!isTier1Quantitative) {
+  const isKeyMarketMovingMedium =
+    /\b(UNEMPLOYMENT CLAIMS|INITIAL JOBLESS CLAIMS|INITIAL CLAIMS|JOBLESS CLAIMS|FLASH MANUFACTURING PMI|FLASH SERVICES PMI|S&P GLOBAL MANUFACTURING PMI|S&P GLOBAL SERVICES PMI|CONSUMER CONFIDENCE|UOM CONSUMER SENTIMENT|UOM INFLATION EXPECTATIONS|DURABLE GOODS)\b/i.test(
+      title
+    );
+
+  if (!isTier1Quantitative && !isKeyMarketMovingMedium) {
     return false;
   }
 
-  // Allow Average Hourly Earnings when grouped with NFP even if tagged Medium, otherwise require High
-  if (title.includes('AVERAGE HOURLY EARNINGS')) {
-    return impact === 'High' || impact === 'Medium';
-  }
-
-  return impact === 'High';
+  return impact === 'High' || impact === 'Medium';
 }
 
 /**
@@ -2978,7 +2997,11 @@ export function groupCalendarEventsBySlot(
   }
 
   return clusters.map((cluster) => {
-    const primaryEvent = cluster.find((e) => e.impact === 'High') || cluster[0];
+    const primaryEvent =
+      cluster.find((e) => e.impact === 'High' && !e.title.toUpperCase().includes('PRICES')) ||
+      cluster.find((e) => e.impact === 'High') ||
+      cluster.find((e) => !e.title.toUpperCase().includes('PRICES')) ||
+      cluster[0];
     const releaseTime = new Date(primaryEvent.date).getTime();
     const isUpcoming = Number.isFinite(releaseTime) && releaseTime > nowMs;
     const isRecentlyReleased =
@@ -3276,43 +3299,53 @@ export function computeImpliedFedWatchFromMarketQuotes(params: {
     : Number(((us2yYield || us10yYield!) + 0.12).toFixed(3));
 
   // 2. Benchmark effective rate comparison using ^IRX (13-Week T-Bill) or ZQ previous close
+  // Do NOT fabricate a fake +22bps spread if previous close is absent
   const prevImpliedRate =
     typeof zqPreviousClose === 'number' && zqPreviousClose > 85 && zqPreviousClose < 100
       ? 100 - zqPreviousClose
       : typeof irxPreviousClose === 'number' && irxPreviousClose > 0.5
       ? irxPreviousClose
-      : impliedRate - 0.22;
+      : impliedRate;
 
   // Spread in basis points (100 bps = 1.00%)
   const rateSpreadBps = (impliedRate - prevImpliedRate) * 100;
   const irxSpreadBps =
     hasValidZq && hasValidIrx ? (impliedRate - irxYield!) * 100 : rateSpreadBps;
 
-  // Combine ZQ=F implied rate spread + Treasury yield momentum into CME FedWatch 25bps step probabilities
+  // Combine ZQ=F implied rate spread + ^IRX short-end spread into realistic 25bps step probabilities.
+  // Near-zero spread (<6 bps) legitimately represents HOLD (~78–86%) rather than artificial HIKE saturation.
   let hikeRaw = 0;
   let holdRaw = 0;
   let cutRaw = 0;
 
-  if (irxSpreadBps >= 18 || (impliedRate >= 4.45 && (us10yChangePercent || 0) >= 0)) {
-    const clampedHike = Math.min(94.5, Math.max(82.4, 88.6 + Math.min(5.5, irxSpreadBps * 0.15)));
+  if (irxSpreadBps >= 18) {
+    const clampedHike = Math.min(92.0, Math.max(80.5, 81.5 + Math.min(10.0, (irxSpreadBps - 18) * 0.4)));
     hikeRaw = Number(clampedHike.toFixed(1));
-    holdRaw = Number(Math.max(4.5, 100 - hikeRaw - 1.2).toFixed(1));
+    holdRaw = Number(Math.max(6.0, 100 - hikeRaw - 1.0).toFixed(1));
     cutRaw = Number(Math.max(0, 100 - hikeRaw - holdRaw).toFixed(1));
   } else if (irxSpreadBps <= -18) {
-    const clampedCut = Math.min(92.0, Math.max(68.0, 75.0 + Math.abs(irxSpreadBps) * 0.3));
+    const clampedCut = Math.min(92.0, Math.max(80.5, 81.5 + Math.min(10.0, (Math.abs(irxSpreadBps) - 18) * 0.4)));
     cutRaw = Number(clampedCut.toFixed(1));
-    holdRaw = Number((100 - cutRaw).toFixed(1));
-    hikeRaw = 0;
-  } else {
+    holdRaw = Number(Math.max(6.0, 100 - cutRaw - 1.0).toFixed(1));
+    hikeRaw = Number(Math.max(0, 100 - cutRaw - holdRaw).toFixed(1));
+  } else if (Math.abs(irxSpreadBps) < 6) {
+    holdRaw = Number((80.0 - Math.abs(irxSpreadBps) * 1.5).toFixed(1));
+    const residual = 100 - holdRaw;
     if (irxSpreadBps >= 0) {
-      hikeRaw = Number(Math.min(89.5, Math.max(25.0, 55.0 + irxSpreadBps * 1.8)).toFixed(1));
-      holdRaw = Number(Math.max(8.5, 96.0 - hikeRaw).toFixed(1));
-      cutRaw = Number(Math.max(0, 100 - hikeRaw - holdRaw).toFixed(1));
+      hikeRaw = Number((residual * 0.68).toFixed(1));
+      cutRaw = Number((100 - holdRaw - hikeRaw).toFixed(1));
     } else {
-      cutRaw = Number(Math.min(78.0, Math.max(18.0, 35.0 + Math.abs(irxSpreadBps) * 1.6)).toFixed(1));
-      holdRaw = Number(Math.max(18.0, 95.0 - cutRaw).toFixed(1));
-      hikeRaw = Number(Math.max(0, 100 - cutRaw - holdRaw).toFixed(1));
+      cutRaw = Number((residual * 0.68).toFixed(1));
+      hikeRaw = Number((100 - holdRaw - cutRaw).toFixed(1));
     }
+  } else if (irxSpreadBps >= 6) {
+    hikeRaw = Number(Math.min(76.0, 28.0 + irxSpreadBps * 2.5).toFixed(1));
+    holdRaw = Number(Math.max(18.0, 96.0 - hikeRaw).toFixed(1));
+    cutRaw = Number(Math.max(0, 100 - hikeRaw - holdRaw).toFixed(1));
+  } else {
+    cutRaw = Number(Math.min(76.0, 28.0 + Math.abs(irxSpreadBps) * 2.5).toFixed(1));
+    holdRaw = Number(Math.max(18.0, 96.0 - cutRaw).toFixed(1));
+    hikeRaw = Number(Math.max(0, 100 - cutRaw - holdRaw).toFixed(1));
   }
 
   const targetLow = Math.floor(impliedRate * 4) * 25;
@@ -3326,7 +3359,7 @@ export function computeImpliedFedWatchFromMarketQuotes(params: {
     cutProbability: cutRaw,
     holdProbability: holdRaw,
     hikeProbability: hikeRaw,
-    hawkishShiftDetected: hikeRaw >= 50 || (us10yChangePercent || 0) > 0.4,
+    hawkishShiftDetected: hikeRaw >= 50 || irxSpreadBps >= 8 || (us10yChangePercent || 0) >= 1.0,
     sourceLabel: hasValidZq
       ? 'Sumber: Implied Fed Funds Futures (ZQ=F) Live'
       : 'Sumber: Implied Fed Funds Futures (ZQ=F / ^IRX) Live',
@@ -3414,8 +3447,9 @@ export function computeDeterministicMacroSnapshot(params: {
     workingBreakingNews.unshift(customHl);
   }
 
-  // Pick the primary event: strictly prioritize Primary High-Impact Quantitative releases
-  // (NEVER default to FOMC Member Speaks or Medium/Supporting data like Jobless Claims, ADP, JOLTS)
+  // Pick the primary event: strictly prioritize Primary Market-Moving Quantitative releases.
+  // Within 2H after a release (ACTIVE_2H window), auto-target that active Post-News release
+  // unless another Primary event starts within the next 30 minutes.
   const primaryPool = workingCalendarEvents.filter((e) => isPrimaryHighImpactEvent(e));
   const effectivePool = primaryPool.length > 0 ? primaryPool : workingCalendarEvents;
 
@@ -3433,8 +3467,34 @@ export function computeDeterministicMacroSnapshot(params: {
       (e) => Math.abs(new Date(e.date).getTime() - firstUpcomingTime) <= 15 * 60 * 1000
     );
     nearestUpcomingPrimary =
-      firstSlotCluster.find((e) => e.impact === 'High') || firstSlotCluster[0];
+      firstSlotCluster.find((e) => e.impact === 'High' && !e.title.toUpperCase().includes('PRICES')) ||
+      firstSlotCluster.find((e) => e.impact === 'High') ||
+      firstSlotCluster[0];
   }
+
+  const active2hReleasedPrimaryEvents = effectivePool
+    .filter((e) => {
+      const t = new Date(e.date).getTime();
+      return Number.isFinite(t) && t <= nowMs && nowMs - t <= POST_NEWS_ACTIVE_WINDOW_MS;
+    })
+    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+
+  let active2hReleasedPrimary: MacroCalendarEvent | undefined;
+  if (active2hReleasedPrimaryEvents.length > 0) {
+    const latestRelTime = new Date(active2hReleasedPrimaryEvents[0].date).getTime();
+    const latestSlotCluster = active2hReleasedPrimaryEvents.filter(
+      (e) => Math.abs(new Date(e.date).getTime() - latestRelTime) <= 15 * 60 * 1000
+    );
+    active2hReleasedPrimary =
+      latestSlotCluster.find((e) => e.impact === 'High' && !e.title.toUpperCase().includes('PRICES')) ||
+      latestSlotCluster.find((e) => e.impact === 'High') ||
+      latestSlotCluster[0];
+  }
+
+  const isNextUpcomingImminent = Boolean(
+    nearestUpcomingPrimary &&
+      new Date(nearestUpcomingPrimary.date).getTime() - nowMs <= 30 * 60 * 1000
+  );
 
   const sortedPrimaryEvents = [...effectivePool].sort((a, b) => {
     const aTime = new Date(a.date).getTime() || nowMs;
@@ -3453,6 +3513,7 @@ export function computeDeterministicMacroSnapshot(params: {
   const highImpactNearest = sortedPrimaryEvents.find((e) => e.impact === 'High');
   const primaryEvent: MacroCalendarEvent =
     explicitSelectedPrimary ||
+    (!isNextUpcomingImminent ? active2hReleasedPrimary : undefined) ||
     nearestUpcomingPrimary ||
     highImpactNearest ||
     sortedPrimaryEvents[0] || {
@@ -3507,10 +3568,21 @@ export function computeDeterministicMacroSnapshot(params: {
   let clusterSellCount = 0;
   let clusterMixedCount = 0;
 
+  const hasClusterActual = allClusterEvents.some(
+    (ev) => !isPlaceholderMacroValue(ev.actual) && ev.actualNum !== null
+  );
+
   for (const ev of allClusterEvents) {
     // Mode A: Focus primary weight strictly on the releasing indicator's specific pillar scaled by surprise magnitude
     // Mode B: Standard balanced weighting across FOMC policy components
-    const baseWeight = evaluationMode === 'INDIVIDUAL_RELEASE' ? 32 : ev.impact === 'High' ? 26 : 15;
+    const baseWeight =
+      evaluationMode === 'INDIVIDUAL_RELEASE'
+        ? hasClusterActual
+          ? 42
+          : 34
+        : ev.impact === 'High'
+        ? 26
+        : 18;
     const surpriseScale = evaluateEventSurpriseScale(ev);
     const weight = Math.round(baseWeight * surpriseScale);
     if (ev.eventBiasForGold === 'BUY') {
@@ -3578,8 +3650,17 @@ export function computeDeterministicMacroSnapshot(params: {
   const buyPillars = [inflationPillarBias, laborPillarBias, growthPillarBias].filter((b) => b === 'BUY').length;
   const stagflationDetected =
     inflationPillarBias === 'SELL' && (laborPillarBias === 'BUY' || growthPillarBias === 'BUY');
-  if (stagflationDetected) {
-    buyScore += 12;
+  const clusterPostSell = hasClusterActual && clusterSellCount > clusterBuyCount;
+  if (stagflationDetected && !clusterPostSell) {
+    buyScore += 8;
+    buyArguments.push({
+      pillar: 'INFLATION',
+      tag: 'KONTEKS • RISIKO STAGFLASI',
+      textId:
+        'Kombinasi Pilar Inflasi tinggi namun Pilar Kerja/Pertumbuhan melambat memberi bantalan defensif ringan BUY Gold.',
+      textEn:
+        'Sticky inflation paired with softer labor/growth adds a mild stagflation bid supporting Gold.',
+    });
   }
   const overallThreePillarsBias: MacroBiasDirection =
     sellPillars >= 2 ? 'SELL' : buyPillars >= 2 ? 'BUY' : 'MIXED';
@@ -3647,9 +3728,9 @@ export function computeDeterministicMacroSnapshot(params: {
       });
     }
   } else {
-    // Mode A (Individual Release): Add background context prioritizing newest actual releases
-    // (e.g., November data before older September/October prints) and near-term scheduled events.
-    const THIRTY_FIVE_DAYS_MS = 35 * 24 * 60 * 60 * 1000;
+    // Mode A (Individual Release): Keep background context bounded (<=21d recency, capped items & weight)
+    // so fresh primary data / actual prints cannot be drowned out by older background prints.
+    const BG_WINDOW_MS = TWENTY_ONE_DAYS_MS;
     const backgroundCandidates = workingCalendarEvents
       .filter((ev) => !allClusterEvents.some((c) => c.id === ev.id) && !isFedSpeechEvent(ev.title))
       .sort((a, b) => {
@@ -3657,8 +3738,8 @@ export function computeDeterministicMacroSnapshot(params: {
         const bMs = new Date(b.date).getTime();
         const aValid = Number.isFinite(aMs);
         const bValid = Number.isFinite(bMs);
-        const aIsRecentReleased = aValid && aMs <= nowMs && nowMs - aMs <= THIRTY_FIVE_DAYS_MS && !isPlaceholderMacroValue(a.actual);
-        const bIsRecentReleased = bValid && bMs <= nowMs && nowMs - bMs <= THIRTY_FIVE_DAYS_MS && !isPlaceholderMacroValue(b.actual);
+        const aIsRecentReleased = aValid && aMs <= nowMs && nowMs - aMs <= BG_WINDOW_MS && !isPlaceholderMacroValue(a.actual);
+        const bIsRecentReleased = bValid && bMs <= nowMs && nowMs - bMs <= BG_WINDOW_MS && !isPlaceholderMacroValue(b.actual);
         if (aIsRecentReleased !== bIsRecentReleased) return aIsRecentReleased ? -1 : 1;
         if (aIsRecentReleased && bIsRecentReleased) return bMs - aMs;
 
@@ -3671,20 +3752,29 @@ export function computeDeterministicMacroSnapshot(params: {
         return 0;
       });
 
+    let bgBuyAdded = 0;
+    let bgSellAdded = 0;
+    const maxBgPerSide = hasClusterActual ? 2 : 3;
     for (const ev of backgroundCandidates) {
+      const evMs = new Date(ev.date).getTime();
+      if (Number.isFinite(evMs) && evMs < nowMs && nowMs - evMs > TWENTY_ONE_DAYS_MS) {
+        continue;
+      }
       const isSupporting = isSupportingReferenceEvent(ev);
-      const contextWeight = isSupporting ? 6 : 8;
+      const contextWeight = hasClusterActual ? (isSupporting ? 2 : 4) : isSupporting ? 3 : 5;
       const tagPrefix = `KONTEKS LATAR BELAKANG (${ev.pillar})`;
-      if (ev.eventBiasForGold === 'BUY' && buyArguments.length < 4) {
+      if (ev.eventBiasForGold === 'BUY' && bgBuyAdded < maxBgPerSide && buyArguments.length < 4) {
         buyScore += contextWeight;
+        bgBuyAdded++;
         buyArguments.push({
           pillar: ev.pillar,
           tag: `${tagPrefix} • ${ev.title}`,
           textId: ev.biasReasonId,
           textEn: ev.biasReasonEn,
         });
-      } else if (ev.eventBiasForGold === 'SELL' && sellArguments.length < 4) {
+      } else if (ev.eventBiasForGold === 'SELL' && bgSellAdded < maxBgPerSide && sellArguments.length < 4) {
         sellScore += contextWeight;
+        bgSellAdded++;
         sellArguments.push({
           pillar: ev.pillar,
           tag: `${tagPrefix} • ${ev.title}`,
@@ -3692,7 +3782,7 @@ export function computeDeterministicMacroSnapshot(params: {
           textEn: ev.biasReasonEn,
         });
       }
-      if (buyArguments.length >= 4 && sellArguments.length >= 4) break;
+      if (bgBuyAdded >= maxBgPerSide && bgSellAdded >= maxBgPerSide) break;
     }
   }
 
@@ -3866,11 +3956,23 @@ export function computeDeterministicMacroSnapshot(params: {
       sellScore += 8;
       regimeLabelId = `Bear Flattening (${spread2s10s >= 0 ? '+' : ''}${spread2s10s.toFixed(2)}%): Tenor 2Y naik lebih cepat → Repricing suku bunga ketat (Pro-SELL Gold)`;
       regimeLabelEn = `Bear Flattening (${spread2s10s >= 0 ? '+' : ''}${spread2s10s.toFixed(2)}%): 2Y leading yields higher → Tightening repricing (SELL Gold tilt)`;
+      sellArguments.push({
+        pillar: 'INTERMARKET',
+        tag: 'KURVA 2s10s • BEAR FLATTENING',
+        textId: regimeLabelId,
+        textEn: regimeLabelEn,
+      });
     } else if (us02y.direction === 'DOWN' && us02y.change <= us10y.change) {
       effect = 'BUY';
       buyScore += 8;
       regimeLabelId = `Bull Steepening (${spread2s10s >= 0 ? '+' : ''}${spread2s10s.toFixed(2)}%): Tenor 2Y turun lebih cepat → Ekspektasi pelonggaran Fed (Pro-BUY Gold)`;
       regimeLabelEn = `Bull Steepening (${spread2s10s >= 0 ? '+' : ''}${spread2s10s.toFixed(2)}%): 2Y leading yields lower → Fed easing tailwind (BUY Gold tilt)`;
+      buyArguments.push({
+        pillar: 'INTERMARKET',
+        tag: 'KURVA 2s10s • BULL STEEPENING',
+        textId: regimeLabelId,
+        textEn: regimeLabelEn,
+      });
     } else if (us10y.direction === 'UP' && spreadChangeBps >= 3) {
       effect = 'MIXED';
       whipsawScore += 8;
@@ -3881,6 +3983,12 @@ export function computeDeterministicMacroSnapshot(params: {
       buyScore += 6;
       regimeLabelId = `Bull Flattening (${spread2s10s >= 0 ? '+' : ''}${spread2s10s.toFixed(2)}%): Permintaan obligasi tenor panjang menguat → Safe-Haven mendukung Emas`;
       regimeLabelEn = `Bull Flattening (${spread2s10s >= 0 ? '+' : ''}${spread2s10s.toFixed(2)}%): Long-end bond bid rising → Safe-Haven support for Gold`;
+      buyArguments.push({
+        pillar: 'INTERMARKET',
+        tag: 'KURVA 2s10s • BULL FLATTENING',
+        textId: regimeLabelId,
+        textEn: regimeLabelEn,
+      });
     }
 
     yieldCurveInfo = {
@@ -3902,11 +4010,23 @@ export function computeDeterministicMacroSnapshot(params: {
       buyScore += 8;
       regimeLabelId = `Pure Risk-Off Safe-Haven (VIX ${vix.price.toFixed(2)} naik + US10Y turun) → Dukungan defensif BUY Gold`;
       regimeLabelEn = `Pure Risk-Off Safe-Haven (VIX ${vix.price.toFixed(2)} elevated + US10Y lower) → Defensive BUY Gold support`;
+      buyArguments.push({
+        pillar: 'INTERMARKET',
+        tag: 'VIX RISK REGIME • SAFE-HAVEN',
+        textId: regimeLabelId,
+        textEn: regimeLabelEn,
+      });
     } else if (isVixElevated && isUs10yAvailable && us10y.direction === 'UP') {
       sellScore += 6;
       whipsawScore += 6;
       regimeLabelId = `Stress Likuiditas / Inflasi (VIX ${vix.price.toFixed(2)} + US10Y naik) → Waspada volatilitas dua arah`;
       regimeLabelEn = `Liquidity / Inflation Stress (VIX ${vix.price.toFixed(2)} + US10Y higher) → Watch two-way volatility`;
+      sellArguments.push({
+        pillar: 'INTERMARKET',
+        tag: 'VIX RISK REGIME • STRESS LIKUIDITAS',
+        textId: regimeLabelId,
+        textEn: regimeLabelEn,
+      });
     } else if (isVixElevated) {
       whipsawScore += 5;
       regimeLabelId = `VIX meningkat (${vix.price.toFixed(2)}) — sentimen pasar lebih sensitif terhadap kejutan data`;
@@ -3932,13 +4052,14 @@ export function computeDeterministicMacroSnapshot(params: {
   // 3B. Evaluate CME FedWatch Tool Scoring Rules (Hukum Market Pricing Saturation >= 80% & Tie-Breaker)
   if (cmeFedWatch.isAvailable) {
     // Rule 1: Hukum Market Pricing Saturation (>= 80% Rate Hike, Rate Cut, or Hold)
+    const evLabel = primaryEvent.title || 'data makro';
     if (cmeFedWatch.isPricedInSaturated) {
       if (cmeFedWatch.saturationScenario === 'HIKE') {
-        const hikeMsgId = `Pasar sudah ${cmeFedWatch.hikeProbability}% priced-in Rate Hike Desember — jika PPI rilis lebih rendah dari Forecast, waspadai kejutan repricing BUY XAU/USD yang eksplosif; jika PPI rilis panas, penguatan USD cenderung terbatas karena sudah priced-in.`;
-        const hikeMsgEn = `Market is already ${cmeFedWatch.hikeProbability}% priced-in for a December Rate Hike — if PPI releases lower than Forecast, watch for an explosive BUY XAU/USD repricing surprise; if PPI prints hot, USD upside is likely capped as it is already priced-in.`;
+        const hikeMsgId = `Pasar sudah ${cmeFedWatch.hikeProbability}% priced-in Rate Hike — jika ${evLabel} rilis lebih lemah dari Forecast, waspadai kejutan repricing BUY XAU/USD; jika rilis kuat, penguatan USD bisa moderat karena ekspektasi ketat sudah terdiskon.`;
+        const hikeMsgEn = `Market is already ${cmeFedWatch.hikeProbability}% priced-in for a Rate Hike — if ${evLabel} prints softer than Forecast, watch for an upside BUY XAU/USD repricing surprise; if firm, USD gains may stay measured as tightening is already priced.`;
 
         if (calendarExpectsBuy) {
-          buyScore += 22;
+          buyScore += 18;
           buyArguments.unshift({
             pillar: 'POLICY',
             tag: 'CME FEDWATCH • PRICED-IN SATURATION (≥80%)',
@@ -3946,20 +4067,15 @@ export function computeDeterministicMacroSnapshot(params: {
             textEn: hikeMsgEn,
           });
         } else {
-          buyScore += 10; // Asymmetry protection: capped USD upside because Hike >= 80% is already priced-in
-          buyArguments.push({
-            pillar: 'POLICY',
-            tag: 'CME FEDWATCH • PRICED-IN SATURATION (≥80%)',
-            textId: hikeMsgId,
-            textEn: hikeMsgEn,
-          });
+          // Never push BUY points when calendar data supports USD/SELL — record whipsaw caution only
+          whipsawScore += 8;
         }
       } else if (cmeFedWatch.saturationScenario === 'CUT') {
-        const cutMsgId = `Pasar sudah ${cmeFedWatch.cutProbability}% priced-in Rate Cut Desember — jika PPI/inflasi rilis lebih panas dari Forecast, waspadai kejutan repricing SELL XAU/USD yang tajam; jika rilis melandai, pelemahan USD cenderung terbatas karena sudah priced-in.`;
-        const cutMsgEn = `Market is already ${cmeFedWatch.cutProbability}% priced-in for a December Rate Cut — if PPI/inflation prints hotter than Forecast, watch for a sharp SELL XAU/USD repricing surprise; if data cools, USD downside is likely capped as it is already priced-in.`;
+        const cutMsgId = `Pasar sudah ${cmeFedWatch.cutProbability}% priced-in Rate Cut — jika ${evLabel} rilis lebih kuat dari Forecast, waspadai kejutan repricing SELL XAU/USD yang tajam; jika rilis melandai, pelemahan USD cenderung terbatas karena sudah priced-in.`;
+        const cutMsgEn = `Market is already ${cmeFedWatch.cutProbability}% priced-in for a Rate Cut — if ${evLabel} prints hotter than Forecast, watch for a sharp SELL XAU/USD repricing surprise; if soft, USD downside may stay limited.`;
 
         if (calendarExpectsSell) {
-          sellScore += 22;
+          sellScore += 18;
           sellArguments.unshift({
             pillar: 'POLICY',
             tag: 'CME FEDWATCH • PRICED-IN SATURATION (≥80%)',
@@ -3967,20 +4083,15 @@ export function computeDeterministicMacroSnapshot(params: {
             textEn: cutMsgEn,
           });
         } else {
-          sellScore += 10;
-          sellArguments.push({
-            pillar: 'POLICY',
-            tag: 'CME FEDWATCH • PRICED-IN SATURATION (≥80%)',
-            textId: cutMsgId,
-            textEn: cutMsgEn,
-          });
+          // Never push SELL points when calendar data supports BUY — record whipsaw caution only
+          whipsawScore += 8;
         }
       } else if (cmeFedWatch.saturationScenario === 'HOLD' && calendarExpectsBuy) {
-        buyScore += 16;
+        buyScore += 12;
         buyArguments.push({
           pillar: 'POLICY',
           tag: 'CME FEDWATCH • PRICED-IN SATURATION (≥80%)',
-          textId: `Priced-In Saturation CME FedWatch (Hold ${cmeFedWatch.holdProbability}% ≥ 80%): Ekspektasi tahan suku bunga sudah jenuh terdiskon; konsensus kalender yang mendukung BUY memberi bobot kejutan repricing ke atas pada XAU/USD.`,
+          textId: `Priced-In Saturation CME FedWatch (Hold ${cmeFedWatch.holdProbability}% ≥ 80%): Ekspektasi tahan suku bunga sudah terdiskon; konsensus kalender yang mendukung BUY memberi ruang repricing ke atas pada XAU/USD.`,
           textEn: `CME FedWatch Priced-In Saturation (Hold ${cmeFedWatch.holdProbability}% ≥ 80%): Hold pricing is saturated; a BUY-leaning calendar consensus carries asymmetric upside repricing potential for XAU/USD.`,
         });
       }
@@ -4023,11 +4134,15 @@ export function computeDeterministicMacroSnapshot(params: {
     return eDay === primaryDayStr || eDay === nowDayStr;
   });
 
-  // Evaluate Tone of explicit Fed Official Speech / Policy Headlines (guarding against false pivots from generic news)
+  // Evaluate aggregate Tone of Fed Official Speech / Policy Headlines (do NOT blindly break on headline #1)
   let statementTone: 'HAWKISH' | 'DOVISH' | 'NEUTRAL' = 'NEUTRAL';
   let speechToneSource: BreakingNewsHeadline | null = null;
+  let fedHawkishScore = 0;
+  let fedDovishScore = 0;
+  let topHawkishSource: BreakingNewsHeadline | null = null;
+  let topDovishSource: BreakingNewsHeadline | null = null;
 
-  for (const b of workingBreakingNews.slice(0, 12)) {
+  for (const b of workingBreakingNews.slice(0, 16)) {
     const isGenuineFedSignal =
       b.channelType === 'FED_SPEECH' ||
       isFedOfficialSpeechOrPolicyHeadline(b.title);
@@ -4035,11 +4150,24 @@ export function computeDeterministicMacroSnapshot(params: {
     const tone = analyzeStatementTone(
       b.descriptionSummary ? `${b.title}. ${b.descriptionSummary}` : b.title
     );
-    if (tone !== 'NEUTRAL') {
-      statementTone = tone;
-      speechToneSource = b;
-      break;
+    const pubMs = new Date(b.pubDate).getTime();
+    const ageH = Number.isFinite(pubMs) ? Math.max(0, (nowMs - pubMs) / (60 * 60 * 1000)) : 4;
+    const w = ageH <= 3 ? 2 : ageH <= 12 ? 1.5 : 1;
+    if (tone === 'HAWKISH') {
+      fedHawkishScore += w;
+      if (!topHawkishSource) topHawkishSource = b;
+    } else if (tone === 'DOVISH') {
+      fedDovishScore += w;
+      if (!topDovishSource) topDovishSource = b;
     }
+  }
+
+  if (fedHawkishScore >= fedDovishScore + 1) {
+    statementTone = 'HAWKISH';
+    speechToneSource = topHawkishSource;
+  } else if (fedDovishScore >= fedHawkishScore + 1) {
+    statementTone = 'DOVISH';
+    speechToneSource = topDovishSource;
   }
 
   if (statementTone === 'NEUTRAL' && customHeadlineText) {
@@ -4095,7 +4223,15 @@ export function computeDeterministicMacroSnapshot(params: {
 
   let bondConfirmedPivot: boolean | undefined;
 
-  // HAWKISH OVERRIDE: Auto-scanned RSS headline reveals Fed official backing rate hike / tightening / sticky inflation OR explicit Hawkish shift in CME FedWatch when calendar does not contradict saturation
+  const actualSupportsSell = hasClusterActual && clusterSellCount > clusterBuyCount;
+  const actualSupportsBuy = hasClusterActual && clusterBuyCount > clusterSellCount;
+  const isStrongUsdIntermarket =
+    bondConfirmedHawkish && (!isDxyAvailable || dxy.direction === 'UP');
+  const isWeakUsdIntermarket =
+    bondConfirmedDovish && (!isDxyAvailable || dxy.direction === 'DOWN');
+
+  // HAWKISH OVERRIDE: Trigger full flip when Hawkish signal aligns OR overrides Pre-News BUY consensus (Bang Nael Rule).
+  // Never blindly flip away from an already-printed Soft/BUY Actual when DXY & Yields are BOTH dropping.
   if (
     statementTone === 'HAWKISH' ||
     (hawkishFedNews && (hasCoolingCpiForecast || strongNfpEvent)) ||
@@ -4103,43 +4239,69 @@ export function computeDeterministicMacroSnapshot(params: {
       Boolean(rawFedWatch?.hawkishShiftDetected) &&
       !(cmeFedWatch.saturationScenario === 'HIKE' && calendarExpectsBuy))
   ) {
-    dynamicPivotTriggered = true;
-    dynamicPivotType = 'HAWKISH_OVERRIDE';
-    bondConfirmedPivot = bondConfirmedHawkish;
-    sellScore += 45;
-    buyScore = Math.max(5, Math.min(buyScore, 15));
-    const officialName =
-      speechToneSource?.matchedKeywords?.join(', ') ||
-      hawkishFedNews?.matchedKeywords?.join(', ') ||
-      (rawFedWatch?.hawkishShiftDetected ? 'CME FedWatch Hawkish Shift' : 'Pejabat Fed');
-    const bondTagId = bondConfirmedHawkish ? ' [Terkonfirmasi Yield Obligasi]' : '';
-    const bondTagEn = bondConfirmedHawkish ? ' [Bond-Yield Confirmed]' : '';
-    dynamicPivotReasonId = `PINDAH HALUAN: HAWKISH OVERRIDE (Aturan Pindah Haluan Bang Nael)${bondTagId} — Deteksi otomatis mendapati sinyal Hawkish (${officialName}) yang membalikkan arah skenario menjadi SELL 1 ARAH pada XAU/USD.`;
-    dynamicPivotReasonEn = `DYNAMIC PIVOT: HAWKISH OVERRIDE (Bang Nael Pivot Rule)${bondTagEn} — Automatic scan detected Hawkish signal (${officialName}), flipping the scenario into a 1-WAY SELL on XAU/USD.`;
-    sellArguments.unshift({
-      pillar: 'POLICY',
-      tag: 'PINDAH HALUAN • HAWKISH OVERRIDE',
-      textId: dynamicPivotReasonId,
-      textEn: dynamicPivotReasonEn,
-    });
+    if (actualSupportsBuy && isWeakUsdIntermarket) {
+      sellScore += 12;
+      whipsawScore += 10;
+      sellArguments.push({
+        pillar: 'POLICY',
+        tag: 'CATATAN FED • NADA HAWKISH',
+        textId: `Terdapat komentar Fed bernada Hawkish (${speechToneSource?.matchedKeywords?.join(', ') || 'Pejabat Fed'}), namun data Actual & Yield saat ini masih menahan tekanan SELL penuh.`,
+        textEn: `Hawkish Fed commentary detected (${speechToneSource?.matchedKeywords?.join(', ') || 'Fed Official'}), though current Actuals and falling yields restrain a full SELL flip.`,
+      });
+    } else {
+      dynamicPivotTriggered = true;
+      dynamicPivotType = 'HAWKISH_OVERRIDE';
+      bondConfirmedPivot = bondConfirmedHawkish;
+      sellScore += 42;
+      buyScore = Math.max(5, Math.min(buyScore, 15));
+      const officialName =
+        speechToneSource?.matchedKeywords?.join(', ') ||
+        hawkishFedNews?.matchedKeywords?.join(', ') ||
+        (rawFedWatch?.hawkishShiftDetected ? 'CME FedWatch Hawkish Shift' : 'Pejabat Fed');
+      const bondTagId = bondConfirmedHawkish ? ' [Terkonfirmasi Yield Obligasi]' : '';
+      const bondTagEn = bondConfirmedHawkish ? ' [Bond-Yield Confirmed]' : '';
+      dynamicPivotReasonId = `PINDAH HALUAN: HAWKISH OVERRIDE (Aturan Pindah Haluan Bang Nael)${bondTagId} — Deteksi otomatis mendapati sinyal Hawkish (${officialName}) yang membalikkan arah skenario menjadi SELL 1 ARAH pada XAU/USD.`;
+      dynamicPivotReasonEn = `DYNAMIC PIVOT: HAWKISH OVERRIDE (Bang Nael Pivot Rule)${bondTagEn} — Automatic scan detected Hawkish signal (${officialName}), flipping the scenario into a 1-WAY SELL on XAU/USD.`;
+      sellArguments.unshift({
+        pillar: 'POLICY',
+        tag: 'PINDAH HALUAN • HAWKISH OVERRIDE',
+        textId: dynamicPivotReasonId,
+        textEn: dynamicPivotReasonEn,
+      });
+    }
   } else if (statementTone === 'DOVISH') {
-    // DOVISH OVERRIDE: Auto-scanned RSS headline reveals Fed official signaling rate cuts / easing / pause
-    dynamicPivotTriggered = true;
-    dynamicPivotType = 'DOVISH_OVERRIDE';
-    bondConfirmedPivot = bondConfirmedDovish;
-    buyScore += 45;
-    sellScore = Math.max(5, Math.min(sellScore, 15));
+    // DOVISH OVERRIDE: Never override verified Good-for-USD (SELL) Actuals or rising DXY/Yields into forced BUY!
     const officialName = speechToneSource?.matchedKeywords?.join(', ') || 'Pejabat Fed';
-    const bondTagId = bondConfirmedDovish ? ' [Terkonfirmasi Yield Obligasi]' : '';
-    const bondTagEn = bondConfirmedDovish ? ' [Bond-Yield Confirmed]' : '';
-    dynamicPivotReasonId = `PINDAH HALUAN: DOVISH OVERRIDE (Aturan Pindah Haluan Bang Nael)${bondTagId} — Auto-scan RSS mendeteksi pernyataan pejabat Fed (${officialName}) bernada Dovish (sinyal pemangkasan suku bunga / pelonggaran moneter) yang membalikkan arah skenario menjadi BUY 1 ARAH pada XAU/USD.`;
-    dynamicPivotReasonEn = `DYNAMIC PIVOT: DOVISH OVERRIDE (Bang Nael Pivot Rule)${bondTagEn} — RSS auto-scan detected Fed official remarks (${officialName}) tilting Dovish (rate cuts / monetary easing guidance), flipping the scenario into a 1-WAY BUY on XAU/USD.`;
-    buyArguments.unshift({
-      pillar: 'POLICY',
-      tag: 'PINDAH HALUAN • DOVISH OVERRIDE',
-      textId: dynamicPivotReasonId,
-      textEn: dynamicPivotReasonEn,
-    });
+    if (actualSupportsSell || isStrongUsdIntermarket) {
+      buyScore += 10;
+      whipsawScore += 12;
+      buyArguments.push({
+        pillar: 'POLICY',
+        tag: 'CATATAN FED • NADA DOVISH (TERTAHAN DATA/YIELD)',
+        textId: `Terdeteksi headline Fed bernada Dovish (${officialName}), namun tertahan oleh ${
+          actualSupportsSell ? 'rilis data Actual Good-for-USD' : 'kenaikan DXY & Yield US02Y/US10Y'
+        } sehingga tidak membalikkan bias SELL.`,
+        textEn: `Dovish Fed headline detected (${officialName}), capped by ${
+          actualSupportsSell ? 'Good-for-USD Actual print' : 'firming DXY & US02Y/US10Y yields'
+        } without forcing a BUY flip.`,
+      });
+    } else {
+      dynamicPivotTriggered = true;
+      dynamicPivotType = 'DOVISH_OVERRIDE';
+      bondConfirmedPivot = bondConfirmedDovish;
+      buyScore += 42;
+      sellScore = Math.max(5, Math.min(sellScore, 15));
+      const bondTagId = bondConfirmedDovish ? ' [Terkonfirmasi Yield Obligasi]' : '';
+      const bondTagEn = bondConfirmedDovish ? ' [Bond-Yield Confirmed]' : '';
+      dynamicPivotReasonId = `PINDAH HALUAN: DOVISH OVERRIDE (Aturan Pindah Haluan Bang Nael)${bondTagId} — Auto-scan RSS mendeteksi pernyataan pejabat Fed (${officialName}) bernada Dovish (sinyal pemangkasan suku bunga / pelonggaran moneter) yang membalikkan arah skenario menjadi BUY 1 ARAH pada XAU/USD.`;
+      dynamicPivotReasonEn = `DYNAMIC PIVOT: DOVISH OVERRIDE (Bang Nael Pivot Rule)${bondTagEn} — RSS auto-scan detected Fed official remarks (${officialName}) tilting Dovish (rate cuts / monetary easing guidance), flipping the scenario into a 1-WAY BUY on XAU/USD.`;
+      buyArguments.unshift({
+        pillar: 'POLICY',
+        tag: 'PINDAH HALUAN • DOVISH OVERRIDE',
+        textId: dynamicPivotReasonId,
+        textEn: dynamicPivotReasonEn,
+      });
+    }
   }
 
   // Fed Speech Cautionary Note if Fed speech is on calendar today with no directional speech headline yet
@@ -4150,25 +4312,25 @@ export function computeDeterministicMacroSnapshot(params: {
       'Caution: Fed official speech scheduled today — monitor DXY & US02Y before entry';
   }
 
-  // Ensure both argument lists have at least 2 structured points for balanced tactical review
+  // Ensure both argument lists have at least 1 honest balanced tactical note
   if (buyArguments.length === 0) {
     buyArguments.push({
       pillar: 'LABOR',
-      tag: 'LABOR • SLOW HIRE SLOW FIRE',
+      tag: 'SKENARIO KONTRA • RISIKO REBOUND BUY',
       textId:
-        'Sub-komponen JOLTS Hiring & ISM Employment yang melambat di bawah 50 membuka peluang rebound BUY XAU/USD jika rilis data aktual meleset di bawah konsensus.',
+        'Belum ada katalis BUY aktif; skenario pantulan BUY XAU/USD hanya valid jika data aktual meleset di bawah konsensus dan yield US02Y melemah.',
       textEn:
-        'Sub-components JOLTS Hiring & ISM Employment cooling below 50 open a BUY XAU/USD rebound window if actual data misses consensus.',
+        'No active BUY catalyst yet; a BUY XAU/USD rebound is only triggered if prints miss below consensus while US02Y yields soften.',
     });
   }
   if (sellArguments.length === 0) {
     sellArguments.push({
       pillar: 'INFLATION',
-      tag: 'INFLATION • STICKY CORE',
+      tag: 'SKENARIO KONTRA • RISIKO KOREKSI SELL',
       textId:
-        'Inflasi inti layanan & komponen ISM Prices Paid yang bertahan tinggi menjaga imbal hasil riil AS tetap ketat, membatasi reli XAU/USD di area resistance.',
+        'Belum ada katalis SELL aktif; skenario tekanan SELL XAU/USD baru terpicu jika data aktual melebihi konsensus dan mendorong DXY/US02Y naik.',
       textEn:
-        'Sticky core services inflation & elevated ISM Prices Paid keep US real yields restrictive, capping XAU/USD rallies at resistance.',
+        'No active SELL catalyst yet; SELL XAU/USD pressure only triggers if prints beat above consensus and lift DXY/US02Y.',
     });
   }
 
@@ -4287,6 +4449,39 @@ export function computeDeterministicMacroSnapshot(params: {
   const topBreakingAlert =
     workingBreakingNews.find((b) => b.impact === 'HIGH') || workingBreakingNews[0] || null;
 
+  const realBuyArgs = buyArguments.filter((a) => !a.tag.startsWith('SKENARIO KONTRA'));
+  const realSellArgs = sellArguments.filter((a) => !a.tag.startsWith('SKENARIO KONTRA'));
+
+  const buildSummaryReasonList = (isEnLang: boolean): string[] => {
+    const out: string[] = [];
+    const pick = (items: PillarArgumentItem[], limit: number) => {
+      for (const item of items.slice(0, limit)) {
+        const text = (isEnLang ? item.textEn : item.textId).trim();
+        if (text) out.push(text);
+      }
+    };
+
+    if (dominantBias === 'BUY') {
+      pick(realBuyArgs.length > 0 ? realBuyArgs : buyArguments, 3);
+    } else if (dominantBias === 'SELL') {
+      pick(realSellArgs.length > 0 ? realSellArgs : sellArguments, 3);
+    } else {
+      if (realBuyArgs[0]) pick([realBuyArgs[0]], 1);
+      if (realSellArgs[0]) pick([realSellArgs[0]], 1);
+      if (out.length === 0) {
+        out.push(
+          isEnLang
+            ? 'Consensus and cross-asset momentum are evenly balanced with no clear directional edge yet.'
+            : 'Konsensus data dan arus lintas aset masih berimbang tanpa keunggulan arah dominan.'
+        );
+      }
+    }
+    return out;
+  };
+
+  const biasSummaryReasonsId = buildSummaryReasonList(false);
+  const biasSummaryReasonsEn = buildSummaryReasonList(true);
+
   const slotKey = selectedEventId ? `${primaryEvent.id}:${primaryEvent.date}` : undefined;
   const dataFingerprint = computeMacroDataFingerprint(
     workingCalendarEvents,
@@ -4326,6 +4521,8 @@ export function computeDeterministicMacroSnapshot(params: {
       oilChannelDominance,
       buyArguments,
       sellArguments,
+      biasSummaryReasonsId,
+      biasSummaryReasonsEn,
       finalTakeId,
       finalTakeEn,
       actionPlanId,
@@ -4588,7 +4785,20 @@ export function computePreNewsLockState(
         return Number.isFinite(t) && t > nowMs;
       })
       .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-    targetEvent = upcoming[0] || effectivePool[0] || null;
+
+    const active2h = effectivePool
+      .filter((e) => {
+        const t = new Date(e.date).getTime();
+        return Number.isFinite(t) && t <= nowMs && nowMs - t <= POST_NEWS_ACTIVE_WINDOW_MS;
+      })
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+
+    const isNextUpcomingImminent = Boolean(
+      upcoming[0] && new Date(upcoming[0].date).getTime() - nowMs <= 30 * 60 * 1000
+    );
+
+    targetEvent =
+      (!isNextUpcomingImminent ? active2h[0] : undefined) || upcoming[0] || effectivePool[0] || null;
   }
 
   const targetTimeMs = targetEvent ? new Date(targetEvent.date).getTime() : NaN;
@@ -7209,13 +7419,26 @@ export function resolveSystem1PreNewsState(params: {
 
   // If release already happened or actual already landed, keep Pre-News permanently OFF / frozen
   if (isReleasedByClock || hasActual) {
-    if (existing) {
-      if (existing.phase !== 'OFF_RELEASED' || !existing.isLocked) {
+    const hasMissingReasons = !existing?.reasonsId || existing.reasonsId.length === 0;
+    if (existing && !(existing.reconstructedWithoutPreCapture && hasMissingReasons)) {
+      if (existing.phase !== 'OFF_RELEASED' || !existing.isLocked || hasMissingReasons) {
         const finalized: PreNewsSystemState = {
           ...existing,
           phase: 'OFF_RELEASED',
           isLocked: true,
           lockedAt: existing.lockedAt || new Date(nowMs).toISOString(),
+          reasonsId:
+            existing.reasonsId && existing.reasonsId.length > 0
+              ? existing.reasonsId
+              : existing.thesisId
+              ? [existing.thesisId]
+              : undefined,
+          reasonsEn:
+            existing.reasonsEn && existing.reasonsEn.length > 0
+              ? existing.reasonsEn
+              : existing.thesisEn
+              ? [existing.thesisEn]
+              : undefined,
         };
         archive[clusterKey] = finalized;
         if (!archiveOverride) savePreNewsLockArchive(archive);
@@ -7253,6 +7476,8 @@ export function resolveSystem1PreNewsState(params: {
       dominantBias: m.dominantBias,
       thesisId: m.finalTakeId,
       thesisEn: m.finalTakeEn,
+      reasonsId: m.biasSummaryReasonsId,
+      reasonsEn: m.biasSummaryReasonsEn,
       reconstructedWithoutPreCapture: true,
     };
     archive[clusterKey] = finalized;
@@ -7283,6 +7508,8 @@ export function resolveSystem1PreNewsState(params: {
       dominantBias: currentMatrix.dominantBias,
       thesisId: currentMatrix.finalTakeId,
       thesisEn: currentMatrix.finalTakeEn,
+      reasonsId: currentMatrix.biasSummaryReasonsId,
+      reasonsEn: currentMatrix.biasSummaryReasonsEn,
     };
     archive[clusterKey] = locked;
     if (!archiveOverride && !isPreNewsStateSemanticallyEqual(existing, locked)) {
@@ -7308,6 +7535,8 @@ export function resolveSystem1PreNewsState(params: {
     dominantBias: currentMatrix.dominantBias,
     thesisId: currentMatrix.finalTakeId,
     thesisEn: currentMatrix.finalTakeEn,
+    reasonsId: currentMatrix.biasSummaryReasonsId,
+    reasonsEn: currentMatrix.biasSummaryReasonsEn,
   };
   archive[clusterKey] = active;
   if (!archiveOverride && !isPreNewsStateSemanticallyEqual(existing, active)) {
@@ -7560,14 +7789,14 @@ export function computeIntradayMacroTacticalOverlay(params: {
 
   const triggers: IntradayMacroTacticalOverlay['triggers'] = [];
 
-  // 1) Medium-Impact Surprise Scanner (0–4h window, NEVER mutates isPrimaryHighImpactEvent)
+  // 1) Recent Consensus Surprise Scanner (0–4h window covering BOTH key High & Medium actuals)
   const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
   const recentMediumSurprises: MediumImpactSurpriseItem[] = [];
   let mediumImpactNetRaw = 0;
 
   for (const ev of calendarEvents) {
     if (isFedSpeechEvent(ev.title)) continue;
-    if (isPrimaryHighImpactEvent(ev)) continue;
+    if (ev.impact === 'Low' && !isPrimaryHighImpactEvent(ev)) continue;
     if (isPlaceholderMacroValue(ev.actual) || ev.actualNum === null || ev.forecastNum === null) continue;
 
     const evMs = new Date(ev.date).getTime();
@@ -7576,27 +7805,13 @@ export function computeIntradayMacroTacticalOverlay(params: {
     if (diffMs < -5 * 60 * 1000 || diffMs > FOUR_HOURS_MS) continue;
 
     const hoursAgo = Math.max(0, Number((diffMs / (60 * 60 * 1000)).toFixed(2)));
-    const decay = hoursAgo <= 1.5 ? 1.0 : hoursAgo <= 2.5 ? 0.75 : 0.45;
+    const decay = hoursAgo <= 1.5 ? 1.0 : hoursAgo <= 2.5 ? 0.8 : 0.55;
     const evalRes = evaluateSingleEventForGold(ev.title, ev.actualNum, ev.forecastNum, ev.previousNum);
     if (evalRes.bias === 'MIXED') continue;
 
-    const upperTitle = ev.title.toUpperCase();
-    const isKeySecondary =
-      upperTitle.includes('FLASH') ||
-      upperTitle.includes('PMI') ||
-      upperTitle.includes('ADP') ||
-      upperTitle.includes('JOLTS') ||
-      upperTitle.includes('CLAIMS') ||
-      upperTitle.includes('JOBLESS') ||
-      upperTitle.includes('CONSUMER CONFIDENCE') ||
-      upperTitle.includes('UOM') ||
-      upperTitle.includes('ISM') ||
-      upperTitle.includes('PHILLY') ||
-      upperTitle.includes('EMPIRE') ||
-      upperTitle.includes('DURABLE');
-
-    const surpriseScale = Math.min(1.6, Math.max(0.75, evaluateEventSurpriseScale(ev)));
-    const baseWeight = isKeySecondary ? 6.5 : 4.5;
+    const isPrimaryMover = isPrimaryHighImpactEvent(ev);
+    const surpriseScale = Math.min(1.6, Math.max(0.8, evaluateEventSurpriseScale(ev)));
+    const baseWeight = isPrimaryMover ? 8.5 : 5.0;
     const weight = Number((baseWeight * surpriseScale * decay).toFixed(2));
     const dir = evalRes.bias === 'BUY' ? 1 : -1;
     mediumImpactNetRaw += dir * weight;
@@ -7612,21 +7827,21 @@ export function computeIntradayMacroTacticalOverlay(params: {
   }
 
   recentMediumSurprises.sort((a, b) => Math.abs(b.weightContribution) - Math.abs(a.weightContribution));
-  const mediumImpactNetScore = Number(Math.max(-14, Math.min(14, mediumImpactNetRaw)).toFixed(2));
+  const mediumImpactNetScore = Number(Math.max(-18, Math.min(18, mediumImpactNetRaw)).toFixed(2));
   const mediumImpactSurpriseActive =
     recentMediumSurprises.length > 0 && Math.abs(mediumImpactNetScore) >= 3.0;
   if (mediumImpactSurpriseActive) {
     triggers.push('MEDIUM_IMPACT_SURPRISE');
   }
 
-  // 2) DXY / EUR Distortion Detector
+  // 2) DXY / EUR Distortion Detector (strictly require US yields flat/down so real USD yield strength isn't dampened)
   const dxyUp = dxy?.isAvailable !== false && dxy.price > 0 && dxy.changePercent >= 0.15;
-  const eurWeak = Boolean(eurUsd?.isAvailable && eurUsd.changePercent <= -0.30);
+  const eurWeak = Boolean(eurUsd?.isAvailable && eurUsd.changePercent <= -0.40);
   const yieldsNotSurging =
-    (us10y?.isAvailable === false || us10y.changePercent <= 0.15) &&
-    (!us02y || us02y.isAvailable === false || us02y.changePercent <= 0.20);
+    (us10y?.isAvailable === false || us10y.changePercent <= 0.0) &&
+    (!us02y || us02y.isAvailable === false || us02y.changePercent <= 0.0);
   const dxyDistortionDetected = Boolean(dxyUp && eurWeak && yieldsNotSurging);
-  const dxyBearishDampenFactor = dxyDistortionDetected ? 0.55 : 1.0;
+  const dxyBearishDampenFactor = dxyDistortionDetected ? 0.7 : 1.0;
   if (dxyDistortionDetected) {
     triggers.push('DXY_EUR_DISTORTION');
   }
@@ -7857,29 +8072,34 @@ export function computeLiveFundamentalPulse(params: {
   let sellScore = 20;
   let mixedScore = 20;
 
-  // 1) Breaking News & Fed Speeches with recency decay & topic-clustering (prevents duplicate wire amplification)
+  // 1) Breaking News & Fed Speeches with recency decay, topic-clustering, and per-side saturation caps
+  // so headline wire volume never overpowers live intermarket yields & hard 0-4h macro releases.
   let speechAlertActive = false;
   const recentHeadlines = (breakingNews || []).slice(0, 16);
   const channelClusterSeenCount = new Map<string, number>();
+  let rssBuyPts = 0;
+  let rssSellPts = 0;
   for (const h of recentHeadlines) {
     const pubMs = new Date(h.pubDate).getTime();
     const ageHours = Number.isFinite(pubMs) ? Math.max(0, (nowMs - pubMs) / (60 * 60 * 1000)) : 4;
-    const recencyWeight = ageHours <= 2 ? 1.45 : ageHours <= 6 ? 1.0 : ageHours <= 12 ? 0.6 : 0.3;
+    const recencyWeight = ageHours <= 2 ? 1.35 : ageHours <= 6 ? 1.0 : ageHours <= 12 ? 0.6 : 0.3;
     const clusterKey = `${h.channelType}:${h.sentimentForGold}`;
     const priorClusterHits = channelClusterSeenCount.get(clusterKey) || 0;
     channelClusterSeenCount.set(clusterKey, priorClusterHits + 1);
     const clusterDecay = priorClusterHits === 0 ? 1.0 : priorClusterHits === 1 ? 0.5 : 0.25;
-    const baseWeight = h.impact === 'HIGH' ? 12 : 5;
+    const baseWeight = h.impact === 'HIGH' ? 10 : 4;
     const weight = Math.max(1, Math.round(baseWeight * recencyWeight * clusterDecay));
 
     if (h.channelType === 'FED_SPEECH' && ageHours <= 8) {
       speechAlertActive = true;
     }
 
-    if (h.sentimentForGold === 'BULLISH') buyScore += weight;
-    else if (h.sentimentForGold === 'BEARISH') sellScore += weight;
-    else mixedScore += Math.round(weight * 0.4);
+    if (h.sentimentForGold === 'BULLISH') rssBuyPts += weight;
+    else if (h.sentimentForGold === 'BEARISH') rssSellPts += weight;
+    else mixedScore += Math.min(4, Math.round(weight * 0.4));
   }
+  buyScore += Math.min(24, rssBuyPts);
+  sellScore += Math.min(24, rssSellPts);
 
   // 2) Live Intermarket Transmission (DXY with EUR Distortion Dampening, US02Y, US10Y, Context-Aware USOIL, VIX)
   const { dxy, us02y, us10y, usoil, vix } = intermarketPulse;
@@ -7917,9 +8137,9 @@ export function computeLiveFundamentalPulse(params: {
     buyScore += 10;
   }
 
-  // 2b) Additive 0-4h Medium-Impact Surprise & Oversold Snapback Intraday Impulse
+  // 2b) Additive 0-4h Surprise Impulse & Positioning Snapback
   if (tacticalOverlay.mediumImpactSurpriseActive) {
-    const medPts = Math.round(Math.abs(tacticalOverlay.mediumImpactNetScore));
+    const medPts = Math.min(24, Math.round(Math.abs(tacticalOverlay.mediumImpactNetScore) * 1.35));
     if (tacticalOverlay.mediumImpactNetScore > 0) buyScore += medPts;
     else if (tacticalOverlay.mediumImpactNetScore < 0) sellScore += medPts;
   }
@@ -7939,7 +8159,7 @@ export function computeLiveFundamentalPulse(params: {
     else mixedScore += 8;
   }
 
-  // 4) Offline Historical Actuals Track Record (0 network/tokens — uses prior released CPI/PPI/NFP)
+  // 4) Offline Historical Actuals Track Record (bounded <=30d & capped per side so old weeks don't drown today's release)
   const streakInfo = detectPreviousRevisionsAndStreaks(calendarEvents);
   const releasedArchiveCount = Math.max(
     archiveRecords.length,
@@ -7947,28 +8167,31 @@ export function computeLiveFundamentalPulse(params: {
   );
   let histBuy = 0;
   let histSell = 0;
+  let histBuyPts = 0;
+  let histSellPts = 0;
   for (const ev of calendarEvents) {
     if (isPlaceholderMacroValue(ev.actual) || isFedSpeechEvent(ev.title)) continue;
     const evMs = new Date(ev.date).getTime();
     const ageDays = Number.isFinite(evMs) ? Math.max(0, (nowMs - evMs) / (24 * 60 * 60 * 1000)) : 30;
+    if (ageDays > 30) continue;
     const w =
-      ageDays <= 21
-        ? ev.impact === 'High'
-          ? 5
+      ageDays <= 14
+        ? isPrimaryHighImpactEvent(ev)
+          ? 4
           : 2
-        : ageDays <= 45
-        ? ev.impact === 'High'
-          ? 3
-          : 1
+        : isPrimaryHighImpactEvent(ev)
+        ? 2
         : 1;
     if (ev.eventBiasForGold === 'BUY') {
-      buyScore += w;
+      histBuyPts += w;
       histBuy++;
     } else if (ev.eventBiasForGold === 'SELL') {
-      sellScore += w;
+      histSellPts += w;
       histSell++;
     }
   }
+  buyScore += Math.min(14, histBuyPts);
+  sellScore += Math.min(14, histSellPts);
 
   // Anti-whipsaw balance check when DXY & yields diverge
   if (

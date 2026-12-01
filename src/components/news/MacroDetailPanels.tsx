@@ -21,7 +21,7 @@ import {
 } from '../../utils/macroNewsEngine';
 import { useLanguage } from '../../utils/language';
 
-const QUICK_SEARCH_FILTERS = ['ALL', 'PPI', 'CPI', 'NFP', 'PCE', 'FOMC', 'GDP', 'ISM', 'RETAIL'] as const;
+const QUICK_SEARCH_FILTERS = ['ALL', 'PPI', 'CPI', 'NFP', 'PCE', 'FOMC', 'GDP', 'ISM', 'JOLTS', 'ADP', 'RETAIL'] as const;
 
 function useEscapeClose(isOpen: boolean, onClose: () => void) {
   useEffect(() => {
@@ -499,7 +499,7 @@ export const TargetReleaseSheet: React.FC<TargetReleaseSheetProps> = ({
               data-testid="macro-upcoming-search-input"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder={tr('Cari rilis USD (PPI, CPI, NFP, FOMC)...', 'Search USD release (PPI, CPI, NFP, FOMC)...')}
+              placeholder={tr('Cari rilis utama USD (PPI, CPI, NFP, ISM, JOLTS, ADP)...', 'Search key USD release (PPI, CPI, NFP, ISM, JOLTS, ADP)...')}
               className="w-full min-h-[42px] pl-10 pr-4 py-2 rounded-full bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] text-sm text-[#0F172A] dark:text-[#F2F4F7] placeholder-[#526071] dark:placeholder-[#929BA9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 focus:border-[#0F172A] dark:focus:border-white"
             />
           </div>
@@ -532,7 +532,7 @@ export const TargetReleaseSheet: React.FC<TargetReleaseSheetProps> = ({
           {explorerEventGroups.length === 0 ? (
             <div data-testid="macro-empty-search-info-card" className="py-10 text-center space-y-2">
               <p className="text-sm font-medium text-[#0F172A] dark:text-[#F2F4F7]">
-                {tr('Tidak ada jadwal High-Impact pada filter ini.', 'No High-Impact releases match this filter.')}
+                {tr('Tidak ada jadwal Rilis Utama pada filter ini.', 'No Key Releases match this filter.')}
               </p>
               <button
                 type="button"

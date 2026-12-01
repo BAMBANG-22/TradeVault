@@ -109,7 +109,7 @@ const AUTO_REFRESH_TTL_MINUTES = 45;
 const INTERMARKET_LIVE_POLL_MS = 45_000;
 const ADAPTIVE_RSS_CHECK_MS = 60_000;
 const HIGH_CATALYST_AI_COOLDOWN_MS = 20 * 60 * 1000;
-const QUICK_SEARCH_FILTERS = ['ALL', 'PPI', 'CPI', 'NFP', 'PCE', 'FOMC', 'GDP', 'ISM', 'RETAIL'] as const;
+const QUICK_SEARCH_FILTERS = ['ALL', 'PPI', 'CPI', 'NFP', 'PCE', 'FOMC', 'GDP', 'ISM', 'JOLTS', 'ADP', 'RETAIL'] as const;
 const NEWS_SPEECH_ITEMS_PER_PAGE = 5;
 const SPEECH_SCHEDULE_ITEMS_PER_PAGE = 5;
 
@@ -821,8 +821,13 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
 
   const nearestUpcomingGroup = useMemo<MacroEventGroup | null>(() => {
     const upcoming = allEventGroups.filter((g) => g.isUpcoming);
-    return upcoming[0] || allEventGroups[0] || null;
-  }, [allEventGroups]);
+    const active2h = allEventGroups
+      .filter((g) => !g.isUpcoming && g.isRecentlyReleased)
+      .sort((a, b) => new Date(b.releaseDateIso).getTime() - new Date(a.releaseDateIso).getTime());
+    const nextUpcomingMs = upcoming[0] ? new Date(upcoming[0].releaseDateIso).getTime() : Infinity;
+    const isNextUpcomingImminent = Number.isFinite(nextUpcomingMs) && nextUpcomingMs - nowMs <= 30 * 60 * 1000;
+    return (!isNextUpcomingImminent ? active2h[0] : undefined) || upcoming[0] || allEventGroups[0] || null;
+  }, [allEventGroups, nowMs]);
 
   const explorerEventGroups = useMemo<MacroEventGroup[]>(() => {
     if (allEventGroups.length === 0) return [];
@@ -2228,6 +2233,33 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             : preDomBias === 'SELL'
             ? 'text-[#E11D48] dark:text-[#E05260]'
             : 'text-[#0F172A] dark:text-[#F2F4F7]';
+        const preReasonsList = (() => {
+          const stored = isPreLockedOrOff
+            ? isEn
+              ? preSys?.reasonsEn
+              : preSys?.reasonsId
+            : isEn
+            ? activeMatrix.biasSummaryReasonsEn
+            : activeMatrix.biasSummaryReasonsId;
+          if (stored && stored.length > 0) return stored.slice(0, 3);
+
+          const pool =
+            preDomBias === 'BUY'
+              ? activeMatrix.buyArguments
+              : preDomBias === 'SELL'
+              ? activeMatrix.sellArguments
+              : [...activeMatrix.buyArguments.slice(0, 1), ...activeMatrix.sellArguments.slice(0, 1)];
+          const extracted = pool
+            .filter((a) => !a.tag.startsWith('SKENARIO KONTRA'))
+            .slice(0, 3)
+            .map((a) => (isEn ? a.textEn : a.textId));
+          if (extracted.length > 0) return extracted;
+
+          const fallbackThesis = isEn
+            ? preSys?.thesisEn || activeMatrix.finalTakeEn
+            : preSys?.thesisId || activeMatrix.finalTakeId;
+          return fallbackThesis ? [stripBiasRepetition(fallbackThesis)] : [];
+        })();
 
         return (
           <>
@@ -2384,15 +2416,36 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                 </div>
               </div>
 
-              <p
+              <div
                 data-testid="macro-bias-expectation-microcopy"
-                className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify"
+                className="border-l-2 border-[#E4E4E7] dark:border-[#2B313C] pl-3 space-y-1.5"
               >
-                {tr(
-                  'Probabilitas Pra-News terkunci sebelum rilis berdasarkan konsensus Forecast vs Previous & konteks sebelum rilis.',
-                  'Pre-News probabilities lock prior to release based on Forecast vs Previous consensus & pre-release context.'
+                <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#526071] dark:text-[#929BA9] block">
+                  {tr(
+                    `Alasan Bias Pra-Rilis (${preDomBias})`,
+                    `Pre-Release Bias Drivers (${preDomBias})`
+                  )}
+                </span>
+                {preReasonsList.length > 0 ? (
+                  <ul className="space-y-1 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                    {preReasonsList.map((reason, idx) => (
+                      <li key={idx} className="flex items-start gap-2">
+                        <span className="font-mono-numbers text-[#526071] dark:text-[#929BA9] shrink-0" aria-hidden="true">
+                          —
+                        </span>
+                        <span className="text-editorial-justify">{reason}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                    {tr(
+                      'Probabilitas Pra-News dihitung dari konsensus Forecast vs Previous & konteks lintas aset sebelum rilis.',
+                      'Pre-News probabilities derive from Forecast vs Previous consensus & pre-release cross-asset context.'
+                    )}
+                  </p>
                 )}
-              </p>
+              </div>
             </div>
 
             {!isPreOff && antiSweepReasons.length > 0 ? (
@@ -3809,7 +3862,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                     : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
                 }`}
               >
-                {tr('High-Impact', 'High-Impact')}
+                {tr('Rilis Utama', 'Key Releases')}
               </button>
               <button
                 type="button"
@@ -3834,7 +3887,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={tr('Cari jadwal Pra-News USD (CPI, PPI, NFP, FOMC)...', 'Search upcoming USD release (CPI, PPI, NFP, FOMC)...')}
+              placeholder={tr('Cari jadwal Pra-News USD (CPI, PPI, NFP, ISM, JOLTS, ADP)...', 'Search upcoming USD release (CPI, PPI, NFP, ISM, JOLTS, ADP)...')}
               className="w-full h-9 pl-9 pr-4 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#0F172A] dark:text-[#F2F4F7] placeholder-[#526071] dark:placeholder-[#929BA9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 focus:border-[#0F172A] dark:focus:border-white"
             />
           </div>
@@ -4319,6 +4372,37 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                         BUY {threeSystemState.system1PreNews.buyProbability}% · MIXED {threeSystemState.system1PreNews.mixedProbability}% · SELL {threeSystemState.system1PreNews.sellProbability}%
                       </span>
                     </div>
+                    {(() => {
+                      const preDrivers = isEn
+                        ? threeSystemState.system1PreNews.reasonsEn
+                        : threeSystemState.system1PreNews.reasonsId;
+                      const items =
+                        preDrivers && preDrivers.length > 0
+                          ? preDrivers.slice(0, 2)
+                          : [
+                              isEn
+                                ? threeSystemState.system1PreNews.thesisEn
+                                : threeSystemState.system1PreNews.thesisId,
+                            ].filter(Boolean);
+                      if (items.length === 0) return null;
+                      return (
+                        <div className="pt-2 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-1">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#526071] dark:text-[#929BA9] block">
+                            {tr('Alasan Pre-News:', 'Pre-News Drivers:')}
+                          </span>
+                          <ul className="space-y-0.5 text-[11px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                            {items.map((reason, idx) => (
+                              <li key={idx} className="flex items-start gap-1.5">
+                                <span className="font-mono-numbers text-[#526071] dark:text-[#929BA9] shrink-0" aria-hidden="true">
+                                  —
+                                </span>
+                                <span className="text-editorial-justify">{reason}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="p-4 space-y-2">
@@ -4493,7 +4577,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                         : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
                     }`}
                   >
-                    {tr('High-Impact', 'High-Impact')}
+                    {tr('Rilis Utama', 'Key Releases')}
                   </button>
                 </div>
               </div>
@@ -4512,7 +4596,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                   type="text"
                   value={postNewsSearch}
                   onChange={(e) => setPostNewsSearch(e.target.value)}
-                  placeholder={tr('Cari arsip actual offline (CPI, PPI, NFP, PCE, FOMC)...', 'Search offline actuals (CPI, PPI, NFP, PCE, FOMC)...')}
+                  placeholder={tr('Cari arsip actual offline (CPI, PPI, NFP, ISM, JOLTS, ADP)...', 'Search offline actuals (CPI, PPI, NFP, ISM, JOLTS, ADP)...')}
                   className="w-full h-9 pl-9 pr-4 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#0F172A] dark:text-[#F2F4F7] placeholder-[#526071] dark:placeholder-[#929BA9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
                 />
               </div>
