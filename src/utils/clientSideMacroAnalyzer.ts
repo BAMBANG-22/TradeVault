@@ -30,6 +30,9 @@ import {
   computeFundamentalGoldCadenceSlot,
   normalizeCanonicalMacroTitleKey,
   isEventReleasedOrImminent,
+  isFedSpeechEvent,
+  isRelevantUsdMacroEvent,
+  isPrimaryHighImpactEvent,
 } from './macroNewsEngine';
 import {
   fetchClientForexFactoryCalendar,
@@ -433,6 +436,16 @@ export async function executeClientSideMacroAnalysis(
     });
     analyzedSnapshot.calendarEvents = hydrateEventsWithOfflineArchive(mergedCal, nowMs);
     if (anyActualUpdated) {
+      const targetClusterIds = new Set<string>([
+        analyzedSnapshot.scenarioMatrix.primaryEvent.id,
+        ...(analyzedSnapshot.scenarioMatrix.simultaneousEvents || []).map((e) => e.id),
+      ]);
+      const primaryClusterUpdated = mergedCal.some(
+        (ev, idx) =>
+          targetClusterIds.has(ev.id) &&
+          !isPlaceholderMacroValue(ev.actual) &&
+          isPlaceholderMacroValue(calendarEvents[idx]?.actual)
+      );
       const refreshed = analyzeMacroEvent({
         calendarEvents: analyzedSnapshot.calendarEvents,
         intermarketPulse: analyzedSnapshot.intermarketPulse,
@@ -443,8 +456,17 @@ export async function executeClientSideMacroAnalysis(
         modelUsed: analyzedSnapshot.modelUsed,
         priorCalendarEvents,
       });
-      analyzedSnapshot.scenarioMatrix = refreshed.scenarioMatrix;
-      analyzedSnapshot.dominantBias = refreshed.dominantBias;
+
+      if (analyzedSnapshot.sourceMode === 'GEMINI_AI' && !primaryClusterUpdated) {
+        analyzedSnapshot.scenarioMatrix = {
+          ...analyzedSnapshot.scenarioMatrix,
+          fomcPillarRecap: refreshed.scenarioMatrix.fomcPillarRecap,
+          preNewsFlow: refreshed.scenarioMatrix.preNewsFlow,
+        };
+      } else {
+        analyzedSnapshot.scenarioMatrix = refreshed.scenarioMatrix;
+        analyzedSnapshot.dominantBias = refreshed.dominantBias;
+      }
       analyzedSnapshot.dataFingerprint = refreshed.dataFingerprint;
     }
     analyzedSnapshot.isCalendarLiveFeed = true;
@@ -785,6 +807,51 @@ export async function executeClientSideFundamentalGoldAnalysis(options?: {
         source: h.source,
       })),
       externalEvents: (extendedFeeds?.externalEvents || []).slice(0, 6),
+      recentMacroActuals: calendarEvents
+        .filter((ev) => {
+          if (isFedSpeechEvent(ev.title) || isPlaceholderMacroValue(ev.actual)) return false;
+          if (
+            ev.impact === 'Low' &&
+            !isPrimaryHighImpactEvent(ev) &&
+            !isRelevantUsdMacroEvent(ev)
+          ) {
+            return false;
+          }
+          const ageDays = (Date.now() - new Date(ev.date).getTime()) / (24 * 60 * 60 * 1000);
+          return Number.isFinite(ageDays) && ageDays >= -0.05 && ageDays <= 21;
+        })
+        .sort((a, b) => {
+          const rank = (e: MacroCalendarEvent) =>
+            e.impact === 'High' ? 3 : e.impact === 'Medium' ? 2 : isPrimaryHighImpactEvent(e) ? 1 : 0;
+          if (rank(b) !== rank(a)) return rank(b) - rank(a);
+          return new Date(b.date).getTime() - new Date(a.date).getTime();
+        })
+        .slice(0, 8)
+        .map((ev) => ({
+          title: ev.title,
+          impact: ev.impact,
+          pillar: ev.pillar,
+          actual: ev.actual,
+          forecast: ev.forecast,
+          previous: ev.previous,
+          biasForGold: ev.eventBiasForGold,
+        })),
+      upcomingMacroCatalysts: calendarEvents
+        .filter((ev) => {
+          if (isFedSpeechEvent(ev.title) || !isPlaceholderMacroValue(ev.actual)) return false;
+          if (ev.impact !== 'High' && ev.impact !== 'Medium') return false;
+          const hrsAhead = (new Date(ev.date).getTime() - Date.now()) / (60 * 60 * 1000);
+          return Number.isFinite(hrsAhead) && hrsAhead > 0 && hrsAhead <= 72;
+        })
+        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
+        .slice(0, 5)
+        .map((ev) => ({
+          title: ev.title,
+          date: ev.date,
+          impact: ev.impact,
+          forecast: ev.forecast,
+          previous: ev.previous,
+        })),
     },
   };
 

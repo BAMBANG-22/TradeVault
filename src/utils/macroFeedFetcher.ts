@@ -14,6 +14,7 @@ import {
   classifyFomcPillar,
   isInverseUsdIndicator,
   isRelevantUsdMacroEvent,
+  isFedSpeechEvent,
   extractExternalG10AndChinaCalendarEvents,
   evaluateSingleEventForGold,
   filterAndScoreBreakingHeadlines,
@@ -420,7 +421,10 @@ export async function fetchClientForexFactoryCalendar(): Promise<MacroCalendarEv
       const stillMissingWireEvents = workingEvents.filter((ev) => {
         const evMs = new Date(ev.date).getTime();
         return (
-          (ev.impact === 'High' || ev.impact === 'Medium') &&
+          (ev.impact === 'High' ||
+            ev.impact === 'Medium' ||
+            isRelevantUsdMacroEvent({ title: ev.title, impact: ev.impact, country: 'USD' })) &&
+          !isFedSpeechEvent(ev.title) &&
           Number.isFinite(evMs) &&
           evMs <= nowMs - 30 * 1000 &&
           nowMs - evMs <= 72 * 60 * 60 * 1000 &&
@@ -575,12 +579,35 @@ export async function fetchClientYahooAsset(
           ? regPrice
           : latestCandleClose;
 
-      // Prioritize daily previousClose over 5-day chartPreviousClose for accurate intraday change
+      // Prioritize daily previousClose; when flat (0.00% change), KEEP dailyPrev and NEVER fall back to 5-day chartPrev!
       const dailyPrev = Number(meta.previousClose ?? meta.regularMarketPreviousClose);
       const chartPrev = Number(meta.chartPreviousClose);
+
+      let priorDayClose = NaN;
+      if (!Number.isFinite(dailyPrev) || dailyPrev <= 0) {
+        const regTimeSec = Number(meta.regularMarketTime);
+        const latestDayKey = Number.isFinite(regTimeSec) && regTimeSec > 0
+          ? new Date(regTimeSec * 1000).toISOString().slice(0, 10)
+          : timestamps.length > 0
+          ? new Date(Number(timestamps[timestamps.length - 1]) * 1000).toISOString().slice(0, 10)
+          : '';
+        for (let i = rawCloses.length - 1; i >= 0; i--) {
+          const c = Number(rawCloses[i]);
+          const ts = Number(timestamps[i]);
+          if (!Number.isFinite(c) || c <= 0 || !isWeekdayMarketTimestampSec(ts)) continue;
+          const barDay = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toISOString().slice(0, 10) : '';
+          if (latestDayKey && barDay && barDay < latestDayKey) {
+            priorDayClose = c;
+            break;
+          }
+        }
+      }
+
       const prev =
         Number.isFinite(dailyPrev) && dailyPrev > 0
           ? dailyPrev
+          : Number.isFinite(priorDayClose) && priorDayClose > 0
+          ? priorDayClose
           : Number.isFinite(chartPrev) && chartPrev > 0
           ? chartPrev
           : effectivePrice;
@@ -588,12 +615,7 @@ export async function fetchClientYahooAsset(
       if (Number.isFinite(effectivePrice) && effectivePrice > 0) {
         price = effectivePrice;
         hasLivePrice = true;
-        previousClose =
-          Number.isFinite(prev) && prev > 0 && Math.abs(effectivePrice - prev) > 1e-6
-            ? prev
-            : Number.isFinite(chartPrev) && chartPrev > 0
-            ? chartPrev
-            : effectivePrice;
+        previousClose = prev;
       }
     }
   } catch (err) {
@@ -899,10 +921,33 @@ async function fetchYahooQuoteNumbers(
     const targetUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodedTicker}?interval=5m&range=5d&_t=${Date.now()}`;
     const jsonStr = await fetchWithCorsProxy(targetUrl, 6500, 'application/json');
     const json = JSON.parse(jsonStr);
-    const meta = json?.chart?.result?.[0]?.meta;
+    const result = json?.chart?.result?.[0];
+    const meta = result?.meta;
     if (meta) {
       const regPrice = Number(meta.regularMarketPrice);
-      const prev = Number(meta.previousClose ?? meta.chartPreviousClose);
+      const dailyPrev = Number(meta.previousClose ?? meta.regularMarketPreviousClose);
+      let prev = dailyPrev;
+      if (!Number.isFinite(prev) || prev <= 0) {
+        const timestamps: any[] = result?.timestamp || [];
+        const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
+        const latestDay =
+          timestamps.length > 0
+            ? new Date(Number(timestamps[timestamps.length - 1]) * 1000).toISOString().slice(0, 10)
+            : '';
+        for (let i = rawCloses.length - 1; i >= 0; i--) {
+          const c = Number(rawCloses[i]);
+          const ts = Number(timestamps[i]);
+          if (!Number.isFinite(c) || c <= 0) continue;
+          const barDay = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toISOString().slice(0, 10) : '';
+          if (latestDay && barDay && barDay < latestDay) {
+            prev = c;
+            break;
+          }
+        }
+        if (!Number.isFinite(prev) || prev <= 0) {
+          prev = Number(meta.chartPreviousClose);
+        }
+      }
       return {
         price: Number.isFinite(regPrice) && regPrice > 0 ? regPrice : null,
         previousClose: Number.isFinite(prev) && prev > 0 ? prev : null,
@@ -919,10 +964,33 @@ export async function fetchClientVixPulse(): Promise<VixRiskPulse> {
     const targetUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent('^VIX')}?interval=5m&range=5d&_t=${Date.now()}`;
     const jsonStr = await fetchWithCorsProxy(targetUrl, 6500, 'application/json');
     const json = JSON.parse(jsonStr);
-    const meta = json?.chart?.result?.[0]?.meta;
+    const result = json?.chart?.result?.[0];
+    const meta = result?.meta;
     if (meta) {
       const regPrice = Number(meta.regularMarketPrice);
-      const prev = Number(meta.previousClose ?? meta.chartPreviousClose);
+      const dailyPrev = Number(meta.previousClose ?? meta.regularMarketPreviousClose);
+      let prev = dailyPrev;
+      if (!Number.isFinite(prev) || prev <= 0) {
+        const timestamps: any[] = result?.timestamp || [];
+        const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
+        const latestDay =
+          timestamps.length > 0
+            ? new Date(Number(timestamps[timestamps.length - 1]) * 1000).toISOString().slice(0, 10)
+            : '';
+        for (let i = rawCloses.length - 1; i >= 0; i--) {
+          const c = Number(rawCloses[i]);
+          const ts = Number(timestamps[i]);
+          if (!Number.isFinite(c) || c <= 0) continue;
+          const barDay = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toISOString().slice(0, 10) : '';
+          if (latestDay && barDay && barDay < latestDay) {
+            prev = c;
+            break;
+          }
+        }
+        if (!Number.isFinite(prev) || prev <= 0) {
+          prev = Number(meta.chartPreviousClose);
+        }
+      }
       if (Number.isFinite(regPrice) && regPrice > 0) {
         const previousClose = Number.isFinite(prev) && prev > 0 ? prev : regPrice;
         const changePercent =
@@ -1237,8 +1305,17 @@ export async function fetchClientExtendedAsset(params: {
     const json = JSON.parse(jsonStr);
     const result = json?.chart?.result?.[0];
     const meta = result?.meta;
+    const rawTimestamps: any[] = result?.timestamp || [];
     const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
-    const closes = rawCloses.map(Number).filter((n) => Number.isFinite(n) && n > 0);
+    const dailyBars: Array<{ ts: number; close: number }> = [];
+    for (let i = 0; i < rawCloses.length; i++) {
+      const c = Number(rawCloses[i]);
+      const ts = Number(rawTimestamps[i]);
+      if (Number.isFinite(c) && c > 0) {
+        dailyBars.push({ ts: Number.isFinite(ts) ? ts : 0, close: c });
+      }
+    }
+    const closes = dailyBars.map((b) => b.close);
     const latestClose = closes.length > 0 ? closes[closes.length - 1] : NaN;
     const regPrice = Number(meta?.regularMarketPrice);
     const price = Number.isFinite(regPrice) && regPrice > 0 ? regPrice : latestClose;
@@ -1247,13 +1324,29 @@ export async function fetchClientExtendedAsset(params: {
       return unavailable();
     }
 
-    const prevDaily = Number(meta?.previousClose ?? meta?.chartPreviousClose);
-    const previousClose =
-      Number.isFinite(prevDaily) && prevDaily > 0
-        ? prevDaily
-        : closes.length >= 2
-        ? closes[closes.length - 2]
+    // IMPORTANT: On Yahoo range=1mo, meta.previousClose is undefined and meta.chartPreviousClose is 1 MONTH AGO!
+    // Never fall back to chartPreviousClose for 1D changePercent when daily bars are available.
+    const metaPrev = Number(meta?.previousClose ?? meta?.regularMarketPreviousClose);
+    let previousClose = Number.isFinite(metaPrev) && metaPrev > 0 ? metaPrev : NaN;
+    if (!Number.isFinite(previousClose) || previousClose <= 0) {
+      const lastBar = dailyBars[dailyBars.length - 1];
+      const prevBar = dailyBars.length >= 2 ? dailyBars[dailyBars.length - 2] : undefined;
+      const regTimeSec = Number(meta?.regularMarketTime);
+      const lastBarMatchesSession = Boolean(
+        lastBar &&
+          prevBar &&
+          ((Number.isFinite(regTimeSec) &&
+            regTimeSec > 0 &&
+            lastBar.ts > 0 &&
+            Math.abs(regTimeSec - lastBar.ts) < 20 * 3600) ||
+            Math.abs(price - lastBar.close) / price < 0.0015)
+      );
+      previousClose = lastBarMatchesSession
+        ? prevBar!.close
+        : lastBar
+        ? lastBar.close
         : price;
+    }
 
     const changePercent =
       previousClose > 0 ? Number((((price - previousClose) / previousClose) * 100).toFixed(2)) : 0;

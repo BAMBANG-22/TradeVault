@@ -36,6 +36,7 @@ import {
 import {
   isFedSpeechEvent,
   isPrimaryHighImpactEvent,
+  isRelevantUsdMacroEvent,
   loadLocalCachedCmeFedWatchSync,
   loadLocalCachedFundamentalGoldSnapshotSync,
   loadLocalCachedMacroSnapshotSync,
@@ -1939,26 +1940,42 @@ export function buildAgentDeskContext(
     : [];
 
   const todayEvents = allCalendarFormatted
-    .filter((ev) => ev.localDate === todayDateKey && (ev.isKeyMarketMover || ev.impact === 'High' || ev.impact === 'Medium' || ev.isFedSpeech))
-    .slice(0, 12);
+    .filter(
+      (ev) =>
+        ev.localDate === todayDateKey &&
+        (ev.isKeyMarketMover ||
+          ev.impact === 'High' ||
+          ev.impact === 'Medium' ||
+          ev.isFedSpeech ||
+          (ev.impact === 'Low' && isRelevantUsdMacroEvent({ title: ev.title, impact: ev.impact, country: 'USD' })))
+    )
+    .slice(0, 14);
 
   const upcomingImportantEvents = allCalendarFormatted
     .filter(
       (ev) =>
         ev.localDate > todayDateKey &&
-        (ev.isKeyMarketMover || ev.impact === 'High' || ev.impact === 'Medium' || ev.isFedSpeech)
+        (ev.isKeyMarketMover ||
+          ev.impact === 'High' ||
+          ev.impact === 'Medium' ||
+          ev.isFedSpeech ||
+          (ev.impact === 'Low' && isRelevantUsdMacroEvent({ title: ev.title, impact: ev.impact, country: 'USD' })))
     )
-    .slice(0, 10);
+    .slice(0, 12);
 
   const recentReleasedEvents = allCalendarFormatted
     .filter(
       (ev) =>
         ev.localDate <= todayDateKey &&
+        !ev.isFedSpeech &&
         ev.actual.length > 0 &&
         !/^[-—?]+$/.test(ev.actual) &&
-        (ev.isKeyMarketMover || ev.impact === 'High' || ev.impact === 'Medium')
+        (ev.isKeyMarketMover ||
+          ev.impact === 'High' ||
+          ev.impact === 'Medium' ||
+          (ev.impact === 'Low' && isRelevantUsdMacroEvent({ title: ev.title, impact: ev.impact, country: 'USD' })))
     )
-    .slice(-6)
+    .slice(-8)
     .reverse();
 
   const macroCompact = macro

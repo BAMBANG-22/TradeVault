@@ -43,6 +43,7 @@ import {
   parseGoogleNewsRssItemsFromXml,
   extractVerifiedActualFromWireHeadlines,
   normalizeCanonicalMacroTitleKey,
+  computeLeadingIndicatorChain,
 } from './src/utils/macroNewsEngine';
 import { isMarketDay } from './src/utils/date';
 import {
@@ -1917,9 +1918,9 @@ async function fetchForexFactoryCalendarViaGoogleSearch(): Promise<any[]> {
   });
 
   const todayIso = new Date().toISOString().slice(0, 10);
-  const calendarPrompt = `Today is ${todayIso}. Search the live web (ForexFactory / Investing.com US economic calendar for this week and next week) for upcoming and recent USD High-Impact and Medium-Impact economic releases (such as CPI, Core CPI, PPI, Core PPI, NFP, Unemployment Rate, FOMC, PCE, Core PCE, GDP, Retail Sales, ISM PMI, Unemployment Claims).
+  const calendarPrompt = `Today is ${todayIso}. Search the live web (ForexFactory / Investing.com US economic calendar for this week and next week) for upcoming and recent USD High-Impact, Medium-Impact, and key quantitative Low-Impact economic releases (such as CPI, Core CPI, PPI, Core PPI, NFP, Unemployment Rate, Average Hourly Earnings, FOMC, PCE, Core PCE, GDP, Retail Sales, ISM Manufacturing/Services PMI & Prices, Flash/Final Manufacturing & Services PMI, ADP Non-Farm Employment Change, Unemployment Claims, JOLTS, Challenger Job Cuts, Chicago PMI, Durable Goods, Factory Orders, Personal Spending/Income, Import Prices). Exclude Fed speeches and oil/gas inventory reports.
 Return ONLY a valid JSON array (no markdown fences) where each object has:
-{ "title": string, "country": "USD", "date": "ISO-8601 UTC timestamp e.g. 2026-11-13T13:30:00Z", "impact": "High" | "Medium", "previous": string, "forecast": string, "actual": string }
+{ "title": string, "country": "USD", "date": "ISO-8601 UTC timestamp e.g. 2026-11-13T13:30:00Z", "impact": "High" | "Medium" | "Low", "previous": string, "forecast": string, "actual": string }
 CRITICAL RULE: Do NOT invent or fabricate numbers. Only include events whose exact Previous and Forecast (and Actual if released) are verified from live search results. If no verified calendar figures are found, return [].`;
 
   for (const model of candidateModels) {
@@ -1980,10 +1981,33 @@ async function fetchServerYahooRawQuote(
     clearTimeout(timeout);
     if (res.ok) {
       const json = await res.json();
-      const meta = json?.chart?.result?.[0]?.meta;
+      const result = json?.chart?.result?.[0];
+      const meta = result?.meta;
       if (meta) {
         const regPrice = Number(meta.regularMarketPrice);
-        const prev = Number(meta.previousClose ?? meta.chartPreviousClose);
+        const dailyPrev = Number(meta.previousClose ?? meta.regularMarketPreviousClose);
+        let prev = dailyPrev;
+        if (!Number.isFinite(prev) || prev <= 0) {
+          const timestamps: any[] = result?.timestamp || [];
+          const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
+          const latestDay =
+            timestamps.length > 0
+              ? new Date(Number(timestamps[timestamps.length - 1]) * 1000).toISOString().slice(0, 10)
+              : '';
+          for (let i = rawCloses.length - 1; i >= 0; i--) {
+            const c = Number(rawCloses[i]);
+            const ts = Number(timestamps[i]);
+            if (!Number.isFinite(c) || c <= 0) continue;
+            const barDay = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toISOString().slice(0, 10) : '';
+            if (latestDay && barDay && barDay < latestDay) {
+              prev = c;
+              break;
+            }
+          }
+          if (!Number.isFinite(prev) || prev <= 0) {
+            prev = Number(meta.chartPreviousClose);
+          }
+        }
         return {
           price: Number.isFinite(regPrice) && regPrice > 0 ? regPrice : null,
           previousClose: Number.isFinite(prev) && prev > 0 ? prev : null,
@@ -2289,7 +2313,7 @@ function matchTradingViewActualForEvent(
     const tvScale = String(tv.scale || '').trim();
 
     // Strict unit & scale compatibility
-    if (ffUnit === '%' && tvUnit !== '%') continue;
+    if (ffUnit === '%' && (tvUnit !== '%' || Boolean(tvScale))) continue;
     if ((ffUnit === 'K' || ffUnit === 'M' || ffUnit === 'B') && tvUnit === '%') continue;
 
     // Strict period compatibility
@@ -2342,12 +2366,30 @@ function matchTradingViewActualForEvent(
       if (tvText.includes('ism manufacturing prices')) score += 70;
     } else if (t.includes('ism services prices')) {
       if (tvText.includes('ism services prices')) score += 70;
+    } else if (t.includes('final manufacturing pmi')) {
+      if (!tvText.includes('ism') && !tvText.includes('flash') && tvText.includes('manufacturing') && tvText.includes('pmi')) {
+        score += tvText.includes('final') ? 75 : 65;
+      }
     } else if (t.includes('flash manufacturing pmi') || t.includes('s&p global manufacturing pmi')) {
-      if (!tvText.includes('ism') && tvText.includes('manufacturing') && tvText.includes('pmi')) score += 70;
+      if (!tvText.includes('ism') && !tvText.includes('final') && tvText.includes('manufacturing') && tvText.includes('pmi')) {
+        score += tvText.includes('flash') ? 75 : 68;
+      }
+    } else if (t.includes('final services pmi')) {
+      if (!tvText.includes('ism') && !tvText.includes('flash') && tvText.includes('services') && tvText.includes('pmi')) {
+        score += tvText.includes('final') ? 75 : 65;
+      }
     } else if (t.includes('flash services pmi') || t.includes('s&p global services pmi')) {
-      if (!tvText.includes('ism') && tvText.includes('services') && tvText.includes('pmi')) score += 70;
+      if (!tvText.includes('ism') && !tvText.includes('final') && tvText.includes('services') && tvText.includes('pmi')) {
+        score += tvText.includes('flash') ? 75 : 68;
+      }
+    } else if (t.includes('final composite pmi')) {
+      if (!tvText.includes('ism') && !tvText.includes('flash') && tvText.includes('composite') && tvText.includes('pmi')) {
+        score += tvText.includes('final') ? 75 : 65;
+      }
     } else if (t.includes('flash composite pmi') || t.includes('s&p global composite pmi')) {
-      if (!tvText.includes('ism') && tvText.includes('composite') && tvText.includes('pmi')) score += 70;
+      if (!tvText.includes('ism') && !tvText.includes('final') && tvText.includes('composite') && tvText.includes('pmi')) {
+        score += tvText.includes('flash') ? 75 : 68;
+      }
     } else if (t.includes('chicago pmi')) {
       if (tvText.includes('chicago pmi')) score += 70;
     } else if (t.includes('philly fed') || t.includes('philadelphia fed')) {
@@ -2366,6 +2408,20 @@ function matchTradingViewActualForEvent(
       if (tvText.includes('durable goods')) score += 65;
     } else if (t.includes('factory orders')) {
       if (tvText.includes('factory orders')) score += 65;
+    } else if (t.includes('personal spending')) {
+      if (tvText.includes('personal spending')) score += 65;
+    } else if (t.includes('personal income')) {
+      if (tvText.includes('personal income')) score += 65;
+    } else if (t.includes('import prices')) {
+      if (tvText.includes('import prices')) score += 65;
+    } else if (t.includes('export prices')) {
+      if (tvText.includes('export prices')) score += 65;
+    } else if (t.includes('challenger job cuts')) {
+      if (tvText.includes('challenger')) score += 70;
+    } else if (t.includes('unit labor costs')) {
+      if (tvText.includes('unit labor')) score += 65;
+    } else if (t.includes('nonfarm productivity') || t.includes('non-farm productivity')) {
+      if (tvText.includes('productivity')) score += 65;
     } else if (t.includes('existing home sales')) {
       if (tvText.includes('existing home sales')) score += 65;
     } else if (t.includes('new home sales')) {
@@ -2436,7 +2492,9 @@ async function enrichMissingActualsViaServerGoogleNewsRss(
   const missingWireTargets = events.filter((ev) => {
     const evMs = new Date(ev.date).getTime();
     return (
-      (ev.impact === 'High' || ev.impact === 'Medium') &&
+      (ev.impact === 'High' ||
+        ev.impact === 'Medium' ||
+        isRelevantUsdMacroEvent({ title: ev.title, impact: ev.impact, country: 'USD' })) &&
       !isFedSpeechEvent(ev.title) &&
       (!ev.actual || !ev.actual.trim()) &&
       (ev.forecastNum !== null || ev.previousNum !== null) &&
@@ -2605,7 +2663,12 @@ async function fetchForexFactoryUsdCalendar(): Promise<MacroCalendarEvent[]> {
       const evTs = new Date(item.date || 0).getTime();
       const hasNums = String(item.forecast ?? "").trim() || String(item.previous ?? item.prev ?? "").trim();
       const isEligibleImpact =
-        impact === "high" || (impact === "medium" && Number.isFinite(evTs) && nowTs - evTs <= 48 * 60 * 60 * 1000);
+        impact === "high" ||
+        (impact === "medium" && Number.isFinite(evTs) && nowTs - evTs <= 72 * 60 * 60 * 1000) ||
+        (impact === "low" &&
+          Number.isFinite(evTs) &&
+          nowTs - evTs <= 72 * 60 * 60 * 1000 &&
+          isRelevantUsdMacroEvent(item));
       return isEligibleImpact && !act && Boolean(hasNums) && !isFedSpeechEvent(String(item.title || "")) && !isNaN(evTs) && evTs < nowTs - 5 * 60 * 1000;
     });
 
@@ -2805,12 +2868,40 @@ async function fetchYahooAssetPulse(
         const effectivePrice =
           Number.isFinite(regPrice) && regPrice > 0 ? regPrice : latestCandleClose;
 
-        // Prioritize daily previousClose over 5-day chartPreviousClose for accurate intraday change
+        // Prioritize daily previousClose; when flat (0.00% change), keep dailyPrev instead of falling back to 5-day chartPrev
         const dailyPrev = Number(meta.previousClose ?? meta.regularMarketPreviousClose);
         const chartPrev = Number(meta.chartPreviousClose);
+        let priorDayClose = NaN;
+        if (!Number.isFinite(dailyPrev) || dailyPrev <= 0) {
+          const regTimeSec = Number(meta.regularMarketTime);
+          const latestDayKey =
+            Number.isFinite(regTimeSec) && regTimeSec > 0
+              ? new Date(regTimeSec * 1000).toISOString().slice(0, 10)
+              : timestamps.length > 0
+              ? new Date(Number(timestamps[timestamps.length - 1]) * 1000).toISOString().slice(0, 10)
+              : '';
+          for (let i = rawCloses.length - 1; i >= 0; i--) {
+            const c = Number(rawCloses[i]);
+            const ts = Number(timestamps[i]);
+            if (
+              !Number.isFinite(c) ||
+              c <= 0 ||
+              (typeof ts === 'number' && !isMarketDay(ts, { useUtc: true, enforceFridayCloseUtc: true }))
+            ) {
+              continue;
+            }
+            const barDay = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toISOString().slice(0, 10) : '';
+            if (latestDayKey && barDay && barDay < latestDayKey) {
+              priorDayClose = c;
+              break;
+            }
+          }
+        }
         const prev =
           Number.isFinite(dailyPrev) && dailyPrev > 0
             ? dailyPrev
+            : Number.isFinite(priorDayClose) && priorDayClose > 0
+            ? priorDayClose
             : Number.isFinite(chartPrev) && chartPrev > 0
             ? chartPrev
             : effectivePrice;
@@ -2818,12 +2909,7 @@ async function fetchYahooAssetPulse(
         if (Number.isFinite(effectivePrice) && effectivePrice > 0) {
           price = effectivePrice;
           hasLivePrice = true;
-          previousClose =
-            Number.isFinite(prev) && prev > 0 && Math.abs(effectivePrice - prev) > 1e-6
-              ? prev
-              : Number.isFinite(chartPrev) && chartPrev > 0
-              ? chartPrev
-              : effectivePrice;
+          previousClose = prev;
         }
       }
     }
@@ -2964,10 +3050,33 @@ async function fetchServerVixPulse(): Promise<VixRiskPulse> {
     clearTimeout(timeout);
     if (res.ok) {
       const json = await res.json();
-      const meta = json?.chart?.result?.[0]?.meta;
+      const result = json?.chart?.result?.[0];
+      const meta = result?.meta;
       if (meta) {
         const regPrice = Number(meta.regularMarketPrice);
-        const prev = Number(meta.previousClose ?? meta.chartPreviousClose);
+        const dailyPrev = Number(meta.previousClose ?? meta.regularMarketPreviousClose);
+        let prev = dailyPrev;
+        if (!Number.isFinite(prev) || prev <= 0) {
+          const timestamps: any[] = result?.timestamp || [];
+          const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
+          const latestDay =
+            timestamps.length > 0
+              ? new Date(Number(timestamps[timestamps.length - 1]) * 1000).toISOString().slice(0, 10)
+              : '';
+          for (let i = rawCloses.length - 1; i >= 0; i--) {
+            const c = Number(rawCloses[i]);
+            const ts = Number(timestamps[i]);
+            if (!Number.isFinite(c) || c <= 0) continue;
+            const barDay = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toISOString().slice(0, 10) : '';
+            if (latestDay && barDay && barDay < latestDay) {
+              prev = c;
+              break;
+            }
+          }
+          if (!Number.isFinite(prev) || prev <= 0) {
+            prev = Number(meta.chartPreviousClose);
+          }
+        }
         if (Number.isFinite(regPrice) && regPrice > 0) {
           const previousClose = Number.isFinite(prev) && prev > 0 ? prev : regPrice;
           const changePercent =
@@ -3762,7 +3871,11 @@ app.post('/api/macro-news/analyze', async (req, res) => {
         const evMs = new Date(ev.date).getTime();
         const isEligibleImpact =
           ev.impact === 'High' ||
-          (ev.impact === 'Medium' && Number.isFinite(evMs) && nowMs - evMs <= 72 * 60 * 60 * 1000);
+          (ev.impact === 'Medium' && Number.isFinite(evMs) && nowMs - evMs <= 72 * 60 * 60 * 1000) ||
+          (ev.impact === 'Low' &&
+            Number.isFinite(evMs) &&
+            nowMs - evMs <= 72 * 60 * 60 * 1000 &&
+            isRelevantUsdMacroEvent(ev));
         return (
           isEligibleImpact &&
           !isFedSpeechEvent(ev.title) &&
@@ -3857,13 +3970,38 @@ app.post('/api/macro-news/analyze', async (req, res) => {
         ? cachedCmeFedWatch.data
         : serverFeeds.cmeFedWatch;
 
-      const resolvedCalendar = await enrichPastMissingActuals(
+      const rawPrimaryList =
         serverFeeds.calendarEvents.length > 0
           ? serverFeeds.calendarEvents
           : Array.isArray(clientFeeds?.calendarEvents) && clientFeeds!.calendarEvents!.length > 0
           ? clientFeeds!.calendarEvents!
-          : cachedMacroFeeds?.calendarEvents || []
-      );
+          : cachedMacroFeeds?.calendarEvents || [];
+
+      // Preserve multi-week released High/Med/relevant-Low history from client archive + server backfill even during forceRefresh
+      const mergedCalByKey = new Map<string, MacroCalendarEvent>();
+      const nowMergeMs = Date.now();
+      for (const ev of rawPrimaryList) {
+        const k = `${normalizeCanonicalMacroTitleKey(ev.title)}|${String(ev.date || '').slice(0, 10)}`;
+        mergedCalByKey.set(k, ev);
+      }
+      const supplementalPools = [
+        ...(Array.isArray(clientFeeds?.calendarEvents) ? clientFeeds!.calendarEvents! : []),
+        ...(cachedHistoryBackfill?.events || []),
+      ];
+      for (const ev of supplementalPools) {
+        if (!ev || !ev.title) continue;
+        const evMs = new Date(ev.date).getTime();
+        const ageDays = Number.isFinite(evMs) ? (nowMergeMs - evMs) / (24 * 60 * 60 * 1000) : 99;
+        if (ageDays > 45 || ageDays < -14) continue;
+        const k = `${normalizeCanonicalMacroTitleKey(ev.title)}|${String(ev.date || '').slice(0, 10)}`;
+        const existing = mergedCalByKey.get(k);
+        if (!existing) {
+          mergedCalByKey.set(k, ev);
+        } else if ((!existing.actual || !existing.actual.trim()) && ev.actual && ev.actual.trim()) {
+          mergedCalByKey.set(k, { ...existing, actual: ev.actual, actualNum: ev.actualNum, eventBiasForGold: ev.eventBiasForGold, biasReasonId: ev.biasReasonId, biasReasonEn: ev.biasReasonEn });
+        }
+      }
+      const resolvedCalendar = await enrichPastMissingActuals(Array.from(mergedCalByKey.values()));
 
       const resolvedIntermarket = mergeIntermarketPulseSet(
         serverFeeds.intermarketPulse,
@@ -3890,13 +4028,18 @@ app.post('/api/macro-news/analyze', async (req, res) => {
 
     const resolvedNewsKey = getNewsGeminiApiKeys()[0] || '';
     const nowCutoffMs = Date.now() - 5 * 60 * 1000;
-    const pastMissing = (feeds.calendarEvents || []).filter(
-      (ev) =>
+    const pastMissing = (feeds.calendarEvents || []).filter((ev) => {
+      const evMs = new Date(ev.date).getTime();
+      return (
         (!ev.actual || !ev.actual.trim()) &&
         !isFedSpeechEvent(ev.title) &&
+        isRelevantUsdMacroEvent(ev) &&
         (ev.forecastNum !== null || ev.previousNum !== null) &&
-        new Date(ev.date).getTime() < nowCutoffMs
-    );
+        Number.isFinite(evMs) &&
+        evMs < nowCutoffMs &&
+        nowCutoffMs - evMs <= 7 * 24 * 60 * 60 * 1000
+      );
+    });
     if (pastMissing.length > 0 && resolvedNewsKey) {
       const actualMap = await fetchPastActualsViaGoogleSearch(pastMissing, resolvedNewsKey);
       if (Object.keys(actualMap).length > 0) {
@@ -4000,30 +4143,87 @@ app.post('/api/macro-news/analyze', async (req, res) => {
 
     const candidateModels = NEWS_MODEL_CASCADE;
 
+    const primaryTargetEv = baselineSnapshot.scenarioMatrix.primaryEvent;
+    const clusterIdSet = new Set<string>([
+      primaryTargetEv.id,
+      ...(baselineSnapshot.scenarioMatrix.simultaneousEvents || []).map((e) => e.id),
+    ]);
+    const leadingChainForPrompt = computeLeadingIndicatorChain(
+      primaryTargetEv,
+      feeds.calendarEvents,
+      clusterIdSet
+    );
+    const leadingTitleSet = new Set(
+      leadingChainForPrompt.signals.map((s) =>
+        normalizeCanonicalMacroTitleKey(s.title.replace(/\s*\[(Low|Med)\]\s*$/i, ''))
+      )
+    );
+
+    const isServerPromptNoise = (title: string) =>
+      /\b(BOND AUCTION|BILL AUCTION|NOTE AUCTION|CRUDE OIL INVENTORIES|NATURAL GAS|EXISTING HOME|NEW HOME|PENDING HOME|BUILDING PERMITS|HOUSING STARTS|CONSUMER CREDIT|WHOLESALE|REDBOOK|MORTGAGE|VEHICLE SALES|OPTIMISM)\b/i.test(
+        title
+      );
+
     const recentReleasedActuals = feeds.calendarEvents
       .filter(
         (ev) =>
-          ev.id !== baselineSnapshot.scenarioMatrix.primaryEvent.id &&
+          !clusterIdSet.has(ev.id) &&
+          !isFedSpeechEvent(ev.title) &&
+          !isServerPromptNoise(ev.title) &&
+          (ev.impact !== 'Low' || isPrimaryHighImpactEvent(ev) || isRelevantUsdMacroEvent(ev)) &&
           ev.actualNum !== null &&
           new Date(ev.date).getTime() <= Date.now()
       )
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-      .slice(0, 8);
+      .sort((a, b) => {
+        const aLead = leadingTitleSet.has(normalizeCanonicalMacroTitleKey(a.title)) ? 1 : 0;
+        const bLead = leadingTitleSet.has(normalizeCanonicalMacroTitleKey(b.title)) ? 1 : 0;
+        if (aLead !== bLead) return bLead - aLead;
+        const aPillar = a.pillar === primaryTargetEv.pillar ? 1 : 0;
+        const bPillar = b.pillar === primaryTargetEv.pillar ? 1 : 0;
+        if (aPillar !== bPillar) return bPillar - aPillar;
+        return new Date(b.date).getTime() - new Date(a.date).getTime();
+      })
+      .slice(0, 10);
+
+    const imminentLeadingForecasts = feeds.calendarEvents
+      .filter((ev) => {
+        if (clusterIdSet.has(ev.id) || isFedSpeechEvent(ev.title) || ev.actualNum !== null) return false;
+        if (ev.forecastNum === null || isServerPromptNoise(ev.title)) return false;
+        const tMs = new Date(ev.date).getTime();
+        const pMs = new Date(primaryTargetEv.date).getTime();
+        if (!Number.isFinite(tMs) || !Number.isFinite(pMs) || tMs > pMs || pMs - tMs > 7 * 24 * 60 * 60 * 1000) {
+          return false;
+        }
+        return leadingTitleSet.has(normalizeCanonicalMacroTitleKey(ev.title)) || isPrimaryHighImpactEvent(ev);
+      })
+      .slice(0, 4);
+
     const mergedSupportMap = new Map<string, MacroCalendarEvent>();
-    for (const ev of [...recentReleasedActuals, ...getSupportingContextEvents(feeds.calendarEvents)]) {
+    for (const ev of [
+      ...recentReleasedActuals,
+      ...imminentLeadingForecasts,
+      ...getSupportingContextEvents(feeds.calendarEvents).filter((e) => !isServerPromptNoise(e.title)),
+    ]) {
+      if (clusterIdSet.has(ev.id)) continue;
       const k = ev.id || `${ev.title}|${ev.date}`;
       if (!mergedSupportMap.has(k)) mergedSupportMap.set(k, ev);
     }
 
     const promptPayload = {
-      primaryEvent: baselineSnapshot.scenarioMatrix.primaryEvent,
+      primaryEvent: primaryTargetEv,
       simultaneousEvents: baselineSnapshot.scenarioMatrix.simultaneousEvents,
+      leadingIndicatorChain: {
+        direction: leadingChainForPrompt.direction,
+        summaryId: leadingChainForPrompt.summaryId,
+        signals: leadingChainForPrompt.signals,
+      },
       supportingContextEvents: Array.from(mergedSupportMap.values())
         .slice(0, 14)
         .map((ev) => ({
           title: ev.title,
           date: ev.date,
           impact: ev.impact,
+          pillar: ev.pillar,
           previous: ev.previous,
           forecast: ev.forecast,
           actual: ev.actual,
@@ -4063,21 +4263,47 @@ app.post('/api/macro-news/analyze', async (req, res) => {
         keywords: h.matchedKeywords,
         channel: h.channelType,
       })),
-      deterministicBaseline: {
-        buyProbability: baselineSnapshot.scenarioMatrix.buyProbability,
-        sellProbability: baselineSnapshot.scenarioMatrix.sellProbability,
-        mixedProbability: baselineSnapshot.scenarioMatrix.mixedProbability,
-        dominantBias: baselineSnapshot.scenarioMatrix.dominantBias,
-        dynamicPivotTriggered: baselineSnapshot.scenarioMatrix.dynamicPivotTriggered,
-        evaluationMode: baselineSnapshot.scenarioMatrix.evaluationMode || 'INDIVIDUAL_RELEASE',
-        hasSpeechEvent: baselineSnapshot.scenarioMatrix.dualHorizon?.hasSpeechEvent ?? false,
-        speechEventsNearby: baselineSnapshot.scenarioMatrix.dualHorizon?.speechEventsNearby ?? [],
-        isPricedIn: baselineSnapshot.scenarioMatrix.dualHorizon?.isPricedIn ?? false,
-        move6hUsd: baselineSnapshot.scenarioMatrix.dualHorizon?.move6hUsd ?? 0,
-        atr14_1h: baselineSnapshot.scenarioMatrix.dualHorizon?.atr14_1h ?? 12.0,
-        movementType: baselineSnapshot.scenarioMatrix.dualHorizon?.movementType ?? 'TWO_WAY_SWEEP_FIRST',
-        movementBadgeId: baselineSnapshot.scenarioMatrix.dualHorizon?.movementBadgeId ?? 'TIPE PERGERAKAN: [2 ARAH — SWEEP FIRST]',
-      },
+      deterministicBaseline: (() => {
+        const clusterEvs = [
+          baselineSnapshot.scenarioMatrix.primaryEvent,
+          ...(baselineSnapshot.scenarioMatrix.simultaneousEvents || []),
+        ];
+        const clusterBuyCount = clusterEvs.filter((e) => e.eventBiasForGold === 'BUY').length;
+        const clusterSellCount = clusterEvs.filter((e) => e.eventBiasForGold === 'SELL').length;
+        const clusterMixedCount = clusterEvs.filter((e) => e.eventBiasForGold === 'MIXED').length;
+        const clusterDirection =
+          clusterBuyCount > 0 && clusterSellCount === 0
+            ? 'BUY'
+            : clusterSellCount > 0 && clusterBuyCount === 0
+            ? 'SELL'
+            : clusterBuyCount > 0 && clusterSellCount > 0
+            ? 'CONFLICTING_MIXED'
+            : 'NEUTRAL';
+        return {
+          buyProbability: baselineSnapshot.scenarioMatrix.buyProbability,
+          sellProbability: baselineSnapshot.scenarioMatrix.sellProbability,
+          mixedProbability: baselineSnapshot.scenarioMatrix.mixedProbability,
+          dominantBias: baselineSnapshot.scenarioMatrix.dominantBias,
+          simultaneousAlignment: baselineSnapshot.scenarioMatrix.simultaneousAlignment,
+          calendarClusterConsensus: {
+            direction: clusterDirection,
+            buyCount: clusterBuyCount,
+            sellCount: clusterSellCount,
+            mixedCount: clusterMixedCount,
+          },
+          dynamicPivotTriggered: baselineSnapshot.scenarioMatrix.dynamicPivotTriggered,
+          evaluationMode: baselineSnapshot.scenarioMatrix.evaluationMode || 'INDIVIDUAL_RELEASE',
+          hasSpeechEvent: baselineSnapshot.scenarioMatrix.dualHorizon?.hasSpeechEvent ?? false,
+          speechEventsNearby: baselineSnapshot.scenarioMatrix.dualHorizon?.speechEventsNearby ?? [],
+          isPricedIn: baselineSnapshot.scenarioMatrix.dualHorizon?.isPricedIn ?? false,
+          move6hUsd: baselineSnapshot.scenarioMatrix.dualHorizon?.move6hUsd ?? 0,
+          atr14_1h: baselineSnapshot.scenarioMatrix.dualHorizon?.atr14_1h ?? 12.0,
+          movementType: baselineSnapshot.scenarioMatrix.dualHorizon?.movementType ?? 'TWO_WAY_SWEEP_FIRST',
+          movementBadgeId: baselineSnapshot.scenarioMatrix.dualHorizon?.movementBadgeId ?? 'TIPE PERGERAKAN: [2 ARAH — SWEEP FIRST]',
+          reconciliationRule:
+            'STRICT AUDIT RULE: Never invert dominantBias opposite to deterministicBaseline.dominantBias or invent dynamicPivotTriggered=true when deterministicBaseline.dynamicPivotTriggered is false and calendarClusterConsensus aligns with deterministicBaseline. Never claim labor/inflation data is strong if Forecast < Previous.',
+        };
+      })(),
     };
 
     // Multi-Agent Office Division A (Trade News): Groq primary -> OpenRouter backup drafts initial memo,
@@ -4254,6 +4480,20 @@ app.post('/api/macro-news/analyze', async (req, res) => {
     }
 
     const aiParsed = parseAiJsonResponse(aiResponseText);
+    const baseMatrix = baselineSnapshot.scenarioMatrix;
+    const baseBuy = baseMatrix.buyProbability;
+    const baseSell = baseMatrix.sellProbability;
+    const baseMixed = baseMatrix.mixedProbability;
+    const baseBias = baseMatrix.dominantBias;
+    const basePivot = Boolean(baseMatrix.dynamicPivotTriggered);
+
+    const clusterEvs = [baseMatrix.primaryEvent, ...(baseMatrix.simultaneousEvents || [])];
+    const clusterBuyCount = clusterEvs.filter((e) => e.eventBiasForGold === 'BUY').length;
+    const clusterSellCount = clusterEvs.filter((e) => e.eventBiasForGold === 'SELL').length;
+    const clusterHasActual = clusterEvs.some(
+      (e) => Boolean(e.actual && e.actual.trim() && e.actual.trim() !== '-')
+    );
+
     let buyProb = Number(aiParsed.buyProbability);
     let sellProb = Number(aiParsed.sellProbability);
     let mixedProb = Number(aiParsed.mixedProbability);
@@ -4264,9 +4504,9 @@ app.post('/api/macro-news/analyze', async (req, res) => {
       !Number.isFinite(mixedProb) ||
       buyProb + sellProb + mixedProb <= 0
     ) {
-      buyProb = baselineSnapshot.scenarioMatrix.buyProbability;
-      sellProb = baselineSnapshot.scenarioMatrix.sellProbability;
-      mixedProb = baselineSnapshot.scenarioMatrix.mixedProbability;
+      buyProb = baseBuy;
+      sellProb = baseSell;
+      mixedProb = baseMixed;
     } else {
       const sum = buyProb + sellProb + mixedProb;
       buyProb = Math.round((buyProb / sum) * 100);
@@ -4274,11 +4514,50 @@ app.post('/api/macro-news/analyze', async (req, res) => {
       mixedProb = Math.max(0, 100 - buyProb - sellProb);
     }
 
-    const rawBias = String(aiParsed.dominantBias || '').toUpperCase();
-    const dominantBias: 'BUY' | 'SELL' | 'MIXED' =
-      rawBias === 'BUY' || rawBias === 'SELL' || rawBias === 'MIXED'
-        ? rawBias
-        : baselineSnapshot.dominantBias;
+    const rawBiasUpper = String(aiParsed.dominantBias || '').toUpperCase();
+    let dominantBias: 'BUY' | 'SELL' | 'MIXED' =
+      rawBiasUpper === 'BUY' || rawBiasUpper === 'SELL' || rawBiasUpper === 'MIXED'
+        ? (rawBiasUpper as 'BUY' | 'SELL' | 'MIXED')
+        : baseBias;
+
+    // Strict Deterministic Reconciliation Guard:
+    // Prevent Gemini from inverting verified BUY/SELL/WHIPSAW baselines without an authentic Dynamic Pivot
+    const hasAuthenticHawkishPivot = basePivot && baseMatrix.dynamicPivotType === 'HAWKISH_OVERRIDE';
+    const hasAuthenticDovishPivot = basePivot && baseMatrix.dynamicPivotType === 'DOVISH_OVERRIDE';
+    const isOppositeFlip =
+      (baseBias === 'BUY' && dominantBias === 'SELL' && !hasAuthenticHawkishPivot) ||
+      (baseBias === 'SELL' && dominantBias === 'BUY' && !hasAuthenticDovishPivot);
+    const violatesClearCalendar =
+      !basePivot &&
+      !clusterHasActual &&
+      ((clusterBuyCount > 0 && clusterSellCount === 0 && dominantBias === 'SELL' && baseBuy >= baseSell) ||
+        (clusterSellCount > 0 && clusterBuyCount === 0 && dominantBias === 'BUY' && baseSell >= baseBuy));
+    const violatesWhipsawFloor =
+      !basePivot &&
+      baseMatrix.simultaneousAlignment === 'CONFLICTING_WHIPSAW' &&
+      baseMixed >= 40 &&
+      (mixedProb < 35 || dominantBias !== baseBias);
+    const strongBaselineDrift =
+      !basePivot &&
+      baseBias !== 'MIXED' &&
+      dominantBias !== baseBias &&
+      Math.abs(baseBuy - baseSell) >= 10;
+    const probsContradictBias =
+      (dominantBias === 'BUY' && buyProb <= sellProb) ||
+      (dominantBias === 'SELL' && sellProb <= buyProb);
+
+    const aiContradictedBaseline =
+      isOppositeFlip || violatesClearCalendar || violatesWhipsawFloor || strongBaselineDrift;
+
+    if (aiContradictedBaseline || probsContradictBias) {
+      dominantBias = baseBias;
+      buyProb = baseBuy;
+      sellProb = baseSell;
+      mixedProb = baseMixed;
+    }
+
+    // Never allow LLM to hallucinate dynamicPivotTriggered=true when deterministic verification did not trigger
+    const reconciledPivotTriggered = basePivot;
 
     const rawImpact = String(aiParsed.impactLevel || '').toUpperCase();
     const impactLevel: 'HIGH' | 'MEDIUM' | 'LOW' =
@@ -4290,9 +4569,13 @@ app.post('/api/macro-news/analyze', async (req, res) => {
       ? {
           ...baselineSnapshot.topBreakingAlert,
           aiEvaluationId:
-            aiParsed.topBreakingEvalId || baselineSnapshot.topBreakingAlert.aiEvaluationId,
+            !aiContradictedBaseline && aiParsed.topBreakingEvalId
+              ? aiParsed.topBreakingEvalId
+              : baselineSnapshot.topBreakingAlert.aiEvaluationId,
           aiEvaluationEn:
-            aiParsed.topBreakingEvalEn || baselineSnapshot.topBreakingAlert.aiEvaluationEn,
+            !aiContradictedBaseline && aiParsed.topBreakingEvalEn
+              ? aiParsed.topBreakingEvalEn
+              : baselineSnapshot.topBreakingAlert.aiEvaluationEn,
         }
       : null;
 
@@ -4307,8 +4590,7 @@ app.post('/api/macro-news/analyze', async (req, res) => {
     const baseDualHorizon = computeDualHorizonAnalysis({
       breakingNews: feeds.breakingNews,
       goldPositioning:
-        baselineSnapshot.scenarioMatrix.preNewsFlow?.goldPositioning ||
-        feeds.intermarketPulse.goldPositioning,
+        baseMatrix.preNewsFlow?.goldPositioning || feeds.intermarketPulse.goldPositioning,
       dominantBias,
       buyProbability: buyProb,
       sellProbability: sellProb,
@@ -4317,28 +4599,36 @@ app.post('/api/macro-news/analyze', async (req, res) => {
       dxy: feeds.intermarketPulse.dxy,
       us02y: feeds.intermarketPulse.us02y,
       us10y: feeds.intermarketPulse.us10y,
-      primaryEvent: baselineSnapshot.scenarioMatrix.primaryEvent,
-      isSimultaneousRelease: baselineSnapshot.scenarioMatrix.isSimultaneousRelease,
-      simultaneousAlignment: baselineSnapshot.scenarioMatrix.simultaneousAlignment,
+      primaryEvent: baseMatrix.primaryEvent,
+      isSimultaneousRelease: baseMatrix.isSimultaneousRelease,
+      simultaneousAlignment: baseMatrix.simultaneousAlignment,
       calendarEvents: feeds.calendarEvents,
     });
 
     const updatedDualHorizon = {
       ...baseDualHorizon,
       phase1Minute0to5Id:
-        typeof aiParsed.phase1Minute0to5Id === 'string' && aiParsed.phase1Minute0to5Id.trim()
+        !aiContradictedBaseline &&
+        typeof aiParsed.phase1Minute0to5Id === 'string' &&
+        aiParsed.phase1Minute0to5Id.trim()
           ? aiParsed.phase1Minute0to5Id.trim()
           : baseDualHorizon.phase1Minute0to5Id,
       phase1Minute0to5En:
-        typeof aiParsed.phase1Minute0to5En === 'string' && aiParsed.phase1Minute0to5En.trim()
+        !aiContradictedBaseline &&
+        typeof aiParsed.phase1Minute0to5En === 'string' &&
+        aiParsed.phase1Minute0to5En.trim()
           ? aiParsed.phase1Minute0to5En.trim()
           : baseDualHorizon.phase1Minute0to5En,
       phase2Minute15PlusId:
-        typeof aiParsed.phase2Minute15PlusId === 'string' && aiParsed.phase2Minute15PlusId.trim()
+        !aiContradictedBaseline &&
+        typeof aiParsed.phase2Minute15PlusId === 'string' &&
+        aiParsed.phase2Minute15PlusId.trim()
           ? aiParsed.phase2Minute15PlusId.trim()
           : baseDualHorizon.phase2Minute15PlusId,
       phase2Minute15PlusEn:
-        typeof aiParsed.phase2Minute15PlusEn === 'string' && aiParsed.phase2Minute15PlusEn.trim()
+        !aiContradictedBaseline &&
+        typeof aiParsed.phase2Minute15PlusEn === 'string' &&
+        aiParsed.phase2Minute15PlusEn.trim()
           ? aiParsed.phase2Minute15PlusEn.trim()
           : baseDualHorizon.phase2Minute15PlusEn,
     };
@@ -4354,25 +4644,37 @@ app.post('/api/macro-news/analyze', async (req, res) => {
       rssFeedHealth: feeds.rssFeedHealth,
       topBreakingAlert: updatedTopAlert,
       scenarioMatrix: {
-        ...baselineSnapshot.scenarioMatrix,
+        ...baseMatrix,
         buyProbability: buyProb,
         sellProbability: sellProb,
         mixedProbability: mixedProb,
         dominantBias,
         dualHorizon: updatedDualHorizon,
-        dynamicPivotTriggered:
-          typeof aiParsed.dynamicPivotTriggered === 'boolean'
-            ? aiParsed.dynamicPivotTriggered
-            : baselineSnapshot.scenarioMatrix.dynamicPivotTriggered,
-        finalTakeId: aiParsed.finalTakeId || baselineSnapshot.scenarioMatrix.finalTakeId,
-        finalTakeEn: aiParsed.finalTakeEn || baselineSnapshot.scenarioMatrix.finalTakeEn,
-        actionPlanId: aiParsed.actionPlanId || baselineSnapshot.scenarioMatrix.actionPlanId,
-        actionPlanEn: aiParsed.actionPlanEn || baselineSnapshot.scenarioMatrix.actionPlanEn,
+        dynamicPivotTriggered: reconciledPivotTriggered,
+        finalTakeId:
+          !aiContradictedBaseline && aiParsed.finalTakeId ? aiParsed.finalTakeId : baseMatrix.finalTakeId,
+        finalTakeEn:
+          !aiContradictedBaseline && aiParsed.finalTakeEn ? aiParsed.finalTakeEn : baseMatrix.finalTakeEn,
+        actionPlanId:
+          !aiContradictedBaseline && aiParsed.actionPlanId ? aiParsed.actionPlanId : baseMatrix.actionPlanId,
+        actionPlanEn:
+          !aiContradictedBaseline && aiParsed.actionPlanEn ? aiParsed.actionPlanEn : baseMatrix.actionPlanEn,
         whipsawWarningId:
-          aiParsed.whipsawWarningId || baselineSnapshot.scenarioMatrix.whipsawWarningId,
-        whipsawWarningEn: aiParsed.whipsawWarningEn || baselineSnapshot.scenarioMatrix.whipsawWarningEn,
-        institutionalDeskThesisId: aiParsed.institutionalDeskThesisId || baselineSnapshot.scenarioMatrix.institutionalDeskThesisId,
-        institutionalDeskThesisEn: aiParsed.institutionalDeskThesisEn || baselineSnapshot.scenarioMatrix.institutionalDeskThesisEn,
+          !aiContradictedBaseline && aiParsed.whipsawWarningId
+            ? aiParsed.whipsawWarningId
+            : baseMatrix.whipsawWarningId,
+        whipsawWarningEn:
+          !aiContradictedBaseline && aiParsed.whipsawWarningEn
+            ? aiParsed.whipsawWarningEn
+            : baseMatrix.whipsawWarningEn,
+        institutionalDeskThesisId:
+          !aiContradictedBaseline && aiParsed.institutionalDeskThesisId
+            ? aiParsed.institutionalDeskThesisId
+            : baseMatrix.institutionalDeskThesisId,
+        institutionalDeskThesisEn:
+          !aiContradictedBaseline && aiParsed.institutionalDeskThesisEn
+            ? aiParsed.institutionalDeskThesisEn
+            : baseMatrix.institutionalDeskThesisEn,
         t5ExecutionTacticId,
         t5ExecutionTacticEn,
         isStrongOneWayBias,
@@ -4476,17 +4778,41 @@ async function fetchServerExtendedYahooAsset(params: {
     const json = await res.json();
     const result = json?.chart?.result?.[0];
     const meta = result?.meta;
+    const rawTimestamps: any[] = result?.timestamp || [];
     const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
-    const closes = rawCloses.map(Number).filter((n) => Number.isFinite(n) && n > 0);
+    const dailyBars: Array<{ ts: number; close: number }> = [];
+    for (let i = 0; i < rawCloses.length; i++) {
+      const c = Number(rawCloses[i]);
+      const ts = Number(rawTimestamps[i]);
+      if (Number.isFinite(c) && c > 0) {
+        dailyBars.push({ ts: Number.isFinite(ts) ? ts : 0, close: c });
+      }
+    }
+    const closes = dailyBars.map((b) => b.close);
     const regPrice = Number(meta?.regularMarketPrice ?? closes[closes.length - 1]);
     if (!Number.isFinite(regPrice) || regPrice <= 0) return unavailable();
 
-    const prevDaily = Number(
-      meta?.previousClose ??
-        meta?.regularMarketPreviousClose ??
-        (closes.length >= 2 ? closes[closes.length - 2] : regPrice)
-    );
-    const previousClose = Number.isFinite(prevDaily) && prevDaily > 0 ? prevDaily : regPrice;
+    const metaPrev = Number(meta?.previousClose ?? meta?.regularMarketPreviousClose);
+    let previousClose = Number.isFinite(metaPrev) && metaPrev > 0 ? metaPrev : NaN;
+    if (!Number.isFinite(previousClose) || previousClose <= 0) {
+      const lastBar = dailyBars[dailyBars.length - 1];
+      const prevBar = dailyBars.length >= 2 ? dailyBars[dailyBars.length - 2] : undefined;
+      const regTimeSec = Number(meta?.regularMarketTime);
+      const lastBarMatchesSession = Boolean(
+        lastBar &&
+          prevBar &&
+          ((Number.isFinite(regTimeSec) &&
+            regTimeSec > 0 &&
+            lastBar.ts > 0 &&
+            Math.abs(regTimeSec - lastBar.ts) < 20 * 3600) ||
+            Math.abs(regPrice - lastBar.close) / regPrice < 0.0015)
+      );
+      previousClose = lastBarMatchesSession
+        ? prevBar!.close
+        : lastBar
+        ? lastBar.close
+        : regPrice;
+    }
     const changePercent = Number((((regPrice - previousClose) / previousClose) * 100).toFixed(2));
     const idx5d = closes.length >= 6 ? closes[closes.length - 6] : closes[0] ?? previousClose;
     const change5dPercent =
@@ -4653,13 +4979,13 @@ async function gatherServerFundamentalExtendedFeeds(
     fetchServerExtendedYahooAsset({ symbol: 'ES', yahooTicker: 'ES=F', name: 'S&P 500 E-Mini Futures', category: 'EQUITY', bullishWhenUp: false }),
     fetchServerExtendedYahooAsset({ symbol: 'NQ', yahooTicker: 'NQ=F', name: 'Nasdaq-100 Futures', category: 'EQUITY', bullishWhenUp: false }),
     fetchServerExtendedYahooAsset({ symbol: 'MOVE', yahooTicker: '^MOVE', name: 'Treasury Bond Volatility (MOVE)', category: 'VOLATILITY', bullishWhenUp: true }),
-    fetchServerExtendedYahooAsset({ symbol: 'GVZ', yahooTicker: '^GVZ', name: 'Gold ETF Volatility (GVZ)', category: 'VOLATILITY', bullishWhenUp: false }),
+    fetchServerExtendedYahooAsset({ symbol: 'GVZ', yahooTicker: '^GVZ', name: 'Gold ETF Volatility (GVZ)', category: 'VOLATILITY', bullishWhenUp: true }),
     fetchServerExtendedYahooAsset({ symbol: 'HYG', yahooTicker: 'HYG', name: 'High-Yield Corporate Credit ETF', category: 'CREDIT_STRESS', bullishWhenUp: false }),
     fetchServerExtendedYahooAsset({ symbol: 'GLD', yahooTicker: 'GLD', name: 'SPDR Gold Trust ETF', category: 'METALS_FLOW', bullishWhenUp: true }),
     fetchServerExtendedYahooAsset({ symbol: 'SILVER', yahooTicker: 'SI=F', name: 'Silver Futures', category: 'METALS_FLOW', bullishWhenUp: true }),
     fetchServerExtendedYahooAsset({ symbol: 'COPPER', yahooTicker: 'HG=F', name: 'Copper Futures', category: 'METALS_FLOW', bullishWhenUp: false }),
-    fetchServerExtendedYahooAsset({ symbol: 'USDCNH', yahooTicker: 'USDCNH=X', name: 'USD/CNH Offshore Yuan', category: 'FX_G10', bullishWhenUp: false }),
-    fetchServerExtendedYahooAsset({ symbol: 'USDJPY', yahooTicker: 'JPY=X', name: 'USD/JPY', category: 'FX_G10', bullishWhenUp: false }),
+    fetchServerExtendedYahooAsset({ symbol: 'USDCNH', yahooTicker: 'USDCNH=X', name: 'USD/CNH Offshore Yuan', category: 'FX_G10', bullishWhenUp: true }),
+    fetchServerExtendedYahooAsset({ symbol: 'USDJPY', yahooTicker: 'USDJPY=X', name: 'USD/JPY', category: 'FX_G10', bullishWhenUp: false }),
     fetchServerExtendedYahooAsset({ symbol: 'EURUSD', yahooTicker: 'EURUSD=X', name: 'EUR/USD', category: 'FX_G10', bullishWhenUp: true }),
     fetchServerExtendedYahooAsset({ symbol: 'BTCUSD', yahooTicker: 'BTC-USD', name: 'Bitcoin USD', category: 'LIQUIDITY', bullishWhenUp: false }),
     fetchServerCftcCotGold(),
@@ -4729,9 +5055,14 @@ app.post('/api/macro-news/fundamental', async (req, res) => {
         gatherMacroPublicFeeds(Boolean(forceRefresh)),
         gatherServerFundamentalExtendedFeeds(Boolean(forceRefresh)),
       ]);
+      const fgCalMap = new Map<string, MacroCalendarEvent>();
+      for (const ev of [...macroFeeds.calendarEvents, ...(cachedHistoryBackfill?.events || [])]) {
+        const k = `${normalizeCanonicalMacroTitleKey(ev.title)}|${String(ev.date || '').slice(0, 10)}`;
+        if (!fgCalMap.has(k)) fgCalMap.set(k, ev);
+      }
       resolvedFedWatch = macroFeeds.cmeFedWatch;
       baselineSnapshot = computeFundamentalGoldSnapshot({
-        calendarEvents: macroFeeds.calendarEvents,
+        calendarEvents: Array.from(fgCalMap.values()),
         intermarketPulse: macroFeeds.intermarketPulse,
         breakingNews: macroFeeds.breakingNews,
         cmeFedWatch: macroFeeds.cmeFedWatch,
@@ -4844,6 +5175,12 @@ app.post('/api/macro-news/fundamental', async (req, res) => {
         : [],
       externalEvents: Array.isArray(contextSummary?.externalEvents)
         ? contextSummary.externalEvents.slice(0, 6)
+        : [],
+      recentMacroActuals: Array.isArray(contextSummary?.recentMacroActuals)
+        ? contextSummary.recentMacroActuals.slice(0, 8)
+        : [],
+      upcomingMacroCatalysts: Array.isArray(contextSummary?.upcomingMacroCatalysts)
+        ? contextSummary.upcomingMacroCatalysts.slice(0, 5)
         : [],
     };
 

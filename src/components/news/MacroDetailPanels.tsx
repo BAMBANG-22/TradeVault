@@ -468,7 +468,7 @@ export const TargetReleaseSheet: React.FC<TargetReleaseSheetProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex items-center p-1 rounded-full bg-[#F4F4F5] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D]">
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-[#F4F4F5] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D]">
               {(
                 [
                   { key: 'ALL', labelId: 'Semua', labelEn: 'All' },
@@ -480,9 +480,9 @@ export const TargetReleaseSheet: React.FC<TargetReleaseSheetProps> = ({
                   key={opt.key}
                   type="button"
                   onClick={() => onWindowFilterChange(opt.key)}
-                  className={`min-h-[32px] px-3.5 py-1 rounded-full text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
+                  className={`min-h-[32px] px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
                     eventWindowFilter === opt.key
-                      ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
+                      ? 'bg-white dark:bg-[#1B2029] text-[#0F172A] dark:text-[#F2F4F7] shadow-xs'
                       : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
                   }`}
                 >
@@ -493,33 +493,42 @@ export const TargetReleaseSheet: React.FC<TargetReleaseSheetProps> = ({
           </div>
 
           <div className="relative">
-            <Search className="w-4 h-4 text-[#526071] dark:text-[#929BA9] absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <Search className="w-4 h-4 text-[#526071] dark:text-[#929BA9] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               data-testid="macro-upcoming-search-input"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
               placeholder={tr('Cari rilis utama USD (PPI, CPI, NFP, ISM, JOLTS, ADP)...', 'Search key USD release (PPI, CPI, NFP, ISM, JOLTS, ADP)...')}
-              className="w-full min-h-[42px] pl-10 pr-4 py-2 rounded-full bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] text-sm text-[#0F172A] dark:text-[#F2F4F7] placeholder-[#526071] dark:placeholder-[#929BA9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 focus:border-[#0F172A] dark:focus:border-white"
+              className="w-full min-h-[40px] pl-9 pr-4 py-2 rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] text-sm text-[#0F172A] dark:text-[#F2F4F7] placeholder-[#526071] dark:placeholder-[#929BA9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 focus:border-[#0F172A] dark:focus:border-white"
             />
           </div>
 
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-            {QUICK_SEARCH_FILTERS.map((tag) => {
+          <div className="flex items-center gap-2 text-xs overflow-x-auto pb-0.5 no-scrollbar">
+            <span className="text-[11px] text-[#526071] dark:text-[#929BA9] shrink-0">
+              {tr('Filter:', 'Quick:')}
+            </span>
+            {QUICK_SEARCH_FILTERS.map((tag, idx) => {
               const isSelected = (tag === 'ALL' && !searchQuery) || searchQuery.toUpperCase() === tag;
               return (
-                <button
-                  key={tag}
-                  type="button"
-                  onClick={() => onSearchChange(tag === 'ALL' ? '' : tag)}
-                  className={`min-h-[32px] px-3.5 py-1 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
-                    isSelected
-                      ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
-                      : 'bg-[#FAFAFA] dark:bg-[#0B0E13] text-[#526071] dark:text-[#929BA9] border border-[#E4E4E7] dark:border-[#20252D] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-                  }`}
-                >
-                  {tag === 'ALL' ? tr('Semua', 'All') : tag}
-                </button>
+                <React.Fragment key={tag}>
+                  {idx > 0 && (
+                    <span className="text-[#D4D4D8] dark:text-[#2B313C]" aria-hidden="true">
+                      ·
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onSearchChange(tag === 'ALL' ? '' : tag)}
+                    className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'font-bold text-[#0F172A] dark:text-white underline underline-offset-4'
+                        : 'font-medium text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                    }`}
+                  >
+                    {tag === 'ALL' ? tr('Semua', 'All') : tag}
+                  </button>
+                </React.Fragment>
               );
             })}
           </div>
@@ -568,7 +577,7 @@ export const TargetReleaseSheet: React.FC<TargetReleaseSheetProps> = ({
                       : 'hover:bg-[#FAFAFA] dark:hover:bg-[#161A22]'
                   }`}
                 >
-                  <div className="min-w-0 space-y-0.5">
+                  <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
                       <Clock className="w-3 h-3 shrink-0" />
                       <span>{formatTimestampWib(group.releaseDateIso, isEn ? 'en' : 'id')}</span>
@@ -585,9 +594,28 @@ export const TargetReleaseSheet: React.FC<TargetReleaseSheetProps> = ({
                         {isPast ? tr('Sudah Rilis', 'Released') : tr('Pre-News', 'Pre-News')}
                       </span>
                     </div>
-                    <p className="text-sm font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                      {group.combinedTitle}
-                    </p>
+                    {group.events.length > 1 ? (
+                      <div
+                        className={`grid grid-cols-1 gap-y-1 divide-y divide-[#E4E4E7]/70 dark:divide-[#20252D] pt-1 ${
+                          group.events.length === 2
+                            ? 'sm:grid-cols-2 sm:divide-y-0 sm:divide-x'
+                            : 'sm:grid-cols-3 sm:divide-y-0 sm:divide-x'
+                        }`}
+                      >
+                        {group.events.map((ev, evIdx) => (
+                          <span
+                            key={ev.id || `${ev.title}-${evIdx}`}
+                            className="text-[13px] font-semibold text-[#0F172A] dark:text-[#F2F4F7] leading-snug py-0.5 first:pt-0 last:pb-0 sm:py-0 sm:px-3 sm:first:pl-0 sm:last:pr-0"
+                          >
+                            {ev.title}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-sm font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {group.combinedTitle}
+                      </p>
+                    )}
                     {actualSummary && (
                       <p className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
                         {actualSummary}

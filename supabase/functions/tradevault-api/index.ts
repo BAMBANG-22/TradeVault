@@ -1650,7 +1650,7 @@ function matchEdgeTradingViewActualForEvent(
     const tvUnit = String(tv.unit || '').trim();
     const tvScale = String(tv.scale || '').trim();
 
-    if (ffUnit === '%' && tvUnit !== '%') continue;
+    if (ffUnit === '%' && (tvUnit !== '%' || Boolean(tvScale))) continue;
     if ((ffUnit === 'K' || ffUnit === 'M' || ffUnit === 'B') && tvUnit === '%') continue;
 
     const tvIsMom = /\bmom\b|\bmm\b|\bm\/m\b/i.test(tvText);
@@ -1701,12 +1701,30 @@ function matchEdgeTradingViewActualForEvent(
       if (tvText.includes('ism manufacturing prices')) score += 70;
     } else if (t.includes('ism services prices')) {
       if (tvText.includes('ism services prices')) score += 70;
+    } else if (t.includes('final manufacturing pmi')) {
+      if (!tvText.includes('ism') && !tvText.includes('flash') && tvText.includes('manufacturing') && tvText.includes('pmi')) {
+        score += tvText.includes('final') ? 75 : 65;
+      }
     } else if (t.includes('flash manufacturing pmi') || t.includes('s&p global manufacturing pmi')) {
-      if (!tvText.includes('ism') && tvText.includes('manufacturing') && tvText.includes('pmi')) score += 70;
+      if (!tvText.includes('ism') && !tvText.includes('final') && tvText.includes('manufacturing') && tvText.includes('pmi')) {
+        score += tvText.includes('flash') ? 75 : 68;
+      }
+    } else if (t.includes('final services pmi')) {
+      if (!tvText.includes('ism') && !tvText.includes('flash') && tvText.includes('services') && tvText.includes('pmi')) {
+        score += tvText.includes('final') ? 75 : 65;
+      }
     } else if (t.includes('flash services pmi') || t.includes('s&p global services pmi')) {
-      if (!tvText.includes('ism') && tvText.includes('services') && tvText.includes('pmi')) score += 70;
+      if (!tvText.includes('ism') && !tvText.includes('final') && tvText.includes('services') && tvText.includes('pmi')) {
+        score += tvText.includes('flash') ? 75 : 68;
+      }
+    } else if (t.includes('final composite pmi')) {
+      if (!tvText.includes('ism') && !tvText.includes('flash') && tvText.includes('composite') && tvText.includes('pmi')) {
+        score += tvText.includes('final') ? 75 : 65;
+      }
     } else if (t.includes('flash composite pmi') || t.includes('s&p global composite pmi')) {
-      if (!tvText.includes('ism') && tvText.includes('composite') && tvText.includes('pmi')) score += 70;
+      if (!tvText.includes('ism') && !tvText.includes('final') && tvText.includes('composite') && tvText.includes('pmi')) {
+        score += tvText.includes('flash') ? 75 : 68;
+      }
     } else if (t.includes('chicago pmi')) {
       if (tvText.includes('chicago pmi')) score += 70;
     } else if (t.includes('philly fed') || t.includes('philadelphia fed')) {
@@ -1725,6 +1743,20 @@ function matchEdgeTradingViewActualForEvent(
       if (tvText.includes('durable goods')) score += 65;
     } else if (t.includes('factory orders')) {
       if (tvText.includes('factory orders')) score += 65;
+    } else if (t.includes('personal spending')) {
+      if (tvText.includes('personal spending')) score += 65;
+    } else if (t.includes('personal income')) {
+      if (tvText.includes('personal income')) score += 65;
+    } else if (t.includes('import prices')) {
+      if (tvText.includes('import prices')) score += 65;
+    } else if (t.includes('export prices')) {
+      if (tvText.includes('export prices')) score += 65;
+    } else if (t.includes('challenger job cuts')) {
+      if (tvText.includes('challenger')) score += 70;
+    } else if (t.includes('unit labor costs')) {
+      if (tvText.includes('unit labor')) score += 65;
+    } else if (t.includes('nonfarm productivity') || t.includes('non-farm productivity')) {
+      if (tvText.includes('productivity')) score += 65;
     } else if (t.includes('existing home sales')) {
       if (tvText.includes('existing home sales')) score += 65;
     } else if (t.includes('new home sales')) {
@@ -2084,37 +2116,208 @@ CRITICAL RULE: Do not invent numbers. If search results do not contain exact fig
   return cachedEdgeFedWatch?.data?.isAvailable ? cachedEdgeFedWatch.data : existingFedWatch;
 }
 
-function selectEdgeSupportingContextEvents(events: any[], primaryEventId?: string): any[] {
+function isEdgeNoiseMacroEvent(title: string): boolean {
+  return /\b(crude oil inventories|natural gas storage|api weekly|bond auction|bill auction|note auction|vehicle sales|economic optimism|construction spending|mortgage|redbook|consumer credit|federal budget|bank holiday|existing home|new home|pending home|building permits|housing starts|wholesale)\b/i.test(
+    title
+  );
+}
+
+function isEdgeLeadingForPrimary(ev: any, primaryTitle: string, primaryPillar: string): boolean {
+  const upPrimary = primaryTitle.toUpperCase();
+  const t = String(ev?.title || '').toUpperCase();
+  const isMfg = (s: string) =>
+    /\b(ISM MANUFACTURING PMI|FLASH MANUFACTURING PMI|FINAL MANUFACTURING PMI|S&P GLOBAL MANUFACTURING PMI|CHICAGO PMI|PHILLY FED|PHILADELPHIA FED|EMPIRE STATE|RICHMOND|DURABLE GOODS|FACTORY ORDERS|INDUSTRIAL PRODUCTION)\b/i.test(
+      s
+    );
+  const isSvc = (s: string) =>
+    /\b(ISM SERVICES PMI|FLASH SERVICES PMI|FINAL SERVICES PMI|S&P GLOBAL SERVICES PMI|NON-MANUFACTURING PMI)\b/i.test(
+      s
+    );
+
+  if (upPrimary.includes('CPI') || upPrimary.includes('PCE')) {
+    return (
+      t.includes('PPI') ||
+      t.includes('PRICES') ||
+      t.includes('IMPORT PRICE') ||
+      t.includes('EXPORT PRICE') ||
+      t.includes('UOM INFLATION') ||
+      t.includes('AVERAGE HOURLY EARNINGS') ||
+      t.includes('UNIT LABOR') ||
+      (upPrimary.includes('PCE') && t.includes('CPI'))
+    );
+  }
+  if (
+    upPrimary.includes('PPI') ||
+    (upPrimary.includes('ISM') && upPrimary.includes('PRICES')) ||
+    upPrimary.includes('IMPORT PRICE')
+  ) {
+    return (
+      t.includes('PPI') ||
+      t.includes('PRICES') ||
+      t.includes('IMPORT PRICE') ||
+      t.includes('EXPORT PRICE') ||
+      t.includes('UOM INFLATION') ||
+      t.includes('AVERAGE HOURLY EARNINGS') ||
+      t.includes('CPI')
+    );
+  }
+  if (
+    upPrimary.includes('NFP') ||
+    upPrimary.includes('NON-FARM') ||
+    upPrimary.includes('NONFARM') ||
+    upPrimary.includes('UNEMPLOYMENT RATE') ||
+    upPrimary.includes('AVERAGE HOURLY EARNINGS') ||
+    upPrimary.includes('ADP') ||
+    upPrimary.includes('JOLTS') ||
+    upPrimary.includes('CLAIMS') ||
+    upPrimary.includes('JOBLESS')
+  ) {
+    return (
+      t.includes('CLAIMS') ||
+      t.includes('JOBLESS') ||
+      t.includes('ADP') ||
+      t.includes('JOLTS') ||
+      t.includes('CHALLENGER') ||
+      t.includes('NON-FARM') ||
+      t.includes('UNEMPLOYMENT RATE') ||
+      t.includes('ISM MANUFACTURING PMI') ||
+      t.includes('ISM SERVICES PMI')
+    );
+  }
+  if (upPrimary.includes('GDP')) {
+    return (
+      t.includes('RETAIL SALES') ||
+      t.includes('ISM') ||
+      t.includes('PMI') ||
+      t.includes('DURABLE') ||
+      t.includes('FACTORY ORDERS') ||
+      t.includes('INDUSTRIAL PRODUCTION') ||
+      t.includes('PERSONAL SPENDING') ||
+      t.includes('TRADE BALANCE')
+    );
+  }
+  if (
+    upPrimary.includes('RETAIL SALES') ||
+    upPrimary.includes('CONSUMER CONFIDENCE') ||
+    upPrimary.includes('CONSUMER SENTIMENT') ||
+    upPrimary.includes('PERSONAL SPENDING')
+  ) {
+    return (
+      t.includes('RETAIL SALES') ||
+      t.includes('CONSUMER CONFIDENCE') ||
+      t.includes('CONSUMER SENTIMENT') ||
+      t.includes('PERSONAL SPENDING') ||
+      t.includes('PERSONAL INCOME') ||
+      t.includes('UOM INFLATION') ||
+      t.includes('ADP') ||
+      t.includes('NON-FARM') ||
+      t.includes('CLAIMS') ||
+      t.includes('AVERAGE HOURLY EARNINGS')
+    );
+  }
+  if (isMfg(upPrimary)) return isMfg(t);
+  if (isSvc(upPrimary)) {
+    return (
+      isSvc(t) ||
+      t.includes('ISM MANUFACTURING PMI') ||
+      t.includes('ADP') ||
+      t.includes('RETAIL SALES') ||
+      t.includes('CONSUMER CONFIDENCE')
+    );
+  }
+  return Boolean(primaryPillar && ev?.pillar === primaryPillar);
+}
+
+function buildEdgeLeadingChainSummary(
+  events: any[],
+  primaryEvent: any,
+  baselineLeadingChain: any
+) {
+  if (baselineLeadingChain && Array.isArray(baselineLeadingChain.signals) && baselineLeadingChain.signals.length > 0) {
+    return baselineLeadingChain;
+  }
+  const pTime = new Date(primaryEvent?.date || '').getTime();
+  const maxDays = /GDP|FOMC|RATE/i.test(String(primaryEvent?.title || '')) ? 30 : 24;
+  const maxMs = maxDays * 24 * 60 * 60 * 1000;
+  const matching = (Array.isArray(events) ? events : [])
+    .filter((ev: any) => {
+      if (!ev || ev.id === primaryEvent?.id) return false;
+      const t = String(ev.title || '');
+      if (/speech|speaks|press conference|minutes|statement|testimony|beige\s+book/i.test(t) || isEdgeNoiseMacroEvent(t)) {
+        return false;
+      }
+      const evMs = new Date(ev.date || '').getTime();
+      if (Number.isFinite(pTime) && Number.isFinite(evMs)) {
+        if (evMs > pTime + 60_000 || pTime - evMs > maxMs) return false;
+      }
+      const hasAct = Boolean(ev.actual && String(ev.actual).trim() && !/menunggu|pending|-|—/i.test(String(ev.actual).trim()));
+      if (!hasAct && ev.forecastNum == null) return false;
+      return isEdgeLeadingForPrimary(ev, String(primaryEvent?.title || ''), String(primaryEvent?.pillar || ''));
+    })
+    .sort((a: any, b: any) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime())
+    .slice(0, 8);
+
+  const signals = matching.map((ev: any) => ({
+    title: `${ev.title}${ev.impact === 'Low' ? ' [Low]' : ev.impact === 'Medium' ? ' [Med]' : ''}`,
+    reading: ev.actual && String(ev.actual).trim() ? `Act ${ev.actual} (Fcst ${ev.forecast || '—'})` : `Fcst ${ev.forecast || '—'} (Prev ${ev.previous || '—'})`,
+    bias: ev.eventBiasForGold || 'MIXED',
+  }));
+  return {
+    direction: baselineLeadingChain?.direction || 'MIXED',
+    summaryId: baselineLeadingChain?.summaryId || '',
+    signals,
+  };
+}
+
+function selectEdgeSupportingContextEvents(
+  events: any[],
+  primaryEventId?: string,
+  primaryEventTitle?: string,
+  primaryEventPillar?: string
+): any[] {
   if (!Array.isArray(events) || events.length === 0) return [];
   const nowMs = Date.now();
   const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
-  const recentReleasedHigh: any[] = [];
+  const recentReleasedActuals: any[] = [];
   const nearSupportingOrUpcoming: any[] = [];
 
   for (const ev of events) {
     if (!ev || (primaryEventId && ev.id === primaryEventId)) continue;
+    const titleStr = String(ev.title || '');
+    if (isEdgeNoiseMacroEvent(titleStr)) continue;
     const tMs = new Date(ev.date || '').getTime();
     const hasActual = Boolean(
       ev.actual && String(ev.actual).trim() && !/menunggu|pending|-|—/i.test(String(ev.actual).trim())
     );
     const isSpeech = /speech|speaks|press conference|minutes|statement|testimony|beige\s+book/i.test(
-      String(ev.title || '')
+      titleStr
     );
     if (hasActual && !isSpeech && (!Number.isFinite(tMs) || tMs <= nowMs)) {
-      recentReleasedHigh.push(ev);
+      recentReleasedActuals.push(ev);
     } else if (!Number.isFinite(tMs) || tMs >= nowMs - THREE_DAYS_MS) {
       nearSupportingOrUpcoming.push(ev);
     }
   }
 
-  recentReleasedHigh.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  nearSupportingOrUpcoming.sort(
-    (a, b) => Math.abs(new Date(a.date).getTime() - nowMs) - Math.abs(new Date(b.date).getTime() - nowMs)
-  );
+  recentReleasedActuals.sort((a, b) => {
+    const aLead = isEdgeLeadingForPrimary(a, primaryEventTitle || '', primaryEventPillar || '') ? 1 : 0;
+    const bLead = isEdgeLeadingForPrimary(b, primaryEventTitle || '', primaryEventPillar || '') ? 1 : 0;
+    if (aLead !== bLead) return bLead - aLead;
+    const aPillar = primaryEventPillar && a.pillar === primaryEventPillar ? 1 : 0;
+    const bPillar = primaryEventPillar && b.pillar === primaryEventPillar ? 1 : 0;
+    if (aPillar !== bPillar) return bPillar - aPillar;
+    return new Date(b.date).getTime() - new Date(a.date).getTime();
+  });
+  nearSupportingOrUpcoming.sort((a, b) => {
+    const aLead = isEdgeLeadingForPrimary(a, primaryEventTitle || '', primaryEventPillar || '') ? 1 : 0;
+    const bLead = isEdgeLeadingForPrimary(b, primaryEventTitle || '', primaryEventPillar || '') ? 1 : 0;
+    if (aLead !== bLead) return bLead - aLead;
+    return Math.abs(new Date(a.date).getTime() - nowMs) - Math.abs(new Date(b.date).getTime() - nowMs);
+  });
 
   const combined: any[] = [];
   const seenIds = new Set<string>();
-  for (const ev of [...recentReleasedHigh.slice(0, 8), ...nearSupportingOrUpcoming.slice(0, 8)]) {
+  for (const ev of [...recentReleasedActuals.slice(0, 10), ...nearSupportingOrUpcoming.slice(0, 6)]) {
     const key = String(ev.id || `${ev.title}|${ev.date}`);
     if (seenIds.has(key)) continue;
     seenIds.add(key);
@@ -2239,12 +2442,17 @@ async function handleMacroNewsAnalyze(req: Request): Promise<Response> {
 
     const stillMissing = enrichedCalendar.filter((ev: any) => {
       const evMs = new Date(ev.date).getTime();
+      const titleStr = String(ev.title || '');
+      const isSpeechOrNoise =
+        /speech|speaks|testimony|fomc\s+press|beige\s+book/i.test(titleStr) ||
+        isEdgeNoiseMacroEvent(titleStr);
       const isEligibleImpact =
         ev.impact === 'High' ||
-        (ev.impact === 'Medium' && Number.isFinite(evMs) && nowCutoffMs - evMs <= 48 * 60 * 60 * 1000);
+        (ev.impact === 'Medium' && Number.isFinite(evMs) && nowCutoffMs - evMs <= 72 * 60 * 60 * 1000) ||
+        (ev.impact === 'Low' && Number.isFinite(evMs) && nowCutoffMs - evMs <= 72 * 60 * 60 * 1000 && !isSpeechOrNoise);
       return (
         (!ev.actual || !String(ev.actual).trim() || /menunggu|pending|-|—/i.test(String(ev.actual).trim())) &&
-        !/speech|speaks|testimony|fomc\s+press|beige\s+book/i.test(String(ev.title || '')) &&
+        !isSpeechOrNoise &&
         isEligibleImpact &&
         (ev.forecastNum !== null || ev.previousNum !== null) &&
         Number.isFinite(evMs) &&
@@ -2269,16 +2477,30 @@ async function handleMacroNewsAnalyze(req: Request): Promise<Response> {
       }
     }
 
+    const edgeLeadingChain = buildEdgeLeadingChainSummary(
+      enrichedCalendar,
+      baselineSnapshot.scenarioMatrix.primaryEvent,
+      baselineSnapshot.scenarioMatrix.preNewsFlow?.leadingChain
+    );
+
     const promptPayload = {
       primaryEvent: baselineSnapshot.scenarioMatrix.primaryEvent,
       simultaneousEvents: baselineSnapshot.scenarioMatrix.simultaneousEvents || [],
+      leadingIndicatorChain: {
+        direction: edgeLeadingChain.direction,
+        summaryId: edgeLeadingChain.summaryId,
+        signals: edgeLeadingChain.signals,
+      },
       supportingContextEvents: selectEdgeSupportingContextEvents(
         enrichedCalendar,
-        baselineSnapshot.scenarioMatrix.primaryEvent?.id
+        baselineSnapshot.scenarioMatrix.primaryEvent?.id,
+        baselineSnapshot.scenarioMatrix.primaryEvent?.title,
+        baselineSnapshot.scenarioMatrix.primaryEvent?.pillar
       ).map((ev: any) => ({
         title: ev.title,
         date: ev.date,
         impact: ev.impact,
+        pillar: ev.pillar,
         previous: ev.previous,
         forecast: ev.forecast,
         actual: ev.actual,
@@ -2321,6 +2543,7 @@ async function handleMacroNewsAnalyze(req: Request): Promise<Response> {
           : undefined,
       },
       preNewsFlow: baselineSnapshot.scenarioMatrix.preNewsFlow,
+      tacticalOverlay: baselineSnapshot.threeSystemState?.system3LivePulse?.tacticalOverlay || null,
       breakingHeadlines: breakingNews.slice(0, 10).map((h: any) => ({
         title: h.title,
         keywords: h.matchedKeywords,
@@ -2751,6 +2974,12 @@ async function handleFundamentalGoldAnalyze(req: Request): Promise<Response> {
         : [],
       externalEvents: Array.isArray(contextSummary?.externalEvents)
         ? contextSummary.externalEvents.slice(0, 6)
+        : [],
+      recentMacroActuals: Array.isArray(contextSummary?.recentMacroActuals)
+        ? contextSummary.recentMacroActuals.slice(0, 8)
+        : [],
+      upcomingMacroCatalysts: Array.isArray(contextSummary?.upcomingMacroCatalysts)
+        ? contextSummary.upcomingMacroCatalysts.slice(0, 5)
         : [],
     };
 
