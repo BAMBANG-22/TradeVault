@@ -8379,6 +8379,9 @@ export function computeIntradayMacroTacticalOverlay(params: {
 
   const { dxy, us02y, usoil, us10y, vix, goldPositioning } = intermarketPulse;
   const eurUsd = extendedFeeds.eurUsd ?? intermarketPulse.eurUsd;
+  const gbpUsd = extendedFeeds.gbpUsd;
+  const usdChf = extendedFeeds.usdChf;
+  const usdJpy = extendedFeeds.usdJpy;
   const es = extendedFeeds.esFutures;
   const nq = extendedFeeds.nqFutures;
   const equityAvgDay =
@@ -8464,13 +8467,26 @@ export function computeIntradayMacroTacticalOverlay(params: {
     triggers.push('MEDIUM_IMPACT_SURPRISE');
   }
 
-  // 2) DXY / EUR Distortion Detector (strictly require US yields flat/down so real USD yield strength isn't dampened)
+  // 2) DXY / EUR Distortion Detector with G10 Breadth Confirmation:
+  // Strictly require US yields flat/down AND check available non-EUR G10 peers (GBP/USD, USD/CHF, USD/JPY).
+  // If >=2 G10 peers simultaneously confirm USD strength, DXY is driven by genuine broad USD demand rather than EUR-only distortion.
   const dxyUp = dxy?.isAvailable !== false && dxy.price > 0 && dxy.changePercent >= 0.15;
   const eurWeak = Boolean(eurUsd?.isAvailable && eurUsd.changePercent <= -0.40);
   const yieldsNotSurging =
     (us10y?.isAvailable === false || us10y.changePercent <= 0.0) &&
     (!us02y || us02y.isAvailable === false || us02y.changePercent <= 0.0);
-  const dxyDistortionDetected = Boolean(dxyUp && eurWeak && yieldsNotSurging);
+
+  const g10PeersAvailable =
+    (gbpUsd?.isAvailable ? 1 : 0) +
+    (usdChf?.isAvailable ? 1 : 0) +
+    (usdJpy?.isAvailable ? 1 : 0);
+  const g10PeersConfirmUsdStrength =
+    (gbpUsd?.isAvailable && gbpUsd.changePercent <= -0.25 ? 1 : 0) +
+    (usdChf?.isAvailable && usdChf.changePercent >= 0.25 ? 1 : 0) +
+    (usdJpy?.isAvailable && usdJpy.changePercent >= 0.25 ? 1 : 0);
+  const broadUsdBreadthConfirmed = g10PeersAvailable >= 2 && g10PeersConfirmUsdStrength >= 2;
+
+  const dxyDistortionDetected = Boolean(dxyUp && eurWeak && yieldsNotSurging && !broadUsdBreadthConfirmed);
   const dxyBearishDampenFactor = dxyDistortionDetected ? 0.7 : 1.0;
   if (dxyDistortionDetected) {
     triggers.push('DXY_EUR_DISTORTION');
@@ -8583,15 +8599,19 @@ export function computeIntradayMacroTacticalOverlay(params: {
     );
   }
   if (dxyDistortionDetected && eurUsd) {
+    const breadthNoteId =
+      g10PeersAvailable >= 2 ? ' dan pasangan G10 lain (GBP/CHF/JPY) tidak ikut tertekan merata' : '';
+    const breadthNoteEn =
+      g10PeersAvailable >= 2 ? ' while other G10 peers (GBP/CHF/JPY) are not confirming broad USD strength' : '';
     triggerReasonsId.push(
       `Distorsi DXY: DXY +${dxy.changePercent.toFixed(2)}% lebih didorong pelemahan EUR/USD (${eurUsd.changePercent.toFixed(
         2
-      )}%) sementara yield AS tidak melonjak`
+      )}%) sementara yield AS tidak melonjak${breadthNoteId}`
     );
     triggerReasonsEn.push(
       `DXY Distortion: DXY +${dxy.changePercent.toFixed(2)}% is mainly driven by EUR/USD weakness (${eurUsd.changePercent.toFixed(
         2
-      )}%) without US yield confirmation`
+      )}%) without US yield confirmation${breadthNoteEn}`
     );
   }
   if (oversoldSnapbackActive) {
@@ -9073,9 +9093,155 @@ export interface FundamentalExtendedFeeds {
   eurUsd?: ExtendedMarketAssetPulse;
   usdJpy?: ExtendedMarketAssetPulse;
   usdCnh?: ExtendedMarketAssetPulse;
+  gbpUsd?: ExtendedMarketAssetPulse;
+  usdChf?: ExtendedMarketAssetPulse;
   cotGold?: CftcCotGoldState;
+  cotDxy?: CftcCotGoldState;
   externalEvents?: ExternalG10ChinaEvent[];
   fetchedAt?: string;
+}
+
+export function parseFredLatestCsvValues(csvText: string): {
+  latestDate: string | null;
+  latestValue: number | null;
+  previousValue: number | null;
+} {
+  if (!csvText) return { latestDate: null, latestValue: null, previousValue: null };
+  const lines = csvText.trim().split(/\r?\n/);
+  const validRows: Array<{ date: string; value: number }> = [];
+  for (let i = 1; i < lines.length; i++) {
+    const parts = lines[i].split(',');
+    if (parts.length < 2) continue;
+    const date = parts[0].trim();
+    const val = Number(parts[1].trim());
+    if (date && Number.isFinite(val) && val > 0) {
+      validRows.push({ date, value: val });
+    }
+  }
+  if (validRows.length === 0) {
+    return { latestDate: null, latestValue: null, previousValue: null };
+  }
+  const latest = validRows[validRows.length - 1];
+  const prev = validRows.length >= 2 ? validRows[validRows.length - 2] : latest;
+  return {
+    latestDate: latest.date,
+    latestValue: latest.value,
+    previousValue: prev.value,
+  };
+}
+
+/**
+ * Derives live US 2-Year Treasury Yield from T-1 FRED DGS2 anchor + live 2Y Treasury Note Futures (ZT=F) price shift.
+ * Standard 2Y Note modified duration (~1.88 years): bond futures price UP -> 2Y yield DOWN.
+ */
+export function deriveUs02yFromZtAndDgs2(params: {
+  baseYield: number;
+  basePreviousYield?: number | null;
+  ztPrice: number;
+  ztPreviousClose: number;
+}): {
+  price: number;
+  previousClose: number;
+  change: number;
+  changePercent: number;
+} | null {
+  const { baseYield, basePreviousYield, ztPrice, ztPreviousClose } = params;
+  if (!Number.isFinite(baseYield) || baseYield <= 0) return null;
+
+  if (Number.isFinite(ztPrice) && ztPrice > 0 && Number.isFinite(ztPreviousClose) && ztPreviousClose > 0) {
+    const ztChangePct = ((ztPrice - ztPreviousClose) / ztPreviousClose) * 100;
+    const rawShiftPctPts = -(ztChangePct / 1.88);
+    const boundedShiftPctPts = Math.max(-0.65, Math.min(0.65, rawShiftPctPts));
+    const liveYield = Number(Math.max(0.05, baseYield + boundedShiftPctPts).toFixed(3));
+    const prevYield = Number(baseYield.toFixed(3));
+    const change = Number((liveYield - prevYield).toFixed(3));
+    const changePercent = prevYield > 0 ? Number(((change / prevYield) * 100).toFixed(2)) : 0;
+    return {
+      price: liveYield,
+      previousClose: prevYield,
+      change,
+      changePercent,
+    };
+  }
+
+  const prev =
+    typeof basePreviousYield === 'number' && Number.isFinite(basePreviousYield) && basePreviousYield > 0
+      ? Number(basePreviousYield.toFixed(3))
+      : Number(baseYield.toFixed(3));
+  const cur = Number(baseYield.toFixed(3));
+  const change = Number((cur - prev).toFixed(3));
+  const changePercent = prev > 0 ? Number(((change / prev) * 100).toFixed(2)) : 0;
+  return {
+    price: cur,
+    previousClose: prev,
+    change,
+    changePercent,
+  };
+}
+
+export function parseCftcCotSeriesRows(
+  rawRows: any[],
+  options: { requiredContractCode?: string; assetLabel?: string } = {}
+): CftcCotGoldState | null {
+  if (!Array.isArray(rawRows) || rawRows.length === 0) return null;
+  const { requiredContractCode, assetLabel = 'Emas COMEX' } = options;
+
+  const filteredRows = requiredContractCode
+    ? rawRows.filter((r) => {
+        const code = String(r?.cftc_contract_market_code ?? '').trim();
+        return !code || code === requiredContractCode;
+      })
+    : rawRows;
+
+  if (filteredRows.length === 0) return null;
+
+  const netSeries: number[] = [];
+  let latestLong = 0;
+  let latestShort = 0;
+  let latestDate = '—';
+
+  for (let i = 0; i < filteredRows.length; i++) {
+    const r = filteredRows[i];
+    const lVal = Number(r?.noncomm_positions_long_all ?? r?.m_money_positions_long_all ?? 0);
+    const sVal = Number(r?.noncomm_positions_short_all ?? r?.m_money_positions_short_all ?? 0);
+    const net = lVal - sVal;
+    if (Number.isFinite(net)) {
+      netSeries.push(net);
+      if (netSeries.length === 1) {
+        latestLong = lVal;
+        latestShort = sVal;
+        latestDate = String(r?.report_date_as_yyyy_mm_dd || '').slice(0, 10) || '—';
+      }
+    }
+  }
+
+  if (netSeries.length === 0) return null;
+  const latestNet = netSeries[0];
+  const minNet = Math.min(...netSeries);
+  const maxNet = Math.max(...netSeries);
+  const span = maxNet - minNet;
+  const netPercentile1y = span > 0 ? Math.round(((latestNet - minNet) / span) * 100) : 50;
+  const crowdingState: CftcCotGoldState['crowdingState'] =
+    netPercentile1y >= 85
+      ? 'EXTREME_LONG'
+      : netPercentile1y >= 65
+      ? 'ELEVATED_LONG'
+      : netPercentile1y <= 25
+      ? 'WASHED_OUT_SHORT'
+      : 'NEUTRAL';
+
+  const roundedNet = Math.round(latestNet);
+  return {
+    isAvailable: true,
+    reportDate: latestDate,
+    managedMoneyLong: Math.round(latestLong),
+    managedMoneyShort: Math.round(latestShort),
+    netSpeculativeContracts: roundedNet,
+    netPercentile1y,
+    crowdingState,
+    noteId: `CFTC COT ${assetLabel} (${latestDate}): Posisi bersih institusi ${roundedNet.toLocaleString()} kontrak (persentil ${netPercentile1y}/100 dalam 1 tahun).`,
+    noteEn: `CFTC COT ${assetLabel} (${latestDate}): Institutional net position at ${roundedNet.toLocaleString()} contracts (${netPercentile1y}th percentile over 1Y).`,
+  };
 }
 
 export interface FundamentalHorizonBias {
@@ -10300,9 +10466,16 @@ export function computeFundamentalGoldSnapshot(params: {
         }.`
       : '',
     cot?.isAvailable
-      ? `Sementara di pasar berjangka global (laporan CFTC COT), eksposur beli bersih dana institusi berada di persentil ${cot.netPercentile1y.toFixed(
+      ? `Sementara di pasar berjangka global (laporan CFTC COT COMEX), eksposur beli bersih dana institusi berada di persentil ${cot.netPercentile1y.toFixed(
           0
         )} dari 100 dalam setahun terakhir.`
+      : '',
+    extendedFeeds.cotDxy?.isAvailable &&
+    (extendedFeeds.cotDxy.crowdingState === 'EXTREME_LONG' ||
+      extendedFeeds.cotDxy.crowdingState === 'WASHED_OUT_SHORT')
+      ? `Catatan konteks DXY CFTC mingguan (${extendedFeeds.cotDxy.reportDate}): posisi spekulatif Dolar AS sedang di persentil ${extendedFeeds.cotDxy.netPercentile1y.toFixed(
+          0
+        )}/100 (${extendedFeeds.cotDxy.crowdingState === 'EXTREME_LONG' ? 'relatif padat beli — rawan ambil untung bila imbal hasil melandai' : 'relatif ringan — ruang beli USD terbuka jika data AS panas'}).`
       : '',
   ]
     .filter(Boolean)
@@ -10353,9 +10526,16 @@ export function computeFundamentalGoldSnapshot(params: {
         }.`
       : '',
     cot?.isAvailable
-      ? `In institutional futures positioning (CFTC COT), managed money net longs sit at the ${cot.netPercentile1y.toFixed(
+      ? `In institutional futures positioning (CFTC COT COMEX), managed money net longs sit at the ${cot.netPercentile1y.toFixed(
           0
         )}th percentile over the past 12 months.`
+      : '',
+    extendedFeeds.cotDxy?.isAvailable &&
+    (extendedFeeds.cotDxy.crowdingState === 'EXTREME_LONG' ||
+      extendedFeeds.cotDxy.crowdingState === 'WASHED_OUT_SHORT')
+      ? `Weekly CFTC DXY positioning note (${extendedFeeds.cotDxy.reportDate}): speculative USD net exposure sits at the ${extendedFeeds.cotDxy.netPercentile1y.toFixed(
+          0
+        )}th percentile (${extendedFeeds.cotDxy.crowdingState === 'EXTREME_LONG' ? 'crowded long — watch for profit-taking if yields cool' : 'light positioning — room to rebuild USD longs if US data heats up'}).`
       : '',
   ]
     .filter(Boolean)

@@ -30,8 +30,12 @@ import {
   buildGoogleNewsRssQueryForMissingActual,
   parseGoogleNewsRssItemsFromXml,
   extractVerifiedActualFromWireHeadlines,
+  parseFredLatestCsvValues,
+  deriveUs02yFromZtAndDgs2,
+  parseCftcCotSeriesRows,
 } from './macroNewsEngine';
 import { isMarketDay } from './date';
+import { BtcLiveFeedsPayload } from './btcFundamentalEngine';
 import {
   buildBackendAuthHeaders,
   getApiEndpointCandidates,
@@ -736,6 +740,104 @@ export async function fetchClientYahooAsset(
   };
 }
 
+function buildUs02yIntermarketPulse(params: {
+  price: number;
+  previousClose: number;
+  yahooTicker?: string;
+}): IntermarketAssetPulse {
+  const { price, previousClose, yahooTicker = '2YY=F' } = params;
+  const cleanPrice = Number(price.toFixed(3));
+  const cleanPrev = Number((previousClose > 0 ? previousClose : price).toFixed(3));
+  const change = Number((cleanPrice - cleanPrev).toFixed(3));
+  const changePercent = cleanPrev > 0 ? Number(((change / cleanPrev) * 100).toFixed(2)) : 0;
+  const direction: 'UP' | 'DOWN' | 'FLAT' =
+    changePercent > 0.03 ? 'UP' : changePercent < -0.03 ? 'DOWN' : 'FLAT';
+  const goldCorrelationEffect: IntermarketAssetPulse['goldCorrelationEffect'] =
+    direction === 'UP' ? 'BEARISH_GOLD' : direction === 'DOWN' ? 'BULLISH_GOLD' : 'NEUTRAL';
+  return {
+    symbol: 'US02Y',
+    yahooTicker,
+    name: 'US 2Y Treasury Yield',
+    price: cleanPrice,
+    previousClose: cleanPrev,
+    change,
+    changePercent,
+    direction,
+    goldCorrelationEffect,
+    summaryId:
+      direction === 'UP'
+        ? 'Yield 2Y naik → Sensitivitas suku bunga Fed Hawkish (SELL XAU/USD)'
+        : direction === 'DOWN'
+        ? 'Yield 2Y turun → Pelonggaran ekspektasi suku bunga Fed (BUY XAU/USD)'
+        : 'Yield 2Y stabil menunggu keputusan Fed',
+    summaryEn:
+      direction === 'UP'
+        ? '2Y Yield rising → Front-end Fed hawkish pricing (SELL XAU/USD)'
+        : direction === 'DOWN'
+        ? '2Y Yield falling → Easing near-term rate expectations (BUY XAU/USD)'
+        : '2Y Yield stable awaiting Fed catalysts',
+    updatedAt: new Date().toISOString(),
+    isAvailable: true,
+  };
+}
+
+export async function fetchClientUs02yPulse(): Promise<IntermarketAssetPulse> {
+  const [primary2y, ztQuote] = await Promise.all([
+    fetchYahooQuoteNumbers('2YY=F'),
+    fetchYahooQuoteNumbers('ZT=F'),
+  ]);
+
+  const primaryAvailable =
+    typeof primary2y.price === 'number' && Number.isFinite(primary2y.price) && primary2y.price > 0;
+  const primaryFlatFrozen =
+    primaryAvailable &&
+    (primary2y.intradayBarCount ?? 0) === 0 &&
+    typeof primary2y.previousClose === 'number' &&
+    Math.abs(primary2y.price! - primary2y.previousClose) < 0.0005;
+  const primaryLaggingBehindZt =
+    primaryAvailable &&
+    typeof primary2y.regularMarketTimeSec === 'number' &&
+    typeof ztQuote.regularMarketTimeSec === 'number' &&
+    ztQuote.regularMarketTimeSec - primary2y.regularMarketTimeSec > 36 * 3600;
+
+  if (!primaryAvailable || primaryFlatFrozen || primaryLaggingBehindZt) {
+    try {
+      const dgs2Csv = await fetchWithCorsProxy(
+        'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2',
+        5000,
+        'text/csv, text/plain'
+      ).catch(() => '');
+      const dgs2 = parseFredLatestCsvValues(dgs2Csv);
+      const baseYield = dgs2.latestValue ?? (primaryAvailable ? primary2y.price! : 0);
+      const derived = deriveUs02yFromZtAndDgs2({
+        baseYield,
+        basePreviousYield: dgs2.previousValue,
+        ztPrice: ztQuote.price ?? 0,
+        ztPreviousClose: ztQuote.previousClose ?? 0,
+      });
+      if (derived && derived.price > 0) {
+        return buildUs02yIntermarketPulse({
+          price: derived.price,
+          previousClose: derived.previousClose,
+          yahooTicker: ztQuote.price ? 'ZT=F / DGS2' : 'FRED:DGS2',
+        });
+      }
+    } catch {
+      // Fall through to primary or unavailable below
+    }
+  }
+
+  if (primaryAvailable) {
+    return buildUs02yIntermarketPulse({
+      price: primary2y.price!,
+      previousClose: primary2y.previousClose ?? primary2y.price!,
+      yahooTicker: '2YY=F',
+    });
+  }
+
+  return fetchClientYahooAsset('US02Y', '2YY=F', 'US 2Y Treasury Yield', 4.25, 4.22);
+}
+
 function parseRssXml(
   xmlText: string,
   sourceName: string
@@ -915,7 +1017,12 @@ export async function fetchClientBreakingHeadlines(): Promise<BreakingNewsHeadli
 
 async function fetchYahooQuoteNumbers(
   yahooTicker: string
-): Promise<{ price: number | null; previousClose: number | null }> {
+): Promise<{
+  price: number | null;
+  previousClose: number | null;
+  regularMarketTimeSec: number | null;
+  intradayBarCount: number;
+}> {
   try {
     const encodedTicker = encodeURIComponent(yahooTicker);
     const targetUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodedTicker}?interval=5m&range=5d&_t=${Date.now()}`;
@@ -924,12 +1031,14 @@ async function fetchYahooQuoteNumbers(
     const result = json?.chart?.result?.[0];
     const meta = result?.meta;
     if (meta) {
+      const timestamps: any[] = result?.timestamp || [];
+      const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
+      const intradayBarCount = rawCloses.filter((c) => Number.isFinite(Number(c)) && Number(c) > 0).length;
       const regPrice = Number(meta.regularMarketPrice);
+      const regTimeSec = Number(meta.regularMarketTime);
       const dailyPrev = Number(meta.previousClose ?? meta.regularMarketPreviousClose);
       let prev = dailyPrev;
       if (!Number.isFinite(prev) || prev <= 0) {
-        const timestamps: any[] = result?.timestamp || [];
-        const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
         const latestDay =
           timestamps.length > 0
             ? new Date(Number(timestamps[timestamps.length - 1]) * 1000).toISOString().slice(0, 10)
@@ -951,12 +1060,14 @@ async function fetchYahooQuoteNumbers(
       return {
         price: Number.isFinite(regPrice) && regPrice > 0 ? regPrice : null,
         previousClose: Number.isFinite(prev) && prev > 0 ? prev : null,
+        regularMarketTimeSec: Number.isFinite(regTimeSec) && regTimeSec > 0 ? regTimeSec : null,
+        intradayBarCount,
       };
     }
   } catch {
     // ignore
   }
-  return { price: null, previousClose: null };
+  return { price: null, previousClose: null, regularMarketTimeSec: null, intradayBarCount: 0 };
 }
 
 export async function fetchClientVixPulse(): Promise<VixRiskPulse> {
@@ -1210,7 +1321,7 @@ export async function fetchLiveIntermarketPulseBundle(): Promise<{
   try {
     const [dxy, us02y, usoil, us10y, vix, goldPositioning, eurUsd] = await Promise.all([
       fetchClientYahooAsset('DXY', 'DX-Y.NYB', 'US Dollar Index (DXY)', 104.85, 104.42),
-      fetchClientYahooAsset('US02Y', '2YY=F', 'US 2Y Treasury Yield', 4.25, 4.22),
+      fetchClientUs02yPulse(),
       fetchClientYahooAsset('USOIL', 'CL=F', 'US Oil WTI Crude', 73.4, 71.95),
       fetchClientYahooAsset('US10Y', '^TNX', 'US 10Y Treasury Yield', 4.38, 4.31),
       fetchClientVixPulse(),
@@ -1252,10 +1363,10 @@ export async function fetchClientFedFundsFuturesBackup(
   us10yPulse?: IntermarketAssetPulse
 ): Promise<CmeFedWatchState> {
   try {
-    const [zqQuote, irxQuote, us2yQuote] = await Promise.all([
+    const [zqQuote, irxQuote, us2yPulse] = await Promise.all([
       fetchYahooQuoteNumbers('ZQ=F'),
       fetchYahooQuoteNumbers('^IRX'),
-      fetchYahooQuoteNumbers('2YY=F'),
+      fetchClientUs02yPulse(),
     ]);
 
     return computeImpliedFedWatchFromMarketQuotes({
@@ -1263,7 +1374,7 @@ export async function fetchClientFedFundsFuturesBackup(
       zqPreviousClose: zqQuote.previousClose,
       irxYield: irxQuote.price,
       irxPreviousClose: irxQuote.previousClose,
-      us2yYield: us2yQuote.price,
+      us2yYield: us2yPulse.isAvailable ? us2yPulse.price : null,
       us10yYield: us10yPulse?.isAvailable !== false ? (us10yPulse?.price ?? null) : null,
       us10yChangePercent: us10yPulse?.isAvailable !== false ? (us10yPulse?.changePercent ?? 0) : 0,
     });
@@ -1396,8 +1507,8 @@ export async function fetchClientExtendedAsset(params: {
 }
 
 /**
- * Fetches weekly CFTC Commitments of Traders (Disaggregated Managed Money) for Gold COMEX
- * via CFTC's public Socrata Open Data API (0 API keys required).
+ * Fetches weekly CFTC Commitments of Traders strictly for benchmark COMEX Gold 100oz (`088691`),
+ * excluding Micro Gold / 1-oz retail contracts that distort institutional net positioning.
  */
 export async function fetchClientCftcCotGold(): Promise<CftcCotGoldState> {
   const unavailable: CftcCotGoldState = {
@@ -1414,58 +1525,42 @@ export async function fetchClientCftcCotGold(): Promise<CftcCotGoldState> {
   try {
     const cftcUrl =
       'https://publicreporting.cftc.gov/resource/6dca-aqww.json?' +
-      "$where=commodity_name='GOLD'&$order=report_date_as_yyyy_mm_dd%20DESC&$limit=52";
+      "$where=cftc_contract_market_code='088691'&$order=report_date_as_yyyy_mm_dd%20DESC&$limit=52";
     const jsonStr = await fetchWithCorsProxy(cftcUrl, 7000, 'application/json');
     const rows = JSON.parse(jsonStr);
-    if (!Array.isArray(rows) || rows.length === 0) return unavailable;
+    const parsed = parseCftcCotSeriesRows(rows, {
+      requiredContractCode: '088691',
+      assetLabel: 'Emas COMEX',
+    });
+    return parsed || unavailable;
+  } catch {
+    return unavailable;
+  }
+}
 
-    const netSeries: number[] = [];
-    let latestLong = 0;
-    let latestShort = 0;
-    let latestDate = '—';
-
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      const lVal = Number(r.noncomm_positions_long_all ?? r.m_money_positions_long_all ?? 0);
-      const sVal = Number(r.noncomm_positions_short_all ?? r.m_money_positions_short_all ?? 0);
-      const net = lVal - sVal;
-      if (Number.isFinite(net)) {
-        netSeries.push(net);
-        if (i === 0) {
-          latestLong = lVal;
-          latestShort = sVal;
-          latestDate = String(r.report_date_as_yyyy_mm_dd || '').slice(0, 10) || '—';
-        }
-      }
-    }
-
-    if (netSeries.length === 0) return unavailable;
-    const latestNet = netSeries[0];
-    const minNet = Math.min(...netSeries);
-    const maxNet = Math.max(...netSeries);
-    const span = Math.max(1, maxNet - minNet);
-    const percentile = Math.round(((latestNet - minNet) / span) * 100);
-
-    const crowdingState: CftcCotGoldState['crowdingState'] =
-      percentile >= 85
-        ? 'EXTREME_LONG'
-        : percentile >= 65
-        ? 'ELEVATED_LONG'
-        : percentile <= 25
-        ? 'WASHED_OUT_SHORT'
-        : 'NEUTRAL';
-
-    return {
-      isAvailable: true,
-      reportDate: latestDate,
-      managedMoneyLong: Math.round(latestLong),
-      managedMoneyShort: Math.round(latestShort),
-      netSpeculativeContracts: Math.round(latestNet),
-      netPercentile1y: percentile,
-      crowdingState,
-      noteId: `CFTC COT (${latestDate}): Posisi bersih institusi ${Math.round(latestNet).toLocaleString()} kontrak (persentil ${percentile}/100 dalam 1 tahun).`,
-      noteEn: `CFTC COT (${latestDate}): Institutional net position at ${Math.round(latestNet).toLocaleString()} contracts (${percentile}th percentile over 1Y).`,
-    };
+export async function fetchClientCftcCotDxy(): Promise<CftcCotGoldState> {
+  const unavailable: CftcCotGoldState = {
+    isAvailable: false,
+    reportDate: '—',
+    managedMoneyLong: 0,
+    managedMoneyShort: 0,
+    netSpeculativeContracts: 0,
+    netPercentile1y: 50,
+    crowdingState: 'NEUTRAL',
+    noteId: 'Data CFTC COT DXY mingguan sementara tidak tersedia',
+    noteEn: 'Weekly CFTC COT DXY positioning temporarily unavailable',
+  };
+  try {
+    const cftcUrl =
+      'https://publicreporting.cftc.gov/resource/6dca-aqww.json?' +
+      "$where=cftc_contract_market_code='098662'&$order=report_date_as_yyyy_mm_dd%20DESC&$limit=52";
+    const jsonStr = await fetchWithCorsProxy(cftcUrl, 7000, 'application/json');
+    const rows = JSON.parse(jsonStr);
+    const parsed = parseCftcCotSeriesRows(rows, {
+      requiredContractCode: '098662',
+      assetLabel: 'USD Index (DXY)',
+    });
+    return parsed || unavailable;
   } catch {
     return unavailable;
   }
@@ -1547,7 +1642,10 @@ export async function fetchClientExtendedFundamentalFeeds(): Promise<Fundamental
     eurUsd,
     usdJpy,
     usdCnh,
+    gbpUsd,
+    usdChf,
     cotGold,
+    cotDxy,
     externalEvents,
   ] = await Promise.all([
     fetchClientExtendedAsset({ symbol: 'ES', yahooTicker: 'ES=F', name: 'S&P 500 Futures', category: 'EQUITY', bullishWhenUp: false }),
@@ -1564,7 +1662,10 @@ export async function fetchClientExtendedFundamentalFeeds(): Promise<Fundamental
     fetchClientExtendedAsset({ symbol: 'EURUSD', yahooTicker: 'EURUSD=X', name: 'EUR/USD', category: 'FX_G10', bullishWhenUp: true }),
     fetchClientExtendedAsset({ symbol: 'USDJPY', yahooTicker: 'USDJPY=X', name: 'USD/JPY', category: 'FX_G10', bullishWhenUp: false }),
     fetchClientExtendedAsset({ symbol: 'USDCNH', yahooTicker: 'USDCNH=X', name: 'USD/CNH (Offshore Yuan)', category: 'FX_G10', bullishWhenUp: true }),
+    fetchClientExtendedAsset({ symbol: 'GBPUSD', yahooTicker: 'GBPUSD=X', name: 'GBP/USD', category: 'FX_G10', bullishWhenUp: true }),
+    fetchClientExtendedAsset({ symbol: 'USDCHF', yahooTicker: 'USDCHF=X', name: 'USD/CHF', category: 'FX_G10', bullishWhenUp: false }),
     fetchClientCftcCotGold(),
+    fetchClientCftcCotDxy(),
     fetchClientExternalG10ChinaCalendar(),
   ]);
 
@@ -1583,8 +1684,232 @@ export async function fetchClientExtendedFundamentalFeeds(): Promise<Fundamental
     eurUsd,
     usdJpy,
     usdCnh,
+    gbpUsd,
+    usdChf,
     cotGold,
+    cotDxy,
     externalEvents,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+export async function fetchClientCftcCotBtc(): Promise<CftcCotGoldState> {
+  const unavailable: CftcCotGoldState = {
+    isAvailable: false,
+    reportDate: '—',
+    managedMoneyLong: 0,
+    managedMoneyShort: 0,
+    netSpeculativeContracts: 0,
+    netPercentile1y: 50,
+    crowdingState: 'NEUTRAL',
+    noteId: 'Data CFTC CME Bitcoin mingguan sementara tidak tersedia',
+    noteEn: 'Weekly CFTC CME Bitcoin positioning temporarily unavailable',
+  };
+  try {
+    const cftcUrl =
+      'https://publicreporting.cftc.gov/resource/6dca-aqww.json?' +
+      "$where=cftc_contract_market_code='133741'&$order=report_date_as_yyyy_mm_dd%20DESC&$limit=52";
+    const jsonStr = await fetchWithCorsProxy(cftcUrl, 7000, 'application/json');
+    const rows = JSON.parse(jsonStr);
+    const parsed = parseCftcCotSeriesRows(rows, {
+      requiredContractCode: '133741',
+      assetLabel: 'Bitcoin CME',
+    });
+    return parsed || unavailable;
+  } catch {
+    return unavailable;
+  }
+}
+
+async function fetchClientPublicJsonSafe(url: string, timeoutMs = 6000): Promise<any | null> {
+  try {
+    const text = await fetchWithCorsProxy(url, timeoutMs, 'application/json');
+    if (!text) return null;
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetches 24/7 free real-time BTC fundamental metrics (Binance Spot, Perpetual Funding/OI/L-S Ratio,
+ * Alternative.me Fear & Greed, CoinGecko Global Dominance, Yahoo IBIT ETF + QQQ, CFTC CME BTC 133741).
+ * Uses backend aggregator fast path and cleanly falls back to standalone device fetches for Android APK.
+ */
+export async function fetchClientBtcFundamentalFeeds(
+  forceRefresh = false
+): Promise<BtcLiveFeedsPayload> {
+  const endpoints = getApiEndpointCandidates('/api/macro-news/fundamental-btc-feeds');
+  for (const endpoint of endpoints) {
+    try {
+      const urlWithTs = `${endpoint}?_t=${Date.now()}${forceRefresh ? '&force=1' : ''}`;
+      if (isNativeAndroidOrIos() && /^https?:\/\//i.test(urlWithTs)) {
+        const raw = await nativeHttpGetText(urlWithTs, 7000, 'application/json');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.success && parsed?.feeds) {
+            return parsed.feeds as BtcLiveFeedsPayload;
+          }
+        }
+      } else {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7000);
+        const res = await fetch(urlWithTs, {
+          cache: 'no-store',
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        if (res.ok) {
+          const parsed = await res.json();
+          if (parsed?.success && parsed?.feeds) {
+            return parsed.feeds as BtcLiveFeedsPayload;
+          }
+        }
+      }
+    } catch {
+      // Fallback cleanly to standalone direct/proxy fetches below
+    }
+  }
+
+  const [
+    spotJson,
+    premiumJson,
+    oiJson,
+    oiHistJson,
+    lsJson,
+    fngJson,
+    globalJson,
+    ibitEtf,
+    qqqEtf,
+    cotBtc,
+  ] = await Promise.all([
+    fetchClientPublicJsonSafe('https://api.binance.com/api/v3/ticker/24hr?symbol=BTCUSDT', 6000),
+    fetchClientPublicJsonSafe('https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT', 6000),
+    fetchClientPublicJsonSafe('https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT', 6000),
+    fetchClientPublicJsonSafe('https://fapi.binance.com/futures/data/openInterestHist?symbol=BTCUSDT&period=1d&limit=8', 6000),
+    fetchClientPublicJsonSafe('https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=BTCUSDT&period=1h&limit=2', 6000),
+    fetchClientPublicJsonSafe('https://api.alternative.me/fng/?limit=2', 6000),
+    fetchClientPublicJsonSafe('https://api.coingecko.com/api/v3/global', 6000),
+    fetchClientExtendedAsset({
+      symbol: 'IBIT',
+      yahooTicker: 'IBIT',
+      name: 'iShares Bitcoin Trust ETF',
+      category: 'LIQUIDITY',
+      bullishWhenUp: true,
+    }),
+    fetchClientExtendedAsset({
+      symbol: 'QQQ',
+      yahooTicker: 'QQQ',
+      name: 'Invesco QQQ Trust (Nasdaq 100)',
+      category: 'EQUITY',
+      bullishWhenUp: true,
+    }),
+    fetchClientCftcCotBtc(),
+  ]);
+
+  const spotPrice = Number(spotJson?.lastPrice);
+  const spotChange24hPct = Number(spotJson?.priceChangePercent);
+  const high24h = Number(spotJson?.highPrice);
+  const low24h = Number(spotJson?.lowPrice);
+  const quoteVolume24hUsd = Number(spotJson?.quoteVolume);
+  const isSpotAvailable = Number.isFinite(spotPrice) && spotPrice > 0;
+
+  const rawFunding = Number(premiumJson?.lastFundingRate);
+  const fundingRatePct = Number.isFinite(rawFunding) ? Number((rawFunding * 100).toFixed(4)) : 0;
+  const annualizedFundingPct = Number.isFinite(rawFunding)
+    ? Number((rawFunding * 100 * 3 * 365).toFixed(2))
+    : 0;
+  const markPrice = Number(premiumJson?.markPrice);
+  const indexPrice = Number(premiumJson?.indexPrice);
+  const openInterestBtc = Number(oiJson?.openInterest);
+  const isDerivativesAvailable =
+    Number.isFinite(rawFunding) && Number.isFinite(openInterestBtc) && openInterestBtc > 0;
+
+  let openInterestChange24hPct: number | null = null;
+  let openInterestChange7dPct: number | null = null;
+  if (Array.isArray(oiHistJson) && oiHistJson.length >= 2) {
+    const oiVals = oiHistJson
+      .map((r: any) => Number(r?.sumOpenInterest))
+      .filter((v: number) => Number.isFinite(v) && v > 0);
+    if (oiVals.length >= 2) {
+      const latestOi = oiVals[oiVals.length - 1];
+      const prevOi = oiVals[oiVals.length - 2];
+      if (prevOi > 0) {
+        openInterestChange24hPct = Number((((latestOi - prevOi) / prevOi) * 100).toFixed(2));
+      }
+      const oldestOi = oiVals[0];
+      if (oldestOi > 0 && oiVals.length >= 4) {
+        openInterestChange7dPct = Number((((latestOi - oldestOi) / oldestOi) * 100).toFixed(2));
+      }
+    }
+  }
+
+  let longShortRatio: number | null = null;
+  let longAccountPct: number | null = null;
+  if (Array.isArray(lsJson) && lsJson.length > 0) {
+    const latestLs = lsJson[lsJson.length - 1];
+    const ratioNum = Number(latestLs?.longShortRatio);
+    const longAccNum = Number(latestLs?.longAccount);
+    if (Number.isFinite(ratioNum) && ratioNum > 0) {
+      longShortRatio = Number(ratioNum.toFixed(2));
+    }
+    if (Number.isFinite(longAccNum) && longAccNum > 0) {
+      longAccountPct = Number((longAccNum * 100).toFixed(1));
+    }
+  }
+
+  let fearGreedValue: number | null = null;
+  let fearGreedLabel: string | null = null;
+  let fearGreedPrevValue: number | null = null;
+  if (Array.isArray(fngJson?.data) && fngJson.data.length > 0) {
+    const val = Number(fngJson.data[0]?.value);
+    if (Number.isFinite(val)) {
+      fearGreedValue = Math.round(val);
+      fearGreedLabel = String(fngJson.data[0]?.value_classification || '');
+    }
+    if (fngJson.data.length > 1) {
+      const prevVal = Number(fngJson.data[1]?.value);
+      if (Number.isFinite(prevVal)) fearGreedPrevValue = Math.round(prevVal);
+    }
+  }
+
+  let btcDominancePct: number | null = null;
+  let globalMcapChange24hPct: number | null = null;
+  const rawDom = Number(globalJson?.data?.market_cap_percentage?.btc);
+  const rawMcapChg = Number(globalJson?.data?.market_cap_change_percentage_24h_usd);
+  if (Number.isFinite(rawDom) && rawDom > 0) {
+    btcDominancePct = Number(rawDom.toFixed(2));
+  }
+  if (Number.isFinite(rawMcapChg)) {
+    globalMcapChange24hPct = Number(rawMcapChg.toFixed(2));
+  }
+
+  return {
+    isSpotAvailable,
+    spotPrice: isSpotAvailable ? spotPrice : 0,
+    spotChange24hPct: Number.isFinite(spotChange24hPct) ? Number(spotChange24hPct.toFixed(2)) : 0,
+    high24h: Number.isFinite(high24h) ? high24h : 0,
+    low24h: Number.isFinite(low24h) ? low24h : 0,
+    quoteVolume24hUsd: Number.isFinite(quoteVolume24hUsd) ? quoteVolume24hUsd : 0,
+    isDerivativesAvailable,
+    fundingRatePct,
+    annualizedFundingPct,
+    markPrice: Number.isFinite(markPrice) ? markPrice : isSpotAvailable ? spotPrice : 0,
+    indexPrice: Number.isFinite(indexPrice) ? indexPrice : isSpotAvailable ? spotPrice : 0,
+    openInterestBtc: Number.isFinite(openInterestBtc) ? Number(openInterestBtc.toFixed(1)) : 0,
+    openInterestChange24hPct,
+    openInterestChange7dPct,
+    longShortRatio,
+    longAccountPct,
+    fearGreedValue,
+    fearGreedLabel,
+    fearGreedPrevValue,
+    btcDominancePct,
+    globalMcapChange24hPct,
+    ibitEtf,
+    qqqEtf,
+    cotBtc,
     fetchedAt: new Date().toISOString(),
   };
 }

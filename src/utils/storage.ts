@@ -33,7 +33,7 @@ const EXPENDABLE_MACRO_AND_CACHE_KEYS: readonly string[] = [
   'vlo_app_notifications_v1',
 ];
 
-function isQuotaExceededError(error: unknown): boolean {
+export function isQuotaExceededError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const err = error as { name?: unknown; code?: unknown; message?: unknown };
   const name = typeof err.name === 'string' ? err.name : '';
@@ -80,7 +80,7 @@ function removeStorageKeys(keys: string[]): number {
  * Stages eviction of strictly rebuildable caches when localStorage throws QuotaExceededError.
  * Never removes active user trades, guest trades, settings, auth sessions (sb-*), or offline sync queues.
  */
-function trySetItemWithCacheEviction(
+export function trySetItemWithCacheEviction(
   targetKey: string,
   serializedValue: string,
   activeUserId?: string | null

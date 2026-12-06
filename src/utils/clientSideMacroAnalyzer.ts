@@ -38,13 +38,23 @@ import {
   fetchClientForexFactoryCalendar,
   fetchClientHistoricalActualsBackfill,
   fetchClientYahooAsset,
+  fetchClientUs02yPulse,
   fetchClientBreakingHeadlinesWithHealth,
   fetchClientFedFundsFuturesBackup,
   fetchClientVixPulse,
   fetchClientGoldPositioning,
   fetchClientExtendedFundamentalFeeds,
   fetchClientExtendedAsset,
+  fetchClientBtcFundamentalFeeds,
 } from './macroFeedFetcher';
+import {
+  BtcLiveFeedsPayload,
+  FundamentalBtcSnapshot,
+  computeFundamentalBtcCadenceSlot,
+  computeFundamentalBtcSnapshot,
+  loadLocalCachedFundamentalBtcSnapshotSync,
+  saveFundamentalBtcSnapshotToLocal,
+} from './btcFundamentalEngine';
 import {
   getApiEndpointCandidates,
   isNewsCycleOfflineMode,
@@ -311,7 +321,7 @@ export async function executeClientSideMacroAnalysis(
       fetchClientForexFactoryCalendar(),
       syncHistoricalActualsArchive(forceRefresh),
       fetchClientYahooAsset('DXY', 'DX-Y.NYB', 'US Dollar Index (DXY)', 104.85, 104.42),
-      fetchClientYahooAsset('US02Y', '2YY=F', 'US 2Y Treasury Yield', 4.25, 4.22),
+      fetchClientUs02yPulse(),
       fetchClientYahooAsset('USOIL', 'CL=F', 'US Oil WTI Crude', 73.4, 71.95),
       fetchClientYahooAsset('US10Y', '^TNX', 'US 10Y Treasury Yield', 4.38, 4.31),
       fetchClientVixPulse(),
@@ -701,7 +711,7 @@ export async function executeClientSideFundamentalGoldAnalysis(options?: {
     fetchClientYahooAsset('DXY', 'DX-Y.NYB', 'US Dollar Index (DXY)', 104.85, 104.42).catch(() =>
       createUnavailableAsset('DXY', 'DX-Y.NYB', 'US Dollar Index (DXY)')
     ),
-    fetchClientYahooAsset('US02Y', '2YY=F', 'US 2Y Treasury Yield', 4.25, 4.22).catch(() =>
+    fetchClientUs02yPulse().catch(() =>
       createUnavailableAsset('US02Y', '2YY=F', 'US 2Y Treasury Yield')
     ),
     fetchClientYahooAsset('USOIL', 'CL=F', 'US Oil WTI Crude', 73.4, 71.95).catch(() =>
@@ -912,6 +922,245 @@ export async function executeClientSideFundamentalGoldAnalysis(options?: {
     isOfflineCached: false,
   };
   saveFundamentalGoldSnapshotToLocal(localFallback);
+  return localFallback;
+}
+
+/**
+ * Executes comprehensive Structural Fundamental Bitcoin (BTC/USD) analysis across
+ * 1-Day, 1-Week, and 1-Month horizons using 100% free 24/7 crypto feeds (Binance Spot,
+ * Perpetual Funding/OI/Long-Short, Alternative.me Fear & Greed, CoinGecko Dominance),
+ * Spot ETF IBIT & QQQ, CFTC CME BTC (133741), and US macro liquidity (DXY, US10Y, US02Y, FedWatch).
+ */
+export async function executeClientSideFundamentalBtcAnalysis(options?: {
+  forceRefresh?: boolean;
+  forceRewriteAi?: boolean;
+}): Promise<FundamentalBtcSnapshot> {
+  const { forceRefresh = false, forceRewriteAi = false } = options || {};
+  const previousSnapshot = loadLocalCachedFundamentalBtcSnapshotSync();
+
+  const createUnavailableAsset = (
+    symbol: 'DXY' | 'USOIL' | 'US10Y' | 'US02Y',
+    yahooTicker: string,
+    name: string
+  ) => ({
+    symbol,
+    yahooTicker,
+    name,
+    price: 0,
+    previousClose: 0,
+    change: 0,
+    changePercent: 0,
+    direction: 'FLAT' as const,
+    goldCorrelationEffect: 'NEUTRAL' as const,
+    summaryId: `${name} belum tersedia`,
+    summaryEn: `${name} unavailable`,
+    updatedAt: new Date().toISOString(),
+    isAvailable: false,
+  });
+
+  const isManualOffline = isNewsCycleOfflineMode();
+  const isDeviceOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  if (isManualOffline || isDeviceOffline) {
+    if (previousSnapshot) {
+      return {
+        ...previousSnapshot,
+        analyzedAt: previousSnapshot.analyzedAt,
+        isOfflineCached: true,
+        cadenceSchedule: computeFundamentalBtcCadenceSlot(),
+        changeDetection: {
+          ...previousSnapshot.changeDetection,
+          hasChanged: false,
+          statusTitleId: isManualOffline
+            ? 'Mode Offline · Data BTC Tersimpan'
+            : 'Koneksi Terputus · Data BTC Tersimpan',
+          statusTitleEn: isManualOffline
+            ? 'Offline Mode · Saved BTC Readout'
+            : 'No Connection · Saved BTC Readout',
+          statusDetailId: isManualOffline
+            ? 'Mode Offline aktif. Menampilkan analisis fundamental BTC/USD terakhir yang tersimpan di perangkat.'
+            : 'Perangkat sedang offline. Menampilkan analisis fundamental BTC/USD terakhir yang tersimpan.',
+          statusDetailEn: isManualOffline
+            ? 'Offline Mode is active. Displaying the latest saved BTC/USD fundamental readout.'
+            : 'Device is offline. Displaying the latest saved BTC/USD fundamental readout.',
+        },
+      };
+    }
+
+    const emptyBtcFeeds: BtcLiveFeedsPayload = {
+      isSpotAvailable: false,
+      spotPrice: 0,
+      spotChange24hPct: 0,
+      high24h: 0,
+      low24h: 0,
+      quoteVolume24hUsd: 0,
+      isDerivativesAvailable: false,
+      fundingRatePct: 0,
+      annualizedFundingPct: 0,
+      markPrice: 0,
+      indexPrice: 0,
+      openInterestBtc: 0,
+      openInterestChange24hPct: null,
+      openInterestChange7dPct: null,
+      longShortRatio: null,
+      longAccountPct: null,
+      fearGreedValue: null,
+      fearGreedLabel: null,
+      fearGreedPrevValue: null,
+      btcDominancePct: null,
+      globalMcapChange24hPct: null,
+      fetchedAt: new Date().toISOString(),
+    };
+
+    const offlineSnap = computeFundamentalBtcSnapshot({
+      btcFeeds: emptyBtcFeeds,
+      intermarketPulse: {
+        dxy: createUnavailableAsset('DXY', 'DX-Y.NYB', 'US Dollar Index (DXY)'),
+        us02y: createUnavailableAsset('US02Y', '2YY=F', 'US 2Y Treasury Yield'),
+        us10y: createUnavailableAsset('US10Y', '^TNX', 'US 10Y Treasury Yield'),
+      },
+      cmeFedWatch: createUnavailableFedWatchState(),
+      previousSnapshot: null,
+    });
+    saveFundamentalBtcSnapshotToLocal(offlineSnap);
+    return offlineSnap;
+  }
+
+  const [btcFeeds, dxy, us02y, us10y, vix, extendedFeeds] = await Promise.all([
+    fetchClientBtcFundamentalFeeds(forceRefresh),
+    fetchClientYahooAsset('DXY', 'DX-Y.NYB', 'US Dollar Index (DXY)', 104.85, 104.42).catch(() =>
+      createUnavailableAsset('DXY', 'DX-Y.NYB', 'US Dollar Index (DXY)')
+    ),
+    fetchClientUs02yPulse().catch(() =>
+      createUnavailableAsset('US02Y', '2YY=F', 'US 2Y Treasury Yield')
+    ),
+    fetchClientYahooAsset('US10Y', '^TNX', 'US 10Y Treasury Yield', 4.38, 4.31).catch(() =>
+      createUnavailableAsset('US10Y', '^TNX', 'US 10Y Treasury Yield')
+    ),
+    fetchClientVixPulse().catch(() => undefined),
+    fetchClientExtendedFundamentalFeeds().catch(
+      () => ({ externalEvents: [] } as import('./macroNewsEngine').FundamentalExtendedFeeds)
+    ),
+  ]);
+
+  const futuresBackupFedWatch = await fetchClientFedFundsFuturesBackup(us10y).catch(() =>
+    createUnavailableFedWatchState()
+  );
+  const cmeFedWatch = resolveSyncedCmeFedWatchState({
+    futuresBackup: futuresBackupFedWatch,
+    forceRefresh,
+  });
+
+  const deterministicSnapshot = computeFundamentalBtcSnapshot({
+    btcFeeds,
+    intermarketPulse: {
+      dxy,
+      us02y,
+      us10y,
+      vix,
+    },
+    cmeFedWatch,
+    extendedFeeds,
+    previousSnapshot,
+  });
+
+  const isUnchangedWithPriorAi =
+    !forceRewriteAi &&
+    previousSnapshot &&
+    previousSnapshot.sourceMode === 'GEMINI_AI' &&
+    previousSnapshot.fundamentalFingerprint === deterministicSnapshot.fundamentalFingerprint;
+
+  if (isUnchangedWithPriorAi && previousSnapshot) {
+    const preservedUnchanged: FundamentalBtcSnapshot = {
+      ...deterministicSnapshot,
+      sourceMode: 'GEMINI_AI',
+      modelUsed: previousSnapshot.modelUsed,
+      narrative: {
+        id: {
+          ...previousSnapshot.narrative.id,
+          dataStatusNote: deterministicSnapshot.changeDetection.statusDetailId,
+          sectionA_StatusAndChange: `Belum ada perubahan besar sejak pengecekan terakhir — struktur BTC/USD tetap konsisten. ${previousSnapshot.narrative.id.sectionA_StatusAndChange.replace(/^(Belum ada perubahan[^.]*\.\s*)/i, '')}`,
+        },
+        en: {
+          ...previousSnapshot.narrative.en,
+          dataStatusNote: deterministicSnapshot.changeDetection.statusDetailEn,
+          sectionA_StatusAndChange: `No material shift since the last check — BTC/USD fundamental structure remains intact. ${previousSnapshot.narrative.en.sectionA_StatusAndChange.replace(/^(No material shift[^.]*\.\s*)/i, '')}`,
+        },
+      },
+    };
+    saveFundamentalBtcSnapshotToLocal(preservedUnchanged);
+    return preservedUnchanged;
+  }
+
+  const endpoints = getApiEndpointCandidates('/api/macro-news/fundamental-btc');
+  const payload = {
+    forceRefresh: forceRefresh || forceRewriteAi,
+    baselineSnapshot: deterministicSnapshot,
+    cmeFedWatch,
+    previousSnapshot: previousSnapshot
+      ? {
+          fundamentalFingerprint: previousSnapshot.fundamentalFingerprint,
+          analyzedAt: previousSnapshot.analyzedAt,
+          overallBias: previousSnapshot.overallBias,
+          bullishProbability: previousSnapshot.bullishProbability,
+          marketRegime: previousSnapshot.marketRegime,
+        }
+      : null,
+  };
+
+  let bestFallback: FundamentalBtcSnapshot | null = null;
+  for (const endpoint of endpoints) {
+    try {
+      const res = await nativeAwarePostJson(endpoint, payload, 35000);
+      const candidate = res.json?.snapshot as FundamentalBtcSnapshot | undefined;
+      if (
+        res.ok &&
+        res.json?.success &&
+        candidate &&
+        candidate.instrument === 'BTCUSD' &&
+        candidate.horizons &&
+        candidate.narrative?.id &&
+        candidate.narrative?.en
+      ) {
+        const fallbackUsed =
+          typeof res.json.fallbackUsed === 'boolean'
+            ? res.json.fallbackUsed
+            : candidate.sourceMode !== 'GEMINI_AI';
+        const aiErrorCode =
+          typeof res.json.aiErrorCode === 'string' && res.json.aiErrorCode.trim()
+            ? res.json.aiErrorCode.trim()
+            : undefined;
+        const enriched: FundamentalBtcSnapshot = {
+          ...candidate,
+          fallbackUsed,
+          aiErrorCode,
+          isOfflineCached: false,
+        };
+        if (!fallbackUsed && enriched.sourceMode === 'GEMINI_AI') {
+          saveFundamentalBtcSnapshotToLocal(enriched);
+          return enriched;
+        }
+        if (!bestFallback) {
+          bestFallback = enriched;
+        }
+      }
+    } catch {
+      // Fall through cleanly to next endpoint or deterministic engine
+    }
+  }
+
+  if (bestFallback) {
+    saveFundamentalBtcSnapshotToLocal(bestFallback);
+    return bestFallback;
+  }
+
+  const localFallback: FundamentalBtcSnapshot = {
+    ...deterministicSnapshot,
+    fallbackUsed: true,
+    aiErrorCode: 'BACKEND_UNREACHABLE',
+    isOfflineCached: false,
+  };
+  saveFundamentalBtcSnapshotToLocal(localFallback);
   return localFallback;
 }
 

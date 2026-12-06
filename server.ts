@@ -44,7 +44,15 @@ import {
   extractVerifiedActualFromWireHeadlines,
   normalizeCanonicalMacroTitleKey,
   computeLeadingIndicatorChain,
+  parseFredLatestCsvValues,
+  deriveUs02yFromZtAndDgs2,
+  parseCftcCotSeriesRows,
 } from './src/utils/macroNewsEngine';
+import {
+  BtcLiveFeedsPayload,
+  FundamentalBtcSnapshot,
+  computeFundamentalBtcSnapshot,
+} from './src/utils/btcFundamentalEngine';
 import { isMarketDay } from './src/utils/date';
 import {
   resolveAgentDeskEnvKeys,
@@ -370,6 +378,8 @@ const ALLOWED_PROXY_DOMAINS = [
   'gamma-api.polymarket.com',
   'binance.com',
   'binance.vision',
+  'alternative.me',
+  'coingecko.com',
 ];
 
 function isAllowedProxyTargetUrl(rawUrl: string): boolean {
@@ -1962,7 +1972,12 @@ CRITICAL RULE: Do NOT invent or fabricate numbers. Only include events whose exa
 
 async function fetchServerYahooRawQuote(
   yahooTicker: string
-): Promise<{ price: number | null; previousClose: number | null }> {
+): Promise<{
+  price: number | null;
+  previousClose: number | null;
+  regularMarketTimeSec: number | null;
+  intradayBarCount: number;
+}> {
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4500);
@@ -1984,12 +1999,16 @@ async function fetchServerYahooRawQuote(
       const result = json?.chart?.result?.[0];
       const meta = result?.meta;
       if (meta) {
+        const timestamps: any[] = result?.timestamp || [];
+        const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
+        const intradayBarCount = rawCloses.filter(
+          (c) => Number.isFinite(Number(c)) && Number(c) > 0
+        ).length;
         const regPrice = Number(meta.regularMarketPrice);
+        const regTimeSec = Number(meta.regularMarketTime);
         const dailyPrev = Number(meta.previousClose ?? meta.regularMarketPreviousClose);
         let prev = dailyPrev;
         if (!Number.isFinite(prev) || prev <= 0) {
-          const timestamps: any[] = result?.timestamp || [];
-          const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
           const latestDay =
             timestamps.length > 0
               ? new Date(Number(timestamps[timestamps.length - 1]) * 1000).toISOString().slice(0, 10)
@@ -2011,13 +2030,15 @@ async function fetchServerYahooRawQuote(
         return {
           price: Number.isFinite(regPrice) && regPrice > 0 ? regPrice : null,
           previousClose: Number.isFinite(prev) && prev > 0 ? prev : null,
+          regularMarketTimeSec: Number.isFinite(regTimeSec) && regTimeSec > 0 ? regTimeSec : null,
+          intradayBarCount,
         };
       }
     }
   } catch {
     // ignore
   }
-  return { price: null, previousClose: null };
+  return { price: null, previousClose: null, regularMarketTimeSec: null, intradayBarCount: 0 };
 }
 
 /**
@@ -2029,10 +2050,10 @@ async function fetchServerYahooFedFundsAndTbillQuotes(
   us10yPulse?: IntermarketAssetPulse
 ): Promise<CmeFedWatchState> {
   try {
-    const [zqQuote, irxQuote, us2yQuote] = await Promise.all([
+    const [zqQuote, irxQuote, us2yPulse] = await Promise.all([
       fetchServerYahooRawQuote('ZQ=F'),
       fetchServerYahooRawQuote('^IRX'),
-      fetchServerYahooRawQuote('2YY=F'),
+      fetchServerUs02yPulse(),
     ]);
 
     return computeImpliedFedWatchFromMarketQuotes({
@@ -2040,7 +2061,7 @@ async function fetchServerYahooFedFundsAndTbillQuotes(
       zqPreviousClose: zqQuote.previousClose,
       irxYield: irxQuote.price,
       irxPreviousClose: irxQuote.previousClose,
-      us2yYield: us2yQuote.price,
+      us2yYield: us2yPulse.isAvailable ? us2yPulse.price : null,
       us10yYield: us10yPulse?.isAvailable !== false ? (us10yPulse?.price ?? null) : null,
       us10yChangePercent: us10yPulse?.isAvailable !== false ? (us10yPulse?.changePercent ?? 0) : 0,
     });
@@ -3032,6 +3053,113 @@ async function fetchYahooAssetPulse(
   };
 }
 
+function buildServerUs02yPulse(params: {
+  price: number;
+  previousClose: number;
+  yahooTicker?: string;
+}): IntermarketAssetPulse {
+  const { price, previousClose, yahooTicker = '2YY=F' } = params;
+  const cleanPrice = Number(price.toFixed(3));
+  const cleanPrev = Number((previousClose > 0 ? previousClose : price).toFixed(3));
+  const change = Number((cleanPrice - cleanPrev).toFixed(3));
+  const changePercent = cleanPrev > 0 ? Number(((change / cleanPrev) * 100).toFixed(2)) : 0;
+  const direction: 'UP' | 'DOWN' | 'FLAT' =
+    changePercent > 0.03 ? 'UP' : changePercent < -0.03 ? 'DOWN' : 'FLAT';
+  const goldCorrelationEffect: IntermarketAssetPulse['goldCorrelationEffect'] =
+    direction === 'UP' ? 'BEARISH_GOLD' : direction === 'DOWN' ? 'BULLISH_GOLD' : 'NEUTRAL';
+  return {
+    symbol: 'US02Y',
+    yahooTicker,
+    name: 'US 2Y Treasury Yield',
+    price: cleanPrice,
+    previousClose: cleanPrev,
+    change,
+    changePercent,
+    direction,
+    goldCorrelationEffect,
+    summaryId:
+      direction === 'UP'
+        ? 'Imbal hasil Treasury 2Y naik → Sensitivitas suku bunga Fed Hawkish (SELL XAU/USD)'
+        : direction === 'DOWN'
+        ? 'Imbal hasil Treasury 2Y turun → Pelonggaran ekspektasi suku bunga Fed (BUY XAU/USD)'
+        : 'Yield 2Y stabil menunggu keputusan suku bunga Fed',
+    summaryEn:
+      direction === 'UP'
+        ? '2Y Treasury Yield rising → Front-end Fed Hawkish sensitivity (SELL XAU/USD)'
+        : direction === 'DOWN'
+        ? '2Y Treasury Yield falling → Front-end rate easing expectation (BUY XAU/USD)'
+        : '2Y Yield flat awaiting Fed interest rate decision',
+    updatedAt: new Date().toISOString(),
+    isAvailable: true,
+  };
+}
+
+async function fetchServerFredDgs2Csv(): Promise<string> {
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3800);
+    const res = await fetch('https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2', {
+      cache: 'no-store',
+      headers: { Accept: 'text/csv, text/plain' },
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!res.ok) return '';
+    return await res.text();
+  } catch {
+    return '';
+  }
+}
+
+async function fetchServerUs02yPulse(): Promise<IntermarketAssetPulse> {
+  const [primary2y, ztQuote] = await Promise.all([
+    fetchServerYahooRawQuote('2YY=F'),
+    fetchServerYahooRawQuote('ZT=F'),
+  ]);
+
+  const primaryAvailable =
+    typeof primary2y.price === 'number' && Number.isFinite(primary2y.price) && primary2y.price > 0;
+  const primaryFlatFrozen =
+    primaryAvailable &&
+    primary2y.intradayBarCount === 0 &&
+    typeof primary2y.previousClose === 'number' &&
+    Math.abs(primary2y.price! - primary2y.previousClose) < 0.0005;
+  const primaryLaggingBehindZt =
+    primaryAvailable &&
+    typeof primary2y.regularMarketTimeSec === 'number' &&
+    typeof ztQuote.regularMarketTimeSec === 'number' &&
+    ztQuote.regularMarketTimeSec - primary2y.regularMarketTimeSec > 36 * 3600;
+
+  if (!primaryAvailable || primaryFlatFrozen || primaryLaggingBehindZt) {
+    const dgs2Csv = await fetchServerFredDgs2Csv();
+    const dgs2 = parseFredLatestCsvValues(dgs2Csv);
+    const baseYield = dgs2.latestValue ?? (primaryAvailable ? primary2y.price! : 0);
+    const derived = deriveUs02yFromZtAndDgs2({
+      baseYield,
+      basePreviousYield: dgs2.previousValue,
+      ztPrice: ztQuote.price ?? 0,
+      ztPreviousClose: ztQuote.previousClose ?? 0,
+    });
+    if (derived && derived.price > 0) {
+      return buildServerUs02yPulse({
+        price: derived.price,
+        previousClose: derived.previousClose,
+        yahooTicker: ztQuote.price ? 'ZT=F / DGS2' : 'FRED:DGS2',
+      });
+    }
+  }
+
+  if (primaryAvailable) {
+    return buildServerUs02yPulse({
+      price: primary2y.price!,
+      previousClose: primary2y.previousClose ?? primary2y.price!,
+      yahooTicker: '2YY=F',
+    });
+  }
+
+  return fetchYahooAssetPulse('US02Y', '2YY=F', 'US 2Y Treasury Yield', 0, 0);
+}
+
 async function fetchServerVixPulse(): Promise<VixRiskPulse> {
   try {
     const controller = new AbortController();
@@ -3494,7 +3622,7 @@ async function gatherMacroPublicFeeds(forceRefresh = false) {
   const [calendarEvents, dxy, us02y, usoil, us10y, vix, goldPositioning, eurUsd, rssBundle] = await Promise.all([
     fetchForexFactoryUsdCalendar(),
     fetchYahooAssetPulse('DXY', 'DX-Y.NYB', 'US Dollar Index (DXY)', 0, 0),
-    fetchYahooAssetPulse('US02Y', '2YY=F', 'US 2Y Treasury Yield', 0, 0),
+    fetchServerUs02yPulse(),
     fetchYahooAssetPulse('USOIL', 'CL=F', 'US Oil WTI Crude', 0, 0),
     fetchYahooAssetPulse('US10Y', '^TNX', 'US 10Y Treasury Yield', 0, 0),
     fetchServerVixPulse(),
@@ -3577,7 +3705,7 @@ app.get('/api/macro-news/intermarket-live', async (_req, res) => {
   try {
     const [dxy, us02y, usoil, us10y, vix, goldPositioning, eurUsd] = await Promise.all([
       fetchYahooAssetPulse('DXY', 'DX-Y.NYB', 'US Dollar Index (DXY)', 0, 0),
-      fetchYahooAssetPulse('US02Y', '2YY=F', 'US 2Y Treasury Yield', 0, 0),
+      fetchServerUs02yPulse(),
       fetchYahooAssetPulse('USOIL', 'CL=F', 'US Oil WTI Crude', 0, 0),
       fetchYahooAssetPulse('US10Y', '^TNX', 'US 10Y Treasury Yield', 0, 0),
       fetchServerVixPulse(),
@@ -4878,7 +5006,7 @@ async function fetchServerCftcCotGold(): Promise<CftcCotGoldState> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5500);
     const url =
-      'https://publicreporting.cftc.gov/resource/6dca-aqww.json?$where=commodity_name=%27GOLD%27&$order=report_date_as_yyyy_mm_dd%20DESC&$limit=52';
+      "https://publicreporting.cftc.gov/resource/6dca-aqww.json?$where=cftc_contract_market_code=%27088691%27&$order=report_date_as_yyyy_mm_dd%20DESC&$limit=52";
     const res = await fetch(url, {
       cache: 'no-store',
       headers: { Accept: 'application/json' },
@@ -4888,46 +5016,48 @@ async function fetchServerCftcCotGold(): Promise<CftcCotGoldState> {
     if (!res.ok) return unavailable;
 
     const rows = await res.json();
-    if (!Array.isArray(rows) || rows.length === 0) return unavailable;
+    const parsed = parseCftcCotSeriesRows(rows, {
+      requiredContractCode: '088691',
+      assetLabel: 'Emas COMEX',
+    });
+    return parsed || unavailable;
+  } catch {
+    return unavailable;
+  }
+}
 
-    const nets = rows.map(
-      (r: any) =>
-        (Number(r.noncomm_positions_long_all ?? r.m_money_positions_long_all ?? 0) || 0) -
-        (Number(r.noncomm_positions_short_all ?? r.m_money_positions_short_all ?? 0) || 0)
-    );
-    const latest = rows[0];
-    const latestLong = Math.round(
-      Number(latest.noncomm_positions_long_all ?? latest.m_money_positions_long_all ?? 0) || 0
-    );
-    const latestShort = Math.round(
-      Number(latest.noncomm_positions_short_all ?? latest.m_money_positions_short_all ?? 0) || 0
-    );
-    const latestNet = latestLong - latestShort;
-    const minNet = Math.min(...nets);
-    const maxNet = Math.max(...nets);
-    const netPercentile1y =
-      maxNet > minNet ? Math.round(((latestNet - minNet) / (maxNet - minNet)) * 100) : 50;
-    const crowdingState: CftcCotGoldState['crowdingState'] =
-      netPercentile1y >= 85
-        ? 'EXTREME_LONG'
-        : netPercentile1y >= 65
-        ? 'ELEVATED_LONG'
-        : netPercentile1y <= 25
-        ? 'WASHED_OUT_SHORT'
-        : 'NEUTRAL';
-    const latestDate = String(latest.report_date_as_yyyy_mm_dd || '').slice(0, 10) || '—';
+async function fetchServerCftcCotDxy(): Promise<CftcCotGoldState> {
+  const unavailable: CftcCotGoldState = {
+    isAvailable: false,
+    reportDate: '—',
+    managedMoneyLong: 0,
+    managedMoneyShort: 0,
+    netSpeculativeContracts: 0,
+    netPercentile1y: 50,
+    crowdingState: 'NEUTRAL',
+    noteId: 'Data CFTC COT DXY mingguan sementara tidak tersedia',
+    noteEn: 'Weekly CFTC COT DXY positioning temporarily unavailable',
+  };
 
-    return {
-      isAvailable: true,
-      reportDate: latestDate,
-      managedMoneyLong: latestLong,
-      managedMoneyShort: latestShort,
-      netSpeculativeContracts: latestNet,
-      netPercentile1y,
-      crowdingState,
-      noteId: `CFTC COT (${latestDate}): Posisi bersih institusi ${latestNet.toLocaleString()} kontrak (persentil ${netPercentile1y}/100 dalam 1 tahun).`,
-      noteEn: `CFTC COT (${latestDate}): Institutional net position at ${latestNet.toLocaleString()} contracts (${netPercentile1y}th percentile over 1Y).`,
-    };
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5500);
+    const url =
+      "https://publicreporting.cftc.gov/resource/6dca-aqww.json?$where=cftc_contract_market_code=%27098662%27&$order=report_date_as_yyyy_mm_dd%20DESC&$limit=52";
+    const res = await fetch(url, {
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!res.ok) return unavailable;
+
+    const rows = await res.json();
+    const parsed = parseCftcCotSeriesRows(rows, {
+      requiredContractCode: '098662',
+      assetLabel: 'USD Index (DXY)',
+    });
+    return parsed || unavailable;
   } catch {
     return unavailable;
   }
@@ -4970,8 +5100,11 @@ async function gatherServerFundamentalExtendedFeeds(
     usdCnh,
     usdJpy,
     eurUsd,
+    gbpUsd,
+    usdChf,
     btcUsd,
     cotGold,
+    cotDxy,
     externalEvents,
   ] = await Promise.all([
     fetchServerExtendedYahooAsset({ symbol: 'TIP', yahooTicker: 'TIP', name: 'TIPS Inflation-Protected Bond', category: 'REAL_YIELD', bullishWhenUp: true }),
@@ -4987,8 +5120,11 @@ async function gatherServerFundamentalExtendedFeeds(
     fetchServerExtendedYahooAsset({ symbol: 'USDCNH', yahooTicker: 'USDCNH=X', name: 'USD/CNH Offshore Yuan', category: 'FX_G10', bullishWhenUp: true }),
     fetchServerExtendedYahooAsset({ symbol: 'USDJPY', yahooTicker: 'USDJPY=X', name: 'USD/JPY', category: 'FX_G10', bullishWhenUp: false }),
     fetchServerExtendedYahooAsset({ symbol: 'EURUSD', yahooTicker: 'EURUSD=X', name: 'EUR/USD', category: 'FX_G10', bullishWhenUp: true }),
+    fetchServerExtendedYahooAsset({ symbol: 'GBPUSD', yahooTicker: 'GBPUSD=X', name: 'GBP/USD', category: 'FX_G10', bullishWhenUp: true }),
+    fetchServerExtendedYahooAsset({ symbol: 'USDCHF', yahooTicker: 'USDCHF=X', name: 'USD/CHF', category: 'FX_G10', bullishWhenUp: false }),
     fetchServerExtendedYahooAsset({ symbol: 'BTCUSD', yahooTicker: 'BTC-USD', name: 'Bitcoin USD', category: 'LIQUIDITY', bullishWhenUp: false }),
     fetchServerCftcCotGold(),
+    fetchServerCftcCotDxy(),
     fetchServerExternalG10ChinaEvents(),
   ]);
 
@@ -5006,8 +5142,11 @@ async function gatherServerFundamentalExtendedFeeds(
     usdCnh,
     usdJpy,
     eurUsd,
+    gbpUsd,
+    usdChf,
     btcUsd,
     cotGold,
+    cotDxy,
     externalEvents,
     fetchedAt: new Date().toISOString(),
   };
@@ -5080,19 +5219,47 @@ app.post('/api/macro-news/fundamental', async (req, res) => {
             zqFuturesPrice: grounded.zqFuturesPrice ?? clientFedWatch?.zqFuturesPrice ?? null,
             irxTbillYield: grounded.irxTbillYield ?? clientFedWatch?.irxTbillYield ?? null,
           };
-          baselineSnapshot = {
-            ...baselineSnapshot,
-            evidenceSummary: {
-              ...baselineSnapshot.evidenceSummary,
-              fedWatchDominant: resolvedFedWatch.dominantOutcome,
-              fedWatchCutPct: resolvedFedWatch.cutProbability,
-              fedWatchHoldPct: resolvedFedWatch.holdProbability,
-              fedWatchHikePct: resolvedFedWatch.hikeProbability,
-              fedWatchMeeting: resolvedFedWatch.fomcMeetingDate,
-              fedWatchSourceLabel: resolvedFedWatch.sourceLabel,
-              fedWatchImpliedRate: resolvedFedWatch.impliedFedFundsRate,
-            },
-          };
+
+          const outcomeChanged =
+            !clientFedWatch?.isAvailable ||
+            resolvedFedWatch.dominantOutcome !== clientFedWatch.dominantOutcome ||
+            Math.abs((resolvedFedWatch.cutProbability ?? 0) - (clientFedWatch.cutProbability ?? 0)) >= 5 ||
+            Math.abs((resolvedFedWatch.holdProbability ?? 0) - (clientFedWatch.holdProbability ?? 0)) >= 5 ||
+            Math.abs((resolvedFedWatch.hikeProbability ?? 0) - (clientFedWatch.hikeProbability ?? 0)) >= 5;
+
+          if (outcomeChanged) {
+            const [macroFeeds, extendedFeeds] = await Promise.all([
+              gatherMacroPublicFeeds(false),
+              gatherServerFundamentalExtendedFeeds(false),
+            ]);
+            const fgCalMap = new Map<string, MacroCalendarEvent>();
+            for (const ev of [...macroFeeds.calendarEvents, ...(cachedHistoryBackfill?.events || [])]) {
+              const k = `${normalizeCanonicalMacroTitleKey(ev.title)}|${String(ev.date || '').slice(0, 10)}`;
+              if (!fgCalMap.has(k)) fgCalMap.set(k, ev);
+            }
+            baselineSnapshot = computeFundamentalGoldSnapshot({
+              calendarEvents: Array.from(fgCalMap.values()),
+              intermarketPulse: macroFeeds.intermarketPulse,
+              breakingNews: macroFeeds.breakingNews,
+              cmeFedWatch: resolvedFedWatch,
+              extendedFeeds,
+              previousSnapshot: previousSnapshot || lastServerFundamentalGoldSnapshot,
+            });
+          } else {
+            baselineSnapshot = {
+              ...baselineSnapshot,
+              evidenceSummary: {
+                ...baselineSnapshot.evidenceSummary,
+                fedWatchDominant: resolvedFedWatch.dominantOutcome,
+                fedWatchCutPct: resolvedFedWatch.cutProbability,
+                fedWatchHoldPct: resolvedFedWatch.holdProbability,
+                fedWatchHikePct: resolvedFedWatch.hikeProbability,
+                fedWatchMeeting: resolvedFedWatch.fomcMeetingDate,
+                fedWatchSourceLabel: resolvedFedWatch.sourceLabel,
+                fedWatchImpliedRate: resolvedFedWatch.impliedFedFundsRate,
+              },
+            };
+          }
         }
       } catch {
         // Non-blocking: keep client FedWatch baseline
@@ -5424,6 +5591,539 @@ CRITICAL RULES:
     res.status(500).json({
       success: false,
       error: 'Gagal menyusun analisis Fundamental Gold.',
+    });
+  }
+});
+
+// ==========================================
+// FUNDAMENTAL BTC (BTC/USD) ENGINE ENDPOINTS
+// ==========================================
+
+let cachedBtcFundamentalFeeds: { fetchedAt: number; feeds: BtcLiveFeedsPayload } | null = null;
+let lastServerFundamentalBtcSnapshot: FundamentalBtcSnapshot | null = null;
+
+async function fetchServerPublicJson(url: string, timeoutMs = 5500): Promise<any | null> {
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    const res = await fetch(url, {
+      cache: 'no-store',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'TradeVault-MacroDesk/1.0',
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchServerCftcCotBtc(): Promise<CftcCotGoldState> {
+  const unavailable: CftcCotGoldState = {
+    isAvailable: false,
+    reportDate: '—',
+    managedMoneyLong: 0,
+    managedMoneyShort: 0,
+    netSpeculativeContracts: 0,
+    netPercentile1y: 50,
+    crowdingState: 'NEUTRAL',
+    noteId: 'Data CFTC CME Bitcoin mingguan sementara tidak tersedia',
+    noteEn: 'Weekly CFTC CME Bitcoin positioning temporarily unavailable',
+  };
+
+  try {
+    const url =
+      "https://publicreporting.cftc.gov/resource/6dca-aqww.json?$where=cftc_contract_market_code=%27133741%27&$order=report_date_as_yyyy_mm_dd%20DESC&$limit=52";
+    const rows = await fetchServerPublicJson(url, 6500);
+    if (!Array.isArray(rows)) return unavailable;
+    const parsed = parseCftcCotSeriesRows(rows, {
+      requiredContractCode: '133741',
+      assetLabel: 'Bitcoin CME',
+    });
+    return parsed || unavailable;
+  } catch {
+    return unavailable;
+  }
+}
+
+async function gatherServerBtcFundamentalFeeds(
+  forceRefresh = false
+): Promise<BtcLiveFeedsPayload> {
+  if (
+    !forceRefresh &&
+    cachedBtcFundamentalFeeds &&
+    Date.now() - cachedBtcFundamentalFeeds.fetchedAt < 3 * 60 * 1000
+  ) {
+    return cachedBtcFundamentalFeeds.feeds;
+  }
+
+  const [
+    spotJson,
+    premiumJson,
+    oiJson,
+    oiHistJson,
+    lsJson,
+    fngJson,
+    globalJson,
+    ibitEtf,
+    qqqEtf,
+    cotBtc,
+  ] = await Promise.all([
+    fetchServerPublicJson('https://api.binance.com/api/v3/ticker/24hr?symbol=BTCUSDT', 5500),
+    fetchServerPublicJson('https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT', 5500),
+    fetchServerPublicJson('https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT', 5500),
+    fetchServerPublicJson('https://fapi.binance.com/futures/data/openInterestHist?symbol=BTCUSDT&period=1d&limit=8', 5500),
+    fetchServerPublicJson('https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=BTCUSDT&period=1h&limit=2', 5500),
+    fetchServerPublicJson('https://api.alternative.me/fng/?limit=2', 5500),
+    fetchServerPublicJson('https://api.coingecko.com/api/v3/global', 5500),
+    fetchServerExtendedYahooAsset({
+      symbol: 'IBIT',
+      yahooTicker: 'IBIT',
+      name: 'iShares Bitcoin Trust ETF',
+      category: 'LIQUIDITY',
+      bullishWhenUp: true,
+    }),
+    fetchServerExtendedYahooAsset({
+      symbol: 'QQQ',
+      yahooTicker: 'QQQ',
+      name: 'Invesco QQQ Trust (Nasdaq 100)',
+      category: 'EQUITY',
+      bullishWhenUp: true,
+    }),
+    fetchServerCftcCotBtc(),
+  ]);
+
+  const spotPrice = Number(spotJson?.lastPrice);
+  const spotChange24hPct = Number(spotJson?.priceChangePercent);
+  const high24h = Number(spotJson?.highPrice);
+  const low24h = Number(spotJson?.lowPrice);
+  const quoteVolume24hUsd = Number(spotJson?.quoteVolume);
+  const isSpotAvailable = Number.isFinite(spotPrice) && spotPrice > 0;
+
+  const rawFunding = Number(premiumJson?.lastFundingRate);
+  const fundingRatePct = Number.isFinite(rawFunding) ? Number((rawFunding * 100).toFixed(4)) : 0;
+  const annualizedFundingPct = Number.isFinite(rawFunding)
+    ? Number((rawFunding * 100 * 3 * 365).toFixed(2))
+    : 0;
+  const markPrice = Number(premiumJson?.markPrice);
+  const indexPrice = Number(premiumJson?.indexPrice);
+  const openInterestBtc = Number(oiJson?.openInterest);
+  const isDerivativesAvailable =
+    Number.isFinite(rawFunding) && Number.isFinite(openInterestBtc) && openInterestBtc > 0;
+
+  let openInterestChange24hPct: number | null = null;
+  let openInterestChange7dPct: number | null = null;
+  if (Array.isArray(oiHistJson) && oiHistJson.length >= 2) {
+    const oiVals = oiHistJson
+      .map((r: any) => Number(r?.sumOpenInterest))
+      .filter((v: number) => Number.isFinite(v) && v > 0);
+    if (oiVals.length >= 2) {
+      const latestOi = oiVals[oiVals.length - 1];
+      const prevOi = oiVals[oiVals.length - 2];
+      if (prevOi > 0) {
+        openInterestChange24hPct = Number((((latestOi - prevOi) / prevOi) * 100).toFixed(2));
+      }
+      const oldestOi = oiVals[0];
+      if (oldestOi > 0 && oiVals.length >= 4) {
+        openInterestChange7dPct = Number((((latestOi - oldestOi) / oldestOi) * 100).toFixed(2));
+      }
+    }
+  }
+
+  let longShortRatio: number | null = null;
+  let longAccountPct: number | null = null;
+  if (Array.isArray(lsJson) && lsJson.length > 0) {
+    const latestLs = lsJson[lsJson.length - 1];
+    const ratioNum = Number(latestLs?.longShortRatio);
+    const longAccNum = Number(latestLs?.longAccount);
+    if (Number.isFinite(ratioNum) && ratioNum > 0) {
+      longShortRatio = Number(ratioNum.toFixed(2));
+    }
+    if (Number.isFinite(longAccNum) && longAccNum > 0) {
+      longAccountPct = Number((longAccNum * 100).toFixed(1));
+    }
+  }
+
+  let fearGreedValue: number | null = null;
+  let fearGreedLabel: string | null = null;
+  let fearGreedPrevValue: number | null = null;
+  if (Array.isArray(fngJson?.data) && fngJson.data.length > 0) {
+    const val = Number(fngJson.data[0]?.value);
+    if (Number.isFinite(val)) {
+      fearGreedValue = Math.round(val);
+      fearGreedLabel = String(fngJson.data[0]?.value_classification || '');
+    }
+    if (fngJson.data.length > 1) {
+      const prevVal = Number(fngJson.data[1]?.value);
+      if (Number.isFinite(prevVal)) fearGreedPrevValue = Math.round(prevVal);
+    }
+  }
+
+  let btcDominancePct: number | null = null;
+  let globalMcapChange24hPct: number | null = null;
+  const rawDom = Number(globalJson?.data?.market_cap_percentage?.btc);
+  const rawMcapChg = Number(globalJson?.data?.market_cap_change_percentage_24h_usd);
+  if (Number.isFinite(rawDom) && rawDom > 0) {
+    btcDominancePct = Number(rawDom.toFixed(2));
+  }
+  if (Number.isFinite(rawMcapChg)) {
+    globalMcapChange24hPct = Number(rawMcapChg.toFixed(2));
+  }
+
+  const feeds: BtcLiveFeedsPayload = {
+    isSpotAvailable,
+    spotPrice: isSpotAvailable ? spotPrice : 0,
+    spotChange24hPct: Number.isFinite(spotChange24hPct) ? Number(spotChange24hPct.toFixed(2)) : 0,
+    high24h: Number.isFinite(high24h) ? high24h : 0,
+    low24h: Number.isFinite(low24h) ? low24h : 0,
+    quoteVolume24hUsd: Number.isFinite(quoteVolume24hUsd) ? quoteVolume24hUsd : 0,
+    isDerivativesAvailable,
+    fundingRatePct,
+    annualizedFundingPct,
+    markPrice: Number.isFinite(markPrice) ? markPrice : isSpotAvailable ? spotPrice : 0,
+    indexPrice: Number.isFinite(indexPrice) ? indexPrice : isSpotAvailable ? spotPrice : 0,
+    openInterestBtc: Number.isFinite(openInterestBtc) ? Number(openInterestBtc.toFixed(1)) : 0,
+    openInterestChange24hPct,
+    openInterestChange7dPct,
+    longShortRatio,
+    longAccountPct,
+    fearGreedValue,
+    fearGreedLabel,
+    fearGreedPrevValue,
+    btcDominancePct,
+    globalMcapChange24hPct,
+    ibitEtf,
+    qqqEtf,
+    cotBtc,
+    fetchedAt: new Date().toISOString(),
+  };
+
+  cachedBtcFundamentalFeeds = { fetchedAt: Date.now(), feeds };
+  return feeds;
+}
+
+// 24/7 Free Real-Time BTC Fundamental Feeds Endpoint (0 Gemini tokens)
+app.get('/api/macro-news/fundamental-btc-feeds', async (req, res) => {
+  try {
+    const force = req.query.force === '1' || req.query.force === 'true';
+    const feeds = await gatherServerBtcFundamentalFeeds(force);
+    res.json({
+      success: true,
+      feeds,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Gagal mengambil data 24/7 Fundamental BTC.',
+    });
+  }
+});
+
+// Fundamental BTC (BTC/USD) Structural AI Narrative Synthesis endpoint
+app.post('/api/macro-news/fundamental-btc', async (req, res) => {
+  let baselineSnapshot: FundamentalBtcSnapshot | null = null;
+  let resolvedFedWatch: CmeFedWatchState | undefined = undefined;
+  try {
+    const {
+      forceRefresh = false,
+      baselineSnapshot: clientBaseline,
+      cmeFedWatch: clientFedWatch,
+      previousSnapshot,
+    } = req.body || {};
+
+    baselineSnapshot = clientBaseline && clientBaseline.instrument === 'BTCUSD' ? clientBaseline : null;
+    resolvedFedWatch = clientFedWatch;
+
+    if (!baselineSnapshot || !baselineSnapshot.horizons) {
+      const [macroFeeds, extendedFeeds, btcFeeds] = await Promise.all([
+        gatherMacroPublicFeeds(Boolean(forceRefresh)),
+        gatherServerFundamentalExtendedFeeds(Boolean(forceRefresh)),
+        gatherServerBtcFundamentalFeeds(Boolean(forceRefresh)),
+      ]);
+      resolvedFedWatch = macroFeeds.cmeFedWatch;
+      baselineSnapshot = computeFundamentalBtcSnapshot({
+        btcFeeds,
+        intermarketPulse: {
+          dxy: macroFeeds.intermarketPulse.dxy,
+          us02y: macroFeeds.intermarketPulse.us02y,
+          us10y: macroFeeds.intermarketPulse.us10y,
+          vix: macroFeeds.intermarketPulse.vix,
+        },
+        cmeFedWatch: macroFeeds.cmeFedWatch,
+        extendedFeeds,
+        previousSnapshot: previousSnapshot || lastServerFundamentalBtcSnapshot,
+      });
+    }
+
+    if (
+      !forceRefresh &&
+      lastServerFundamentalBtcSnapshot &&
+      lastServerFundamentalBtcSnapshot.sourceMode === 'GEMINI_AI' &&
+      lastServerFundamentalBtcSnapshot.fundamentalFingerprint ===
+        baselineSnapshot.fundamentalFingerprint
+    ) {
+      res.json({
+        success: true,
+        cached: true,
+        fallbackUsed: false,
+        sourceMode: 'GEMINI_AI',
+        modelUsed: lastServerFundamentalBtcSnapshot.modelUsed,
+        cmeFedWatch: resolvedFedWatch,
+        snapshot: {
+          ...baselineSnapshot,
+          sourceMode: 'GEMINI_AI',
+          modelUsed: lastServerFundamentalBtcSnapshot.modelUsed,
+          narrative: lastServerFundamentalBtcSnapshot.narrative,
+        },
+      });
+      return;
+    }
+
+    const newsApiKey = getNewsGeminiApiKeys()[0] || '';
+    if (!newsApiKey) {
+      const fallbackSnapshot: FundamentalBtcSnapshot = {
+        ...baselineSnapshot,
+        sourceMode: 'DETERMINISTIC_FALLBACK',
+        modelUsed: 'fundamental-btc-engine-v1',
+      };
+      res.json({
+        success: true,
+        fallbackUsed: true,
+        sourceMode: 'CLIENT_FALLBACK',
+        aiErrorCode: 'NO_API_KEY',
+        cmeFedWatch: resolvedFedWatch,
+        snapshot: fallbackSnapshot,
+      });
+      return;
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey: newsApiKey,
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        retryOptions: { attempts: 1 },
+      },
+    });
+
+    const isUnchanged = Boolean(
+      previousSnapshot &&
+        previousSnapshot.fundamentalFingerprint === baselineSnapshot.fundamentalFingerprint
+    );
+
+    const promptData = {
+      instrument: 'BTCUSD',
+      overallBias: baselineSnapshot.overallBias,
+      bullishProbability: baselineSnapshot.bullishProbability,
+      bearishProbability: baselineSnapshot.bearishProbability,
+      horizons: {
+        daily1D: baselineSnapshot.horizons.daily1D,
+        weekly1W: baselineSnapshot.horizons.weekly1W,
+        monthly1M: baselineSnapshot.horizons.monthly1M,
+      },
+      marketRegime: baselineSnapshot.marketRegime,
+      regimeLabelEn: baselineSnapshot.regimeLabelEn,
+      isDataUnchangedFromLastCheck: isUnchanged,
+      changeDetection: baselineSnapshot.changeDetection,
+      topDrivers: baselineSnapshot.drivers.slice(0, 7),
+      evidenceSummary: baselineSnapshot.evidenceSummary,
+    };
+
+    const btcSystemInstruction = `You are a sharp Senior Crypto & Global Macro Strategist writing a concise, high-conviction daily Fundamental Desk Brief on BTC/USD (Bitcoin) for serious active traders.
+CRITICAL RULES:
+1. NEVER use trading signal action words like "BUY" or "SELL" anywhere in your output! Strictly describe market direction as "BULLISH" (naik/menguat), "BEARISH" (turun/melemah), or "NEUTRAL" (seimbang/konsolidasi).
+2. Write in clean, authoritative, flowing editorial Indonesian (Id) and English (En) — Bloomberg/institutional desk tone. Cite concrete live figures from evidenceSummary/topDrivers (Spot Price, 8H Funding %, Open Interest, Long/Short ratio, IBIT Spot ETF, QQQ, DXY, US10Y, Fear & Greed, CFTC CME BTC).
+3. Preserve the exact mathematical probabilities computed in baselineSnapshot — explain WHY those probabilities lean Bullish, Bearish, or Neutral across 1D/1W/1M.
+4. HONESTY RULE: If isDataUnchangedFromLastCheck is true, explicitly state at the start that core drivers have not materially shifted since the last check (zero manufactured drama).
+5. Structure A–D seamlessly: (A) Crypto Market Regime & what shifted, (B) US Macro Liquidity, DXY, Yields & Spot Bitcoin ETF (IBIT) / Nasdaq (QQQ) capital flows (mentioning weekend equity market closure if IBIT reflects Friday close), (C) 24/7 Perpetual Derivatives Leverage (Funding squeeze asymmetry, Open Interest, Retail L/S crowding), Fear & Greed sentiment & CFTC CME Bitcoin positioning, and (D) Clear 1-Day vs 1-Week vs 1-Month roadmap plus concrete invalidation triggers.`;
+
+    let aiResponseText = '';
+    let usedModel = '';
+    const modelFailures: Array<{ model: string; code: string }> = [];
+    let skippedByCooldownCount = 0;
+
+    for (const model of NEWS_MODEL_CASCADE) {
+      const cooldownUntil = newsQuotaCooldownUntilByModel.get(model) || 0;
+      if (Date.now() < cooldownUntil) {
+        skippedByCooldownCount += 1;
+        continue;
+      }
+
+      try {
+        const response = await withTimeoutAbort(
+          (abortSignal) =>
+            ai.models.generateContent({
+              model,
+              contents: `Synthesize this verified BTC/USD 24/7 crypto + macro liquidity dataset into an authoritative A-D Fundamental Desk Brief in Bahasa Indonesia (Id) and English (En):\n${JSON.stringify(
+                promptData
+              )}`,
+              config: {
+                abortSignal,
+                systemInstruction: btcSystemInstruction,
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    headlineSummaryId: { type: Type.STRING },
+                    headlineSummaryEn: { type: Type.STRING },
+                    dataStatusNoteId: { type: Type.STRING },
+                    dataStatusNoteEn: { type: Type.STRING },
+                    sectionA_Id: { type: Type.STRING },
+                    sectionA_En: { type: Type.STRING },
+                    sectionB_Id: { type: Type.STRING },
+                    sectionB_En: { type: Type.STRING },
+                    sectionC_Id: { type: Type.STRING },
+                    sectionC_En: { type: Type.STRING },
+                    sectionD_Id: { type: Type.STRING },
+                    sectionD_En: { type: Type.STRING },
+                  },
+                  required: [
+                    'headlineSummaryId',
+                    'headlineSummaryEn',
+                    'dataStatusNoteId',
+                    'dataStatusNoteEn',
+                    'sectionA_Id',
+                    'sectionA_En',
+                    'sectionB_Id',
+                    'sectionB_En',
+                    'sectionC_Id',
+                    'sectionC_En',
+                    'sectionD_Id',
+                    'sectionD_En',
+                  ],
+                },
+              },
+            }),
+          20_000,
+          `Fundamental BTC AI (${model})`
+        );
+
+        if (response && response.text && response.text.trim()) {
+          const candidateParsed = parseAiJsonResponse(response.text);
+          if (Object.keys(candidateParsed).length > 0) {
+            aiResponseText = response.text;
+            usedModel = model;
+            break;
+          }
+          modelFailures.push({ model, code: 'INVALID_JSON' });
+          continue;
+        }
+        modelFailures.push({ model, code: 'EMPTY_RESPONSE' });
+      } catch (err: any) {
+        const classified = classifyGeminiFailure(err);
+        modelFailures.push({ model, code: classified.code });
+        if (isGeminiQuotaError(err) || isGeminiModelUnavailableError(err)) {
+          newsQuotaCooldownUntilByModel.set(model, Date.now() + 30 * 60 * 1000);
+        }
+        continue;
+      }
+    }
+
+    if (!aiResponseText || !usedModel) {
+      const aiErrorCode = resolveNewsAiErrorCode(modelFailures, skippedByCooldownCount);
+      const fallbackSnapshot: FundamentalBtcSnapshot = {
+        ...baselineSnapshot,
+        sourceMode: 'DETERMINISTIC_FALLBACK',
+        modelUsed: 'fundamental-btc-engine-v1',
+      };
+      res.json({
+        success: true,
+        fallbackUsed: true,
+        sourceMode: 'CLIENT_FALLBACK',
+        aiErrorCode,
+        cmeFedWatch: resolvedFedWatch,
+        snapshot: fallbackSnapshot,
+      });
+      return;
+    }
+
+    const aiParsed = parseAiJsonResponse(aiResponseText);
+    const enrichedSnapshot: FundamentalBtcSnapshot = {
+      ...baselineSnapshot,
+      analyzedAt: new Date().toISOString(),
+      sourceMode: 'GEMINI_AI',
+      modelUsed: usedModel,
+      narrative: {
+        id: {
+          headlineSummary: sanitizeNoBuySellServer(
+            aiParsed.headlineSummaryId || baselineSnapshot.narrative.id.headlineSummary
+          ),
+          dataStatusNote: sanitizeNoBuySellServer(
+            aiParsed.dataStatusNoteId || baselineSnapshot.narrative.id.dataStatusNote
+          ),
+          sectionA_StatusAndChange: sanitizeNoBuySellServer(
+            aiParsed.sectionA_Id || baselineSnapshot.narrative.id.sectionA_StatusAndChange
+          ),
+          sectionB_RatesInflationAndGrowth: sanitizeNoBuySellServer(
+            aiParsed.sectionB_Id ||
+              baselineSnapshot.narrative.id.sectionB_RatesInflationAndGrowth
+          ),
+          sectionC_CrossMarketEquitiesCentralBanks: sanitizeNoBuySellServer(
+            aiParsed.sectionC_Id ||
+              baselineSnapshot.narrative.id.sectionC_CrossMarketEquitiesCentralBanks
+          ),
+          sectionD_HorizonOutlookAndRisks: sanitizeNoBuySellServer(
+            aiParsed.sectionD_Id ||
+              baselineSnapshot.narrative.id.sectionD_HorizonOutlookAndRisks
+          ),
+        },
+        en: {
+          headlineSummary: sanitizeNoBuySellServer(
+            aiParsed.headlineSummaryEn || baselineSnapshot.narrative.en.headlineSummary
+          ),
+          dataStatusNote: sanitizeNoBuySellServer(
+            aiParsed.dataStatusNoteEn || baselineSnapshot.narrative.en.dataStatusNote
+          ),
+          sectionA_StatusAndChange: sanitizeNoBuySellServer(
+            aiParsed.sectionA_En || baselineSnapshot.narrative.en.sectionA_StatusAndChange
+          ),
+          sectionB_RatesInflationAndGrowth: sanitizeNoBuySellServer(
+            aiParsed.sectionB_En ||
+              baselineSnapshot.narrative.en.sectionB_RatesInflationAndGrowth
+          ),
+          sectionC_CrossMarketEquitiesCentralBanks: sanitizeNoBuySellServer(
+            aiParsed.sectionC_En ||
+              baselineSnapshot.narrative.en.sectionC_CrossMarketEquitiesCentralBanks
+          ),
+          sectionD_HorizonOutlookAndRisks: sanitizeNoBuySellServer(
+            aiParsed.sectionD_En ||
+              baselineSnapshot.narrative.en.sectionD_HorizonOutlookAndRisks
+          ),
+        },
+      },
+    };
+
+    lastServerFundamentalBtcSnapshot = enrichedSnapshot;
+    res.json({
+      success: true,
+      fallbackUsed: false,
+      sourceMode: 'GEMINI_AI',
+      modelUsed: usedModel,
+      cmeFedWatch: resolvedFedWatch,
+      snapshot: enrichedSnapshot,
+    });
+  } catch {
+    if (baselineSnapshot) {
+      res.json({
+        success: true,
+        fallbackUsed: true,
+        sourceMode: 'CLIENT_FALLBACK',
+        aiErrorCode: 'INTERNAL_ERROR',
+        cmeFedWatch: resolvedFedWatch,
+        snapshot: {
+          ...baselineSnapshot,
+          sourceMode: 'DETERMINISTIC_FALLBACK',
+          modelUsed: 'fundamental-btc-engine-v1',
+        },
+      });
+      return;
+    }
+    res.status(500).json({
+      success: false,
+      error: 'Gagal menyusun analisis Fundamental BTC.',
     });
   }
 });
