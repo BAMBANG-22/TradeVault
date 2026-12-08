@@ -1,5 +1,5 @@
 import { Trade } from '../types/trade';
-import { AppSettings, DEFAULT_SETTINGS } from '../types/settings';
+import { AppSettings, CapitalTransaction, DEFAULT_SETTINGS } from '../types/settings';
 import { DEMO_TRADES } from './demoData';
 import {
   decodeLifecycleMetaFromExecutionNotes,
@@ -443,6 +443,25 @@ export function mergeWithExistingSettings(
   }
   if (Array.isArray(incomingSettings.playbooks)) {
     result.playbooks = incomingSettings.playbooks;
+  }
+  if (Array.isArray(incomingSettings.capitalTransactions)) {
+    result.capitalTransactions = incomingSettings.capitalTransactions
+      .filter(
+        (tx): tx is CapitalTransaction =>
+          Boolean(tx) &&
+          typeof tx.id === 'string' &&
+          tx.id.trim() !== '' &&
+          (tx.type === 'DEPOSIT' || tx.type === 'WITHDRAWAL') &&
+          typeof tx.amount === 'number' &&
+          Number.isFinite(tx.amount) &&
+          tx.amount > 0 &&
+          typeof tx.dateTime === 'string' &&
+          tx.dateTime.trim() !== ''
+      )
+      .map((tx) => ({
+        ...tx,
+        amount: Math.round((tx.amount + Number.EPSILON) * 100) / 100,
+      }));
   }
   if (typeof incomingSettings.dailyLossAlertEnabled === 'boolean') {
     result.dailyLossAlertEnabled = incomingSettings.dailyLossAlertEnabled;

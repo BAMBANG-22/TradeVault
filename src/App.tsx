@@ -6,7 +6,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, startTransition, Suspense, lazy, Component, ErrorInfo, ReactNode } from 'react';
 import { Check, AlertCircle, X } from 'lucide-react';
 import { Trade, PlaybookSetup } from './types/trade';
-import { AppSettings } from './types/settings';
+import { AppSettings, CapitalTransactionType } from './types/settings';
 import {
   loadStoredTrades,
   saveStoredTrades,
@@ -17,6 +17,7 @@ import {
   removeTradesListFromLatestList,
 } from './utils/storage';
 import { calculatePerformance } from './utils/calculations';
+import { calculateCapitalGrowthBreakdown } from './utils/currencyRate';
 import { DEMO_TRADES, isDemoTrade } from './utils/demoData';
 import { Capacitor } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
@@ -83,6 +84,7 @@ import { SplashScreen } from './components/layout/SplashScreen';
 import { OfflineIndicator } from './components/layout/PWAInstallButton';
 import { QuickCommandModal } from './components/layout/QuickCommandModal';
 import { AccountSwitcherModal } from './components/layout/AccountSwitcherModal';
+import { CapitalCashflowModal } from './components/settings/CapitalCashflowModal';
 
 // Views (Core primary views eagerly loaded; heavy secondary views code-split via React.lazy)
 import { DashboardView } from './components/dashboard/DashboardView';
@@ -344,6 +346,10 @@ export default function App() {
   const [selectedPlaybookForTrade, setSelectedPlaybookForTrade] = useState<PlaybookSetup | null>(null);
   const [isQuickCommandOpen, setIsQuickCommandOpen] = useState<boolean>(false);
   const [isAccountSwitcherOpen, setIsAccountSwitcherOpen] = useState<boolean>(false);
+  const [cashflowModalState, setCashflowModalState] = useState<{
+    isOpen: boolean;
+    mode: CapitalTransactionType;
+  }>({ isOpen: false, mode: 'DEPOSIT' });
   const [isPlaybookModalOpen, setIsPlaybookModalOpen] = useState<boolean>(false);
   const [tradeForDetail, setTradeForDetail] = useState<Trade | null>(null);
   const [tradeForDelete, setTradeForDelete] = useState<Trade | null>(null);
@@ -546,6 +552,10 @@ export default function App() {
         }
         return;
       }
+      if (cashflowModalState.isOpen) {
+        setCashflowModalState((prev) => ({ ...prev, isOpen: false }));
+        return;
+      }
       if (isMobileMenuOpen) {
         setIsMobileMenuOpen(false);
         return;
@@ -584,6 +594,7 @@ export default function App() {
     isAccountModalOpen,
     isAuthModalOpen,
     isAddTradeModalOpen,
+    cashflowModalState.isOpen,
     isMobileMenuOpen,
     handleNavigateTab,
   ]);
@@ -1274,7 +1285,12 @@ export default function App() {
     () => calculatePerformance(scopedTrades, scopedSettings),
     [scopedTrades, scopedSettings]
   );
-  const currentEquity = metrics.currentEquity;
+  const capitalBreakdown = useMemo(
+    () => calculateCapitalGrowthBreakdown(scopedSettings, metrics.totalNetProfit),
+    [scopedSettings, metrics.totalNetProfit]
+  );
+  // Real active broker equity = Starting Capital + Deposits - Withdrawals + Net Trading Profit
+  const currentEquity = capitalBreakdown.currentBalance;
 
   // Global keyboard shortcuts: Cmd/Ctrl+K (Quick Command), N (New Trade), / (Search Trades), Esc
   useEffect(() => {
@@ -1296,6 +1312,10 @@ export default function App() {
         }
         if (isPlaybookModalOpen) {
           setIsPlaybookModalOpen(false);
+          return;
+        }
+        if (cashflowModalState.isOpen) {
+          setCashflowModalState((prev) => ({ ...prev, isOpen: false }));
           return;
         }
         return;
@@ -2854,7 +2874,6 @@ export default function App() {
             setIsAddTradeModalOpen(true);
           }}
           tradesCount={scopedTrades.length}
-          currentEquity={currentEquity}
           settings={scopedSettings}
           onOpenLocalInfo={() => setIsLocalInfoModalOpen(true)}
           onOpenBackupModal={() => setIsBackupModalOpen(true)}
@@ -2863,6 +2882,7 @@ export default function App() {
           onOpenAccount={() => setIsAccountModalOpen(true)}
           onOpenAccountSwitcher={() => setIsAccountSwitcherOpen(true)}
           onOpenQuickCommand={() => setIsQuickCommandOpen(true)}
+          onOpenCashflow={(mode) => setCashflowModalState({ isOpen: true, mode })}
         />
 
         {/* Main Content Area */}
@@ -3176,7 +3196,6 @@ export default function App() {
         isOpen={isMobileMenuOpen}
         onClose={() => setIsMobileMenuOpen(false)}
         tradesCount={scopedTrades.length}
-        currentEquity={currentEquity}
         settings={scopedSettings}
         onOpenLocalInfo={() => setIsLocalInfoModalOpen(true)}
         onOpenBackupModal={() => setIsBackupModalOpen(true)}
@@ -3184,6 +3203,7 @@ export default function App() {
         onOpenAuth={() => setIsAuthModalOpen(true)}
         onOpenAccount={() => setIsAccountModalOpen(true)}
         onOpenAccountSwitcher={() => setIsAccountSwitcherOpen(true)}
+        onOpenCashflow={(mode) => setCashflowModalState({ isOpen: true, mode })}
       />
 
       {/* Add / Edit Trade Popup Form Modal */}
@@ -3366,6 +3386,17 @@ export default function App() {
         onClose={() => setIsAccountSwitcherOpen(false)}
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
+      />
+
+      {/* Deposit & Withdrawal Ledger Modal */}
+      <CapitalCashflowModal
+        isOpen={cashflowModalState.isOpen}
+        onClose={() => setCashflowModalState((prev) => ({ ...prev, isOpen: false }))}
+        initialMode={cashflowModalState.mode}
+        settings={settings}
+        trades={trades}
+        onSaveSettings={handleUpdateSettings}
+        onNotify={(msg, type) => showToast(msg, type)}
       />
 
       {/* A+ Setup Playbook Library Modal */}
