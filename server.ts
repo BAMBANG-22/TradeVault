@@ -46,7 +46,22 @@ import {
   computeLeadingIndicatorChain,
   parseFredLatestCsvValues,
   deriveUs02yFromZtAndDgs2,
+  deriveUs02yIntradayYieldBarsFromZt,
+  computeIntradaySpikeReversalFromBars,
+  buildRbobGasolinePulseFromBars,
+  computeCreditSpreadPulse,
+  computeRealYieldProxyPulse,
+  RbobGasolinePulse,
+  CreditSpreadPulse,
+  RealYieldProxyPulse,
+  FredMacroStructuralPulse,
+  OfficialFedBlsDigest,
+  IntradayOhlcBar,
   parseCftcCotSeriesRows,
+  buildFredMacroStructuralBundle,
+  parseOfficialFeedEntries,
+  buildOfficialFedBlsDigest,
+  extractOfficialFedBlsHeadlines,
 } from './src/utils/macroNewsEngine';
 import {
   BtcLiveFeedsPayload,
@@ -373,6 +388,8 @@ const ALLOWED_PROXY_DOMAINS = [
   'exchangerate-api.com',
   'stooq.com',
   'stlouisfed.org',
+  'federalreserve.gov',
+  'bls.gov',
   'treasury.gov',
   'cftc.gov',
   'gamma-api.polymarket.com',
@@ -406,12 +423,14 @@ app.get('/api/proxy', async (req, res) => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 9000);
     const isTradingViewTarget = /tradingview\.com/i.test(targetUrl);
+    const isOfficialGovTarget = /(?:^|\.|\/)(?:bls\.gov|federalreserve\.gov)/i.test(targetUrl);
     const upstreamRes = await fetch(targetUrl, {
       cache: 'no-store',
       headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-        Accept: 'application/json, text/plain, text/xml, application/rss+xml, image/*, */*',
+        'User-Agent': isOfficialGovTarget
+          ? 'TradeVault-Research/1.0 (macro@tradevault.app)'
+          : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        Accept: 'application/json, text/plain, text/xml, application/rss+xml, application/atom+xml, text/html, image/*, */*',
         'Cache-Control': 'no-cache, no-store, must-revalidate',
         Pragma: 'no-cache',
         ...(isTradingViewTarget
@@ -1757,10 +1776,16 @@ let cachedMacroFeeds: {
     us10y: IntermarketAssetPulse;
     vix?: VixRiskPulse;
     goldPositioning?: GoldPositioningPulse;
+    eurUsd?: ExtendedMarketAssetPulse;
+    rbobGasoline?: RbobGasolinePulse;
+    creditSpread?: CreditSpreadPulse;
+    realYieldProxy?: RealYieldProxyPulse;
+    fredMacro?: FredMacroStructuralPulse;
   };
   breakingNews: BreakingNewsHeadline[];
   rssFeedHealth?: RssFeedHealthStatus;
   cmeFedWatch: CmeFedWatchState;
+  officialMacroDigest?: OfficialFedBlsDigest;
 } | null = null;
 
 let lastServerMacroSnapshot: MacroNewsSnapshot | null = null;
@@ -1977,6 +2002,7 @@ async function fetchServerYahooRawQuote(
   previousClose: number | null;
   regularMarketTimeSec: number | null;
   intradayBarCount: number;
+  bars: IntradayOhlcBar[];
 }> {
   try {
     const controller = new AbortController();
@@ -2000,10 +2026,29 @@ async function fetchServerYahooRawQuote(
       const meta = result?.meta;
       if (meta) {
         const timestamps: any[] = result?.timestamp || [];
-        const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
-        const intradayBarCount = rawCloses.filter(
-          (c) => Number.isFinite(Number(c)) && Number(c) > 0
-        ).length;
+        const quote0 = result?.indicators?.quote?.[0] || {};
+        const rawCloses: any[] = quote0.close || [];
+        const rawHighs: any[] = quote0.high || [];
+        const rawLows: any[] = quote0.low || [];
+        const bars: IntradayOhlcBar[] = [];
+        let intradayBarCount = 0;
+        for (let i = 0; i < rawCloses.length; i++) {
+          const c = Number(rawCloses[i]);
+          const h = Number(rawHighs[i]);
+          const l = Number(rawLows[i]);
+          const ts = Number(timestamps[i]);
+          if (Number.isFinite(c) && c > 0) {
+            intradayBarCount += 1;
+            if (!Number.isFinite(ts) || isMarketDay(ts, { useUtc: true, enforceFridayCloseUtc: true })) {
+              bars.push({
+                ts: Number.isFinite(ts) ? ts : 0,
+                high: Number.isFinite(h) && h > 0 ? Math.max(h, c) : c,
+                low: Number.isFinite(l) && l > 0 ? Math.min(l, c) : c,
+                close: c,
+              });
+            }
+          }
+        }
         const regPrice = Number(meta.regularMarketPrice);
         const regTimeSec = Number(meta.regularMarketTime);
         const dailyPrev = Number(meta.previousClose ?? meta.regularMarketPreviousClose);
@@ -2032,13 +2077,14 @@ async function fetchServerYahooRawQuote(
           previousClose: Number.isFinite(prev) && prev > 0 ? prev : null,
           regularMarketTimeSec: Number.isFinite(regTimeSec) && regTimeSec > 0 ? regTimeSec : null,
           intradayBarCount,
+          bars,
         };
       }
     }
   } catch {
     // ignore
   }
-  return { price: null, previousClose: null, regularMarketTimeSec: null, intradayBarCount: 0 };
+  return { price: null, previousClose: null, regularMarketTimeSec: null, intradayBarCount: 0, bars: [] };
 }
 
 /**
@@ -2849,6 +2895,7 @@ async function fetchYahooAssetPulse(
   let price = 0;
   let previousClose = 0;
   let hasLivePrice = false;
+  let intradayBars: IntradayOhlcBar[] = [];
 
   try {
     const controller = new AbortController();
@@ -2873,17 +2920,31 @@ async function fetchYahooAssetPulse(
       const meta = result?.meta;
       if (meta) {
         const timestamps: number[] = Array.isArray(result?.timestamp) ? result.timestamp : [];
-        const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
-        const validCloses = rawCloses
-          .map((c, idx) => ({ close: Number(c), ts: timestamps[idx] }))
-          .filter(
-            (item) =>
-              Number.isFinite(item.close) &&
-              item.close > 0 &&
-              (typeof item.ts !== 'number' ||
-                isMarketDay(item.ts, { useUtc: true, enforceFridayCloseUtc: true }))
-          )
-          .map((item) => item.close);
+        const quote0 = result?.indicators?.quote?.[0] || {};
+        const rawCloses: any[] = quote0.close || [];
+        const rawHighs: any[] = quote0.high || [];
+        const rawLows: any[] = quote0.low || [];
+        const validCloses: number[] = [];
+        for (let i = 0; i < rawCloses.length; i++) {
+          const c = Number(rawCloses[i]);
+          const h = Number(rawHighs[i]);
+          const l = Number(rawLows[i]);
+          const ts = Number(timestamps[i]);
+          if (
+            Number.isFinite(c) &&
+            c > 0 &&
+            (!Number.isFinite(ts) ||
+              isMarketDay(ts, { useUtc: true, enforceFridayCloseUtc: true }))
+          ) {
+            validCloses.push(c);
+            intradayBars.push({
+              ts: Number.isFinite(ts) ? ts : 0,
+              high: Number.isFinite(h) && h > 0 ? Math.max(h, c) : c,
+              low: Number.isFinite(l) && l > 0 ? Math.min(l, c) : c,
+              close: c,
+            });
+          }
+        }
         const latestCandleClose = validCloses.length > 0 ? validCloses[validCloses.length - 1] : NaN;
         const regPrice = Number(meta.regularMarketPrice);
         const effectivePrice =
@@ -3035,6 +3096,11 @@ async function fetchYahooAssetPulse(
   }
 
   const decimals = symbol === 'USOIL' ? 2 : 3;
+  const reversalMeta = computeIntradaySpikeReversalFromBars({
+    symbol,
+    currentPrice: Number(price.toFixed(decimals)),
+    bars: intradayBars,
+  });
 
   return {
     symbol,
@@ -3050,6 +3116,7 @@ async function fetchYahooAssetPulse(
     summaryEn,
     updatedAt: new Date().toISOString(),
     isAvailable: true,
+    ...reversalMeta,
   };
 }
 
@@ -3057,8 +3124,9 @@ function buildServerUs02yPulse(params: {
   price: number;
   previousClose: number;
   yahooTicker?: string;
+  bars?: IntradayOhlcBar[];
 }): IntermarketAssetPulse {
-  const { price, previousClose, yahooTicker = '2YY=F' } = params;
+  const { price, previousClose, yahooTicker = '2YY=F', bars = [] } = params;
   const cleanPrice = Number(price.toFixed(3));
   const cleanPrev = Number((previousClose > 0 ? previousClose : price).toFixed(3));
   const change = Number((cleanPrice - cleanPrev).toFixed(3));
@@ -3067,6 +3135,11 @@ function buildServerUs02yPulse(params: {
     changePercent > 0.03 ? 'UP' : changePercent < -0.03 ? 'DOWN' : 'FLAT';
   const goldCorrelationEffect: IntermarketAssetPulse['goldCorrelationEffect'] =
     direction === 'UP' ? 'BEARISH_GOLD' : direction === 'DOWN' ? 'BULLISH_GOLD' : 'NEUTRAL';
+  const reversalMeta = computeIntradaySpikeReversalFromBars({
+    symbol: 'US02Y',
+    currentPrice: cleanPrice,
+    bars,
+  });
   return {
     symbol: 'US02Y',
     yahooTicker,
@@ -3091,6 +3164,7 @@ function buildServerUs02yPulse(params: {
         : '2Y Yield flat awaiting Fed interest rate decision',
     updatedAt: new Date().toISOString(),
     isAvailable: true,
+    ...reversalMeta,
   };
 }
 
@@ -3141,10 +3215,19 @@ async function fetchServerUs02yPulse(): Promise<IntermarketAssetPulse> {
       ztPreviousClose: ztQuote.previousClose ?? 0,
     });
     if (derived && derived.price > 0) {
+      const derivedBars =
+        ztQuote.previousClose && ztQuote.bars.length > 0
+          ? deriveUs02yIntradayYieldBarsFromZt({
+              baseYield,
+              ztPreviousClose: ztQuote.previousClose,
+              ztBars: ztQuote.bars,
+            })
+          : [];
       return buildServerUs02yPulse({
         price: derived.price,
         previousClose: derived.previousClose,
         yahooTicker: ztQuote.price ? 'ZT=F / DGS2' : 'FRED:DGS2',
+        bars: derivedBars,
       });
     }
   }
@@ -3154,10 +3237,221 @@ async function fetchServerUs02yPulse(): Promise<IntermarketAssetPulse> {
       price: primary2y.price!,
       previousClose: primary2y.previousClose ?? primary2y.price!,
       yahooTicker: '2YY=F',
+      bars: primary2y.bars,
     });
   }
 
   return fetchYahooAssetPulse('US02Y', '2YY=F', 'US 2Y Treasury Yield', 0, 0);
+}
+
+async function fetchServerRbobGasolinePulse(): Promise<RbobGasolinePulse> {
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent('RB=F')}?interval=1d&range=3mo&_t=${Date.now()}`;
+    const res = await fetch(url, {
+      cache: 'no-store',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!res.ok) return buildRbobGasolinePulseFromBars({ dailyCloses: [] });
+    const json = await res.json();
+    const result = json?.chart?.result?.[0];
+    const meta = result?.meta;
+    const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
+    const dailyCloses = rawCloses.map((c) => Number(c)).filter((c) => Number.isFinite(c) && c > 0);
+    const regPrice = Number(meta?.regularMarketPrice);
+    return buildRbobGasolinePulseFromBars({
+      dailyCloses,
+      currentPrice: Number.isFinite(regPrice) && regPrice > 0 ? regPrice : null,
+    });
+  } catch {
+    return buildRbobGasolinePulseFromBars({ dailyCloses: [] });
+  }
+}
+
+let cachedServerFredMacro: { fetchedAt: number; data: FredMacroStructuralPulse } | null = null;
+const SERVER_FRED_TTL_MS = 15 * 60 * 1000;
+
+async function fetchServerFredCsvText(seriesId: string): Promise<string | undefined> {
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5500);
+    const url = `https://fred.stlouisfed.org/graph/fredgraph.csv?id=${encodeURIComponent(seriesId)}`;
+    const res = await fetch(url, {
+      cache: 'no-store',
+      headers: {
+        'User-Agent': 'TradeVault-Research/1.0 (macro@tradevault.app)',
+        Accept: 'text/csv, text/plain, */*',
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!res.ok) return undefined;
+    const txt = await res.text();
+    return txt && txt.includes(',') ? txt : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchServerFredMacroStructuralPulse(
+  forceRefresh = false
+): Promise<FredMacroStructuralPulse> {
+  if (
+    !forceRefresh &&
+    cachedServerFredMacro &&
+    cachedServerFredMacro.data.isAvailable &&
+    Date.now() - cachedServerFredMacro.fetchedAt < SERVER_FRED_TTL_MS
+  ) {
+    return cachedServerFredMacro.data;
+  }
+
+  const [walclCsv, hyOasCsv, breakeven10yCsv, realYield10yCsv, sofrCsv] = await Promise.all([
+    fetchServerFredCsvText('WALCL'),
+    fetchServerFredCsvText('BAMLH0A0HYM2'),
+    fetchServerFredCsvText('T10YIE'),
+    fetchServerFredCsvText('DFII10'),
+    fetchServerFredCsvText('SOFR'),
+  ]);
+
+  const bundle = buildFredMacroStructuralBundle({
+    walclCsv,
+    hyOasCsv,
+    breakeven10yCsv,
+    realYield10yCsv,
+    sofrCsv,
+  });
+  if (bundle.isAvailable) {
+    cachedServerFredMacro = { fetchedAt: Date.now(), data: bundle };
+  }
+  return bundle;
+}
+
+let cachedServerOfficialDigest: { fetchedAt: number; data: OfficialFedBlsDigest } | null = null;
+const SERVER_OFFICIAL_DIGEST_TTL_MS = 10 * 60 * 1000;
+
+async function fetchServerGovFeedText(url: string, accept: string, timeoutMs = 6000): Promise<string | undefined> {
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    const res = await fetch(url, {
+      cache: 'no-store',
+      headers: {
+        'User-Agent': 'TradeVault-Research/1.0 (macro@tradevault.app)',
+        Accept: accept,
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!res.ok) return undefined;
+    const text = await res.text();
+    return text && text.length > 20 ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchServerOfficialFedBlsDigest(
+  forceRefresh = false
+): Promise<OfficialFedBlsDigest> {
+  if (
+    !forceRefresh &&
+    cachedServerOfficialDigest &&
+    cachedServerOfficialDigest.data.isAvailable &&
+    Date.now() - cachedServerOfficialDigest.fetchedAt < SERVER_OFFICIAL_DIGEST_TTL_MS
+  ) {
+    return cachedServerOfficialDigest.data;
+  }
+
+  const [monetaryXml, speechesXml, blsCpiAtomXml, blsLatestXml] = await Promise.all([
+    fetchServerGovFeedText(
+      'https://www.federalreserve.gov/feeds/press_monetary.xml',
+      'application/rss+xml, application/xml, text/xml'
+    ),
+    fetchServerGovFeedText(
+      'https://www.federalreserve.gov/feeds/speeches.xml',
+      'application/rss+xml, application/xml, text/xml'
+    ),
+    fetchServerGovFeedText(
+      'https://www.bls.gov/feed/cpi.rss',
+      'application/atom+xml, application/xml, text/xml'
+    ),
+    fetchServerGovFeedText(
+      'https://www.bls.gov/feed/bls_latest.rss',
+      'application/rss+xml, application/xml, text/xml'
+    ),
+  ]);
+
+  let fomcStatementHtml: string | undefined;
+  if (monetaryXml) {
+    const entries = parseOfficialFeedEntries(monetaryXml, 'Federal Reserve Monetary');
+    const stmtEntry = entries.find((e) => /FOMC\s+statement/i.test(e.title)) || entries[0];
+    if (
+      stmtEntry?.link &&
+      /federalreserve\.gov\/newsevents\/pressreleases\/monetary\d+[a-z]?\.htm/i.test(stmtEntry.link)
+    ) {
+      fomcStatementHtml = await fetchServerGovFeedText(
+        stmtEntry.link,
+        'text/html, application/xhtml+xml'
+      );
+    }
+  }
+
+  const digest = buildOfficialFedBlsDigest({
+    monetaryXml,
+    fomcStatementHtml,
+    speechesXml,
+    blsCpiAtomXml,
+    blsLatestXml,
+  });
+  if (digest.isAvailable) {
+    cachedServerOfficialDigest = { fetchedAt: Date.now(), data: digest };
+  }
+  return digest;
+}
+
+function mergeServerBreakingWithOfficialHeadlines(
+  rssHeadlines: BreakingNewsHeadline[],
+  digest?: OfficialFedBlsDigest | null
+): BreakingNewsHeadline[] {
+  const officialHeadlines = extractOfficialFedBlsHeadlines(digest);
+  if (officialHeadlines.length === 0) return rssHeadlines;
+  const seen = new Set<string>();
+  const out: BreakingNewsHeadline[] = [];
+  for (const item of [...officialHeadlines, ...(rssHeadlines || [])]) {
+    const key = item.title.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 64);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out.slice(0, 24);
+}
+
+async function fetchServerTradeNewsStructuralExtras(forceRefresh = false): Promise<{
+  rbobGasoline: RbobGasolinePulse;
+  creditSpread: CreditSpreadPulse;
+  realYieldProxy: RealYieldProxyPulse;
+  fredMacro: FredMacroStructuralPulse;
+}> {
+  const [rbobGasoline, tipEtf, iefEtf, hygEtf, fredMacro] = await Promise.all([
+    fetchServerRbobGasolinePulse(),
+    fetchServerExtendedYahooAsset({ symbol: 'TIP', yahooTicker: 'TIP', name: 'TIPS Inflation-Protected Bond', category: 'REAL_YIELD', bullishWhenUp: true }),
+    fetchServerExtendedYahooAsset({ symbol: 'IEF', yahooTicker: 'IEF', name: '7-10Y US Treasury ETF', category: 'REAL_YIELD', bullishWhenUp: true }),
+    fetchServerExtendedYahooAsset({ symbol: 'HYG', yahooTicker: 'HYG', name: 'High-Yield Corporate Credit ETF', category: 'CREDIT_STRESS', bullishWhenUp: false }),
+    fetchServerFredMacroStructuralPulse(forceRefresh),
+  ]);
+  return {
+    rbobGasoline,
+    creditSpread: computeCreditSpreadPulse(hygEtf, iefEtf),
+    realYieldProxy: computeRealYieldProxyPulse(tipEtf, iefEtf),
+    fredMacro,
+  };
 }
 
 async function fetchServerVixPulse(): Promise<VixRiskPulse> {
@@ -3556,6 +3850,10 @@ function mergeIntermarketPulseSet(
     vix?: VixRiskPulse;
     goldPositioning?: GoldPositioningPulse;
     eurUsd?: ExtendedMarketAssetPulse;
+    rbobGasoline?: RbobGasolinePulse;
+    creditSpread?: CreditSpreadPulse;
+    realYieldProxy?: RealYieldProxyPulse;
+    fredMacro?: FredMacroStructuralPulse;
   },
   secondary?: {
     dxy?: IntermarketAssetPulse;
@@ -3565,6 +3863,10 @@ function mergeIntermarketPulseSet(
     vix?: VixRiskPulse;
     goldPositioning?: GoldPositioningPulse;
     eurUsd?: ExtendedMarketAssetPulse;
+    rbobGasoline?: RbobGasolinePulse;
+    creditSpread?: CreditSpreadPulse;
+    realYieldProxy?: RealYieldProxyPulse;
+    fredMacro?: FredMacroStructuralPulse;
   } | null,
   tertiary?: {
     dxy?: IntermarketAssetPulse;
@@ -3574,6 +3876,10 @@ function mergeIntermarketPulseSet(
     vix?: VixRiskPulse;
     goldPositioning?: GoldPositioningPulse;
     eurUsd?: ExtendedMarketAssetPulse;
+    rbobGasoline?: RbobGasolinePulse;
+    creditSpread?: CreditSpreadPulse;
+    realYieldProxy?: RealYieldProxyPulse;
+    fredMacro?: FredMacroStructuralPulse;
   } | null
 ): {
   dxy: IntermarketAssetPulse;
@@ -3583,6 +3889,10 @@ function mergeIntermarketPulseSet(
   vix?: VixRiskPulse;
   goldPositioning?: GoldPositioningPulse;
   eurUsd?: ExtendedMarketAssetPulse;
+  rbobGasoline?: RbobGasolinePulse;
+  creditSpread?: CreditSpreadPulse;
+  realYieldProxy?: RealYieldProxyPulse;
+  fredMacro?: FredMacroStructuralPulse;
 } {
   const pickAsset = <T extends IntermarketAssetPulse | undefined>(a: T, b?: IntermarketAssetPulse, c?: IntermarketAssetPulse): T => {
     if (isIntermarketAssetLive(a)) return a;
@@ -3590,10 +3900,10 @@ function mergeIntermarketPulseSet(
     if (isIntermarketAssetLive(c)) return c as T;
     return a;
   };
-  const pickAvailable = <T extends { isAvailable: boolean; price: number }>(a?: T, b?: T, c?: T): T | undefined => {
-    if (a && a.isAvailable && Number.isFinite(a.price) && a.price > 0) return a;
-    if (b && b.isAvailable && Number.isFinite(b.price) && b.price > 0) return b;
-    if (c && c.isAvailable && Number.isFinite(c.price) && c.price > 0) return c;
+  const pickAvailable = <T extends { isAvailable: boolean; price?: number }>(a?: T, b?: T, c?: T): T | undefined => {
+    if (a && a.isAvailable && (typeof a.price !== 'number' || (Number.isFinite(a.price) && a.price > 0))) return a;
+    if (b && b.isAvailable && (typeof b.price !== 'number' || (Number.isFinite(b.price) && b.price > 0))) return b;
+    if (c && c.isAvailable && (typeof c.price !== 'number' || (Number.isFinite(c.price) && c.price > 0))) return c;
     return a ?? b ?? c;
   };
   return {
@@ -3604,6 +3914,10 @@ function mergeIntermarketPulseSet(
     vix: pickAvailable(primary.vix, secondary?.vix, tertiary?.vix),
     goldPositioning: pickAvailable(primary.goldPositioning, secondary?.goldPositioning, tertiary?.goldPositioning),
     eurUsd: pickAvailable(primary.eurUsd, secondary?.eurUsd, tertiary?.eurUsd),
+    rbobGasoline: pickAvailable(primary.rbobGasoline, secondary?.rbobGasoline, tertiary?.rbobGasoline),
+    creditSpread: pickAvailable(primary.creditSpread, secondary?.creditSpread, tertiary?.creditSpread),
+    realYieldProxy: pickAvailable(primary.realYieldProxy, secondary?.realYieldProxy, tertiary?.realYieldProxy),
+    fredMacro: pickAvailable(primary.fredMacro, secondary?.fredMacro, tertiary?.fredMacro),
   };
 }
 
@@ -3619,7 +3933,7 @@ async function gatherMacroPublicFeeds(forceRefresh = false) {
 
   const prevFeeds = cachedMacroFeeds;
 
-  const [calendarEvents, dxy, us02y, usoil, us10y, vix, goldPositioning, eurUsd, rssBundle] = await Promise.all([
+  const [calendarEvents, dxy, us02y, usoil, us10y, vix, goldPositioning, eurUsd, structuralExtras, rssBundle, officialDigest] = await Promise.all([
     fetchForexFactoryUsdCalendar(),
     fetchYahooAssetPulse('DXY', 'DX-Y.NYB', 'US Dollar Index (DXY)', 0, 0),
     fetchServerUs02yPulse(),
@@ -3628,14 +3942,33 @@ async function gatherMacroPublicFeeds(forceRefresh = false) {
     fetchServerVixPulse(),
     fetchServerGoldPositioning(),
     fetchServerExtendedYahooAsset({ symbol: 'EURUSD', yahooTicker: 'EURUSD=X', name: 'EUR/USD', category: 'FX_G10', bullishWhenUp: true }),
+    fetchServerTradeNewsStructuralExtras(forceRefresh),
     fetchPublicBreakingHeadlines(),
+    fetchServerOfficialFedBlsDigest(forceRefresh),
   ]);
 
-  const breakingNews = rssBundle.headlines;
+  const resolvedOfficialDigest = officialDigest.isAvailable
+    ? officialDigest
+    : prevFeeds?.officialMacroDigest?.isAvailable
+    ? prevFeeds.officialMacroDigest
+    : officialDigest;
+  const breakingNews = mergeServerBreakingWithOfficialHeadlines(rssBundle.headlines, resolvedOfficialDigest);
   const rssFeedHealth = rssBundle.rssFeedHealth;
 
   const mergedPulse = mergeIntermarketPulseSet(
-    { dxy, us02y, usoil, us10y, vix, goldPositioning, eurUsd },
+    {
+      dxy,
+      us02y,
+      usoil,
+      us10y,
+      vix,
+      goldPositioning,
+      eurUsd,
+      rbobGasoline: structuralExtras.rbobGasoline,
+      creditSpread: structuralExtras.creditSpread,
+      realYieldProxy: structuralExtras.realYieldProxy,
+      fredMacro: structuralExtras.fredMacro,
+    },
     prevFeeds?.intermarketPulse
   );
 
@@ -3661,6 +3994,7 @@ async function gatherMacroPublicFeeds(forceRefresh = false) {
     breakingNews: resolvedBreakingNews,
     rssFeedHealth: resolvedRssHealth,
     cmeFedWatch: resolvedFedWatch,
+    officialMacroDigest: resolvedOfficialDigest,
   };
 
   if (
@@ -3700,10 +4034,31 @@ app.get('/api/macro-news/rss', async (_req, res) => {
   }
 });
 
+// Official Federal Reserve & US BLS Public Feeds endpoint (0 Gemini tokens)
+app.get('/api/macro-news/official-feeds', async (req, res) => {
+  try {
+    const force = req.query.force === '1' || req.query.force === 'true';
+    const digest = await fetchServerOfficialFedBlsDigest(force);
+    if (cachedMacroFeeds && digest.isAvailable) {
+      cachedMacroFeeds.officialMacroDigest = digest;
+    }
+    res.json({
+      success: true,
+      digest,
+      fetchedAt: digest.updatedAt,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Gagal mengambil feed resmi Federal Reserve & BLS.',
+    });
+  }
+});
+
 // Real-Time Intermarket Pulse endpoint (0 Gemini tokens, always bypasses feed cache)
 app.get('/api/macro-news/intermarket-live', async (_req, res) => {
   try {
-    const [dxy, us02y, usoil, us10y, vix, goldPositioning, eurUsd] = await Promise.all([
+    const [dxy, us02y, usoil, us10y, vix, goldPositioning, eurUsd, structuralExtras] = await Promise.all([
       fetchYahooAssetPulse('DXY', 'DX-Y.NYB', 'US Dollar Index (DXY)', 0, 0),
       fetchServerUs02yPulse(),
       fetchYahooAssetPulse('USOIL', 'CL=F', 'US Oil WTI Crude', 0, 0),
@@ -3711,10 +4066,23 @@ app.get('/api/macro-news/intermarket-live', async (_req, res) => {
       fetchServerVixPulse(),
       fetchServerGoldPositioning(),
       fetchServerExtendedYahooAsset({ symbol: 'EURUSD', yahooTicker: 'EURUSD=X', name: 'EUR/USD', category: 'FX_G10', bullishWhenUp: true }),
+      fetchServerTradeNewsStructuralExtras(false),
     ]);
 
     const mergedPulse = mergeIntermarketPulseSet(
-      { dxy, us02y, usoil, us10y, vix, goldPositioning, eurUsd },
+      {
+        dxy,
+        us02y,
+        usoil,
+        us10y,
+        vix,
+        goldPositioning,
+        eurUsd,
+        rbobGasoline: structuralExtras.rbobGasoline,
+        creditSpread: structuralExtras.creditSpread,
+        realYieldProxy: structuralExtras.realYieldProxy,
+        fredMacro: structuralExtras.fredMacro,
+      },
       cachedMacroFeeds?.intermarketPulse
     );
 
@@ -3749,10 +4117,12 @@ app.get('/api/macro-news/feeds', async (_req, res) => {
       cmeFedWatch: feeds.cmeFedWatch,
       sourceMode: lastServerMacroSnapshot ? lastServerMacroSnapshot.sourceMode : 'RULE_BASED_FALLBACK',
       modelUsed: lastServerMacroSnapshot ? lastServerMacroSnapshot.modelUsed : 'deterministic-playbook-v1',
+      officialMacroDigest: feeds.officialMacroDigest,
     });
     deterministicSnap.isCalendarLiveFeed =
       feeds.calendarEvents.length > 0 && feeds.calendarEvents.every((e) => e.isLiveFeed === true);
     deterministicSnap.rssFeedHealth = feeds.rssFeedHealth;
+    deterministicSnap.officialMacroDigest = feeds.officialMacroDigest;
 
     res.json({
       success: true,
@@ -3767,6 +4137,7 @@ app.get('/api/macro-news/feeds', async (_req, res) => {
               ...lastServerMacroSnapshot,
               intermarketPulse: feeds.intermarketPulse,
               rssFeedHealth: feeds.rssFeedHealth,
+              officialMacroDigest: feeds.officialMacroDigest || lastServerMacroSnapshot.officialMacroDigest,
             }
           : deterministicSnap,
     });
@@ -3960,10 +4331,15 @@ app.post('/api/macro-news/analyze', async (req, res) => {
           vix?: VixRiskPulse;
           goldPositioning?: GoldPositioningPulse;
           eurUsd?: ExtendedMarketAssetPulse;
+          rbobGasoline?: RbobGasolinePulse;
+          creditSpread?: CreditSpreadPulse;
+          realYieldProxy?: RealYieldProxyPulse;
+          fredMacro?: FredMacroStructuralPulse;
         };
         breakingNews?: BreakingNewsHeadline[];
         rssFeedHealth?: RssFeedHealthStatus;
         cmeFedWatch?: CmeFedWatchState;
+        officialMacroDigest?: OfficialFedBlsDigest;
       };
     };
 
@@ -3977,10 +4353,15 @@ app.post('/api/macro-news/analyze', async (req, res) => {
         vix?: VixRiskPulse;
         goldPositioning?: GoldPositioningPulse;
         eurUsd?: ExtendedMarketAssetPulse;
+        rbobGasoline?: RbobGasolinePulse;
+        creditSpread?: CreditSpreadPulse;
+        realYieldProxy?: RealYieldProxyPulse;
+        fredMacro?: FredMacroStructuralPulse;
       };
       breakingNews: BreakingNewsHeadline[];
       rssFeedHealth?: RssFeedHealthStatus;
       cmeFedWatch: CmeFedWatchState;
+      officialMacroDigest?: OfficialFedBlsDigest;
     };
 
     const hasVerifiedClientLiveCalendar =
@@ -4067,25 +4448,43 @@ app.post('/api/macro-news/analyze', async (req, res) => {
 
     if (hasVerifiedClientLiveCalendar && isIntermarketAssetLive(clientFeeds?.intermarketPulse?.dxy) && !forceRefresh) {
       const needServerRss = !clientFeeds.breakingNews || clientFeeds.breakingNews.length === 0 || !clientFeeds.rssFeedHealth;
-      const [serverFedWatch, enrichedClientCalendar, serverRssResult] = await Promise.all([
+      const needServerFred = !clientFeeds.intermarketPulse?.fredMacro?.isAvailable;
+      const needServerOfficial = !clientFeeds.officialMacroDigest?.isAvailable;
+      const [serverFedWatch, enrichedClientCalendar, serverRssResult, serverFredResult, serverOfficialResult] = await Promise.all([
         fetchLiveCmeFedWatchWithGrounding(false, clientFeeds.intermarketPulse.us10y),
         enrichPastMissingActuals(clientFeeds.calendarEvents!),
         needServerRss ? fetchPublicBreakingHeadlines() : Promise.resolve(null),
+        needServerFred ? fetchServerFredMacroStructuralPulse(false) : Promise.resolve(null),
+        needServerOfficial ? fetchServerOfficialFedBlsDigest(false) : Promise.resolve(null),
       ]);
       const cmeFedWatch = serverFedWatch.isAvailable
         ? serverFedWatch
         : clientFeeds.cmeFedWatch?.isAvailable
         ? evaluateCmeFedWatchScoring(clientFeeds.cmeFedWatch)
         : serverFedWatch;
+      const resolvedOfficialDigest = clientFeeds.officialMacroDigest?.isAvailable
+        ? clientFeeds.officialMacroDigest
+        : serverOfficialResult?.isAvailable
+        ? serverOfficialResult
+        : cachedMacroFeeds?.officialMacroDigest;
+      const baseHeadlines =
+        clientFeeds.breakingNews && clientFeeds.breakingNews.length > 0
+          ? clientFeeds.breakingNews
+          : serverRssResult?.headlines || [];
       feeds = {
         calendarEvents: enrichedClientCalendar,
-        intermarketPulse: clientFeeds.intermarketPulse,
-        breakingNews:
-          clientFeeds.breakingNews && clientFeeds.breakingNews.length > 0
-            ? clientFeeds.breakingNews
-            : serverRssResult?.headlines || [],
+        intermarketPulse: {
+          ...clientFeeds.intermarketPulse,
+          fredMacro: clientFeeds.intermarketPulse.fredMacro?.isAvailable
+            ? clientFeeds.intermarketPulse.fredMacro
+            : serverFredResult?.isAvailable
+            ? serverFredResult
+            : cachedMacroFeeds?.intermarketPulse?.fredMacro,
+        },
+        breakingNews: mergeServerBreakingWithOfficialHeadlines(baseHeadlines, resolvedOfficialDigest),
         rssFeedHealth: clientFeeds.rssFeedHealth || serverRssResult?.rssFeedHealth,
         cmeFedWatch,
+        officialMacroDigest: resolvedOfficialDigest,
       };
     } else {
       const serverFeeds = await gatherMacroPublicFeeds(Boolean(forceRefresh));
@@ -4136,21 +4535,28 @@ app.post('/api/macro-news/analyze', async (req, res) => {
         clientFeeds?.intermarketPulse,
         cachedMacroFeeds?.intermarketPulse
       );
+      const resolvedOfficialDigest = serverFeeds.officialMacroDigest?.isAvailable
+        ? serverFeeds.officialMacroDigest
+        : clientFeeds?.officialMacroDigest?.isAvailable
+        ? clientFeeds.officialMacroDigest
+        : cachedMacroFeeds?.officialMacroDigest;
+      const baseHeadlines =
+        serverFeeds.breakingNews.length > 0
+          ? serverFeeds.breakingNews
+          : clientFeeds?.breakingNews && clientFeeds.breakingNews.length > 0
+          ? clientFeeds.breakingNews
+          : cachedMacroFeeds?.breakingNews || [];
 
       feeds = {
         calendarEvents: resolvedCalendar,
         intermarketPulse: resolvedIntermarket,
-        breakingNews:
-          serverFeeds.breakingNews.length > 0
-            ? serverFeeds.breakingNews
-            : clientFeeds?.breakingNews && clientFeeds.breakingNews.length > 0
-            ? clientFeeds.breakingNews
-            : cachedMacroFeeds?.breakingNews || [],
+        breakingNews: mergeServerBreakingWithOfficialHeadlines(baseHeadlines, resolvedOfficialDigest),
         rssFeedHealth:
           serverFeeds.rssFeedHealth ||
           clientFeeds?.rssFeedHealth ||
           cachedMacroFeeds?.rssFeedHealth,
         cmeFedWatch,
+        officialMacroDigest: resolvedOfficialDigest,
       };
     }
 
@@ -4212,11 +4618,13 @@ app.post('/api/macro-news/analyze', async (req, res) => {
       sourceMode: 'RULE_BASED_FALLBACK',
       modelUsed: 'deterministic-playbook-v1',
       priorCalendarEvents: cachedMacroFeeds?.calendarEvents,
+      officialMacroDigest: feeds.officialMacroDigest,
     });
     baselineSnapshot.isCalendarLiveFeed =
       feeds.calendarEvents.length > 0 && feeds.calendarEvents.every((e) => e.isLiveFeed === true);
     baselineSnapshot.analyzedAt = new Date().toISOString();
     baselineSnapshot.rssFeedHealth = feeds.rssFeedHealth;
+    baselineSnapshot.officialMacroDigest = feeds.officialMacroDigest;
 
     // Step 2: If not forced and we already have a fresh server AI snapshot (< 30 mins) with matching fingerprint & event, return it with fresh intermarketPulse (0 Gemini tokens)
     if (
@@ -4239,6 +4647,7 @@ app.post('/api/macro-news/analyze', async (req, res) => {
           ...lastServerMacroSnapshot,
           intermarketPulse: feeds.intermarketPulse,
           rssFeedHealth: feeds.rssFeedHealth || lastServerMacroSnapshot.rssFeedHealth,
+          officialMacroDigest: feeds.officialMacroDigest || lastServerMacroSnapshot.officialMacroDigest,
         },
       });
       return;
@@ -4383,7 +4792,28 @@ app.post('/api/macro-news/analyze', async (req, res) => {
         vix: feeds.intermarketPulse.vix?.isAvailable ? feeds.intermarketPulse.vix : undefined,
         goldPositioning: feeds.intermarketPulse.goldPositioning?.isAvailable ? feeds.intermarketPulse.goldPositioning : undefined,
         eurUsd: feeds.intermarketPulse.eurUsd?.isAvailable ? { changePercent: feeds.intermarketPulse.eurUsd.changePercent } : undefined,
+        fredMacro: feeds.intermarketPulse.fredMacro?.isAvailable
+          ? {
+              walcl: feeds.intermarketPulse.fredMacro.walcl?.noteEn,
+              hyOas: feeds.intermarketPulse.fredMacro.hyOas?.noteEn,
+              breakeven10y: feeds.intermarketPulse.fredMacro.breakeven10y?.noteEn,
+              realYield10y: feeds.intermarketPulse.fredMacro.realYield10y?.noteEn,
+              sofr: feeds.intermarketPulse.fredMacro.sofr?.noteEn,
+            }
+          : undefined,
       },
+      officialMacroDigest: feeds.officialMacroDigest?.isAvailable
+        ? {
+            fomcStatement: feeds.officialMacroDigest.fomcStatement?.summaryEn,
+            blsLatestNote: feeds.officialMacroDigest.blsLatestHighlights?.noteEn,
+            supplySideDisinflationActive:
+              feeds.officialMacroDigest.blsLatestHighlights?.supplySideDisinflationActive,
+            latestFedSpeeches: feeds.officialMacroDigest.fedSpeeches.slice(0, 3).map((s) => ({
+              title: s.title,
+              pubDate: s.pubDate,
+            })),
+          }
+        : undefined,
       preNewsFlow: baselineSnapshot.scenarioMatrix.preNewsFlow,
       tacticalOverlay: baselineSnapshot.threeSystemState?.system3LivePulse?.tacticalOverlay || null,
       breakingHeadlines: feeds.breakingNews.slice(0, 10).map((h) => ({
@@ -4770,6 +5200,7 @@ app.post('/api/macro-news/analyze', async (req, res) => {
       dominantBias,
       cmeFedWatch: feeds.cmeFedWatch,
       rssFeedHealth: feeds.rssFeedHealth,
+      officialMacroDigest: feeds.officialMacroDigest,
       topBreakingAlert: updatedTopAlert,
       scenarioMatrix: {
         ...baseMatrix,
@@ -4830,6 +5261,7 @@ app.post('/api/macro-news/analyze', async (req, res) => {
       cmeFedWatch: fallbackFeeds.cmeFedWatch,
       sourceMode: 'RULE_BASED_FALLBACK',
       modelUsed: 'deterministic-playbook-v1',
+      officialMacroDigest: fallbackFeeds.officialMacroDigest,
     });
     res.json({
       success: true,

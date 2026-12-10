@@ -311,6 +311,19 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             us10y: nextUs10y,
             vix: nextVix,
             goldPositioning: nextGoldPos,
+            eurUsd: liveBundle.eurUsd?.isAvailable ? liveBundle.eurUsd : prev.intermarketPulse.eurUsd,
+            rbobGasoline: liveBundle.rbobGasoline?.isAvailable
+              ? liveBundle.rbobGasoline
+              : prev.intermarketPulse.rbobGasoline,
+            creditSpread: liveBundle.creditSpread?.isAvailable
+              ? liveBundle.creditSpread
+              : prev.intermarketPulse.creditSpread,
+            realYieldProxy: liveBundle.realYieldProxy?.isAvailable
+              ? liveBundle.realYieldProxy
+              : prev.intermarketPulse.realYieldProxy,
+            fredMacro: liveBundle.fredMacro?.isAvailable
+              ? liveBundle.fredMacro
+              : prev.intermarketPulse.fredMacro,
           },
         };
       });
@@ -404,8 +417,23 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               goldPositioning: analyzedSnap.intermarketPulse?.goldPositioning?.isAvailable
                 ? analyzedSnap.intermarketPulse.goldPositioning
                 : priorSnap.intermarketPulse?.goldPositioning,
+              rbobGasoline: analyzedSnap.intermarketPulse?.rbobGasoline?.isAvailable
+                ? analyzedSnap.intermarketPulse.rbobGasoline
+                : priorSnap.intermarketPulse?.rbobGasoline,
+              creditSpread: analyzedSnap.intermarketPulse?.creditSpread?.isAvailable
+                ? analyzedSnap.intermarketPulse.creditSpread
+                : priorSnap.intermarketPulse?.creditSpread,
+              realYieldProxy: analyzedSnap.intermarketPulse?.realYieldProxy?.isAvailable
+                ? analyzedSnap.intermarketPulse.realYieldProxy
+                : priorSnap.intermarketPulse?.realYieldProxy,
+              fredMacro: analyzedSnap.intermarketPulse?.fredMacro?.isAvailable
+                ? analyzedSnap.intermarketPulse.fredMacro
+                : priorSnap.intermarketPulse?.fredMacro,
             };
             const mergedNews = needNewsPreserve ? priorSnap.breakingNews : analyzedSnap.breakingNews;
+            const mergedOfficialDigest = analyzedSnap.officialMacroDigest?.isAvailable
+              ? analyzedSnap.officialMacroDigest
+              : priorSnap.officialMacroDigest;
 
             const recomputed = analyzeMacroEvent({
               calendarEvents: mergedCalendar,
@@ -416,10 +444,12 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               sourceMode: analyzedSnap.sourceMode,
               modelUsed: analyzedSnap.modelUsed,
               priorCalendarEvents: priorSnap.calendarEvents,
+              officialMacroDigest: mergedOfficialDigest,
             });
 
             finalSnap = {
               ...recomputed,
+              officialMacroDigest: mergedOfficialDigest,
               isCalendarLiveFeed: needCalendarPreserve
                 ? priorSnap.isCalendarLiveFeed
                 : analyzedSnap.isCalendarLiveFeed,
@@ -937,6 +967,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
       selectedEventId: effectiveSelectedId,
       sourceMode: snapshot.sourceMode,
       modelUsed: snapshot.modelUsed,
+      officialMacroDigest: snapshot.officialMacroDigest,
     });
     return customSnap.scenarioMatrix;
   }, [snapshot, selectedEventId, nearestUpcomingGroup]);
@@ -2936,22 +2967,35 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           {formattedPrice}
                         </div>
 
-                        <span
-                          data-testid={`intermarket-xau-badge-${asset.symbol.toLowerCase()}`}
-                          className={`text-[10px] font-semibold uppercase tracking-[0.04em] truncate block ${
-                            asset.goldCorrelationEffect === 'BULLISH_GOLD'
-                              ? 'text-[#059669] dark:text-[#00A878]'
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                          <span
+                            data-testid={`intermarket-xau-badge-${asset.symbol.toLowerCase()}`}
+                            className={`text-[10px] font-semibold uppercase tracking-[0.04em] truncate block ${
+                              asset.goldCorrelationEffect === 'BULLISH_GOLD'
+                                ? 'text-[#059669] dark:text-[#00A878]'
+                                : asset.goldCorrelationEffect === 'BEARISH_GOLD'
+                                ? 'text-[#E11D48] dark:text-[#E05260]'
+                                : 'text-[#526071] dark:text-[#929BA9]'
+                            }`}
+                          >
+                            {asset.goldCorrelationEffect === 'BULLISH_GOLD'
+                              ? 'BULLISH XAU'
                               : asset.goldCorrelationEffect === 'BEARISH_GOLD'
-                              ? 'text-[#E11D48] dark:text-[#E05260]'
-                              : 'text-[#526071] dark:text-[#929BA9]'
-                          }`}
-                        >
-                          {asset.goldCorrelationEffect === 'BULLISH_GOLD'
-                            ? 'BULLISH XAU'
-                            : asset.goldCorrelationEffect === 'BEARISH_GOLD'
-                            ? 'BEARISH XAU'
-                            : tr('NETRAL XAU', 'NEUTRAL XAU')}
-                        </span>
+                              ? 'BEARISH XAU'
+                              : tr('NETRAL XAU', 'NEUTRAL XAU')}
+                          </span>
+                          {asset.intradayReversalState && asset.intradayReversalState !== 'NONE' && (
+                            <span
+                              data-testid={`intermarket-reversal-${asset.symbol.toLowerCase()}`}
+                              className="text-[10px] font-semibold font-mono-numbers text-[#526071] dark:text-[#929BA9] truncate shrink-0"
+                              title={isEn ? asset.intradayWindowLabelEn : asset.intradayWindowLabelId}
+                            >
+                              {asset.intradayReversalState === 'BEARISH_REVERSAL_FROM_SPIKE'
+                                ? tr('↺ Fade Spike', '↺ Fade Spike')
+                                : tr('↺ Rebound', '↺ Rebound')}
+                            </span>
+                          )}
+                        </div>
                       </button>
                     );
                   })}
@@ -2963,7 +3007,11 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                     us02yPulse.isAvailable !== false &&
                     us02yPulse.price > 0) ||
                   snapshot.intermarketPulse.vix?.isAvailable ||
-                  snapshot.intermarketPulse.goldPositioning?.isAvailable) && (
+                  snapshot.intermarketPulse.goldPositioning?.isAvailable ||
+                  snapshot.intermarketPulse.rbobGasoline?.isAvailable ||
+                  snapshot.intermarketPulse.creditSpread?.isAvailable ||
+                  snapshot.intermarketPulse.realYieldProxy?.isAvailable ||
+                  snapshot.intermarketPulse.fredMacro?.isAvailable) && (
                   <div
                     data-testid="macro-intermarket-context-bar"
                     className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums"
@@ -3004,6 +3052,87 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           {snapshot.intermarketPulse.goldPositioning.change3dPercent >= 0 ? '+' : ''}
                           {snapshot.intermarketPulse.goldPositioning.change3dPercent.toFixed(2)}%
                         </strong>
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.rbobGasoline?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.rbobGasoline.noteEn : snapshot.intermarketPulse.rbobGasoline.noteId}>
+                        RBOB 20D{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.rbobGasoline.change20dAvgPct >= 0 ? '+' : ''}
+                          {snapshot.intermarketPulse.rbobGasoline.change20dAvgPct.toFixed(2)}%
+                        </strong>
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.creditSpread?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.creditSpread.noteEn : snapshot.intermarketPulse.creditSpread.noteId}>
+                        HYG/IEF{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.creditSpread.spreadPct >= 0 ? '+' : ''}
+                          {snapshot.intermarketPulse.creditSpread.spreadPct.toFixed(2)}%
+                        </strong>
+                        {snapshot.intermarketPulse.creditSpread.isWideningStress
+                          ? tr(' · Stress', ' · Stress')
+                          : ''}
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.realYieldProxy?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.realYieldProxy.noteEn : snapshot.intermarketPulse.realYieldProxy.noteId}>
+                        TIP/IEF{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.realYieldProxy.tipMinusIefPct >= 0 ? '+' : ''}
+                          {snapshot.intermarketPulse.realYieldProxy.tipMinusIefPct.toFixed(2)}%
+                        </strong>
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.fredMacro?.realYield10y?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.fredMacro.realYield10y.noteEn : snapshot.intermarketPulse.fredMacro.realYield10y.noteId}>
+                        DFII10{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.fredMacro.realYield10y.realYieldPercent.toFixed(2)}%
+                        </strong>
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.fredMacro?.breakeven10y?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.fredMacro.breakeven10y.noteEn : snapshot.intermarketPulse.fredMacro.breakeven10y.noteId}>
+                        T10YIE{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.fredMacro.breakeven10y.breakevenPercent.toFixed(2)}%
+                        </strong>
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.fredMacro?.walcl?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.fredMacro.walcl.noteEn : snapshot.intermarketPulse.fredMacro.walcl.noteId}>
+                        WALCL{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          ${(snapshot.intermarketPulse.fredMacro.walcl.latestBillions / 1000).toFixed(2)}T ·{' '}
+                          {snapshot.intermarketPulse.fredMacro.walcl.regime === 'QE_EXPANSION'
+                            ? 'QE'
+                            : snapshot.intermarketPulse.fredMacro.walcl.regime === 'QT_RUNOFF'
+                            ? 'QT'
+                            : 'Ample'}
+                        </strong>
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.fredMacro?.hyOas?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.fredMacro.hyOas.noteEn : snapshot.intermarketPulse.fredMacro.hyOas.noteId}>
+                        HY OAS{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {Math.round(snapshot.intermarketPulse.fredMacro.hyOas.oasBps)}bps
+                        </strong>
+                        {snapshot.intermarketPulse.fredMacro.hyOas.isWideningStress
+                          ? tr(' · Stress', ' · Stress')
+                          : ''}
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.fredMacro?.sofr?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.fredMacro.sofr.noteEn : snapshot.intermarketPulse.fredMacro.sofr.noteId}>
+                        SOFR{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.fredMacro.sofr.sofrPercent.toFixed(2)}%
+                        </strong>
+                        {snapshot.intermarketPulse.fredMacro.sofr.isFundingSpike
+                          ? tr(' · Spike', ' · Spike')
+                          : ''}
                       </span>
                     )}
                   </div>
@@ -3129,6 +3258,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               conciseExecutionPoints={conciseExecutionPoints}
               conciseThesisPoints={conciseThesisPoints}
               pillarBadgeLabel={pillarBadgeLabel}
+              officialMacroDigest={snapshot.officialMacroDigest}
             />
 
             {/* LAYER 4: INSTITUTIONAL UPCOMING CALENDAR */}
@@ -3645,22 +3775,34 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       </div>
 
                       <div className="flex items-center justify-between gap-2 pt-0.5 w-full">
-                        <span
-                          data-testid={`tab3-intermarket-xau-badge-${asset.symbol.toLowerCase()}`}
-                          className={`inline-flex items-center text-[10px] font-semibold uppercase tracking-wider ${
-                            asset.goldCorrelationEffect === 'BULLISH_GOLD'
-                              ? 'text-[#059669] dark:text-[#00A878]'
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            data-testid={`tab3-intermarket-xau-badge-${asset.symbol.toLowerCase()}`}
+                            className={`inline-flex items-center text-[10px] font-semibold uppercase tracking-wider truncate ${
+                              asset.goldCorrelationEffect === 'BULLISH_GOLD'
+                                ? 'text-[#059669] dark:text-[#00A878]'
+                                : asset.goldCorrelationEffect === 'BEARISH_GOLD'
+                                ? 'text-[#E11D48] dark:text-[#E05260]'
+                                : 'text-[#526071] dark:text-[#929BA9]'
+                            }`}
+                          >
+                            {asset.goldCorrelationEffect === 'BULLISH_GOLD'
+                              ? 'BULLISH XAU'
                               : asset.goldCorrelationEffect === 'BEARISH_GOLD'
-                              ? 'text-[#E11D48] dark:text-[#E05260]'
-                              : 'text-[#526071] dark:text-[#929BA9]'
-                          }`}
-                        >
-                          {asset.goldCorrelationEffect === 'BULLISH_GOLD'
-                            ? 'BULLISH XAU'
-                            : asset.goldCorrelationEffect === 'BEARISH_GOLD'
-                            ? 'BEARISH XAU'
-                            : tr('NETRAL XAU', 'NEUTRAL XAU')}
-                        </span>
+                              ? 'BEARISH XAU'
+                              : tr('NETRAL XAU', 'NEUTRAL XAU')}
+                          </span>
+                          {asset.intradayReversalState && asset.intradayReversalState !== 'NONE' && (
+                            <span
+                              className="text-[10px] font-semibold font-mono-numbers text-[#526071] dark:text-[#929BA9] truncate"
+                              title={isEn ? asset.intradayWindowLabelEn : asset.intradayWindowLabelId}
+                            >
+                              {asset.intradayReversalState === 'BEARISH_REVERSAL_FROM_SPIKE'
+                                ? tr('↺ Fade', '↺ Fade')
+                                : tr('↺ Reb', '↺ Reb')}
+                            </span>
+                          )}
+                        </div>
                         <ChevronRight className="w-3.5 h-3.5 text-[#526071] dark:text-[#929BA9] shrink-0" />
                       </div>
                     </button>
@@ -3674,7 +3816,11 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                   us02yPulse.isAvailable !== false &&
                   us02yPulse.price > 0) ||
                 snapshot.intermarketPulse.vix?.isAvailable ||
-                snapshot.intermarketPulse.goldPositioning?.isAvailable) && (
+                snapshot.intermarketPulse.goldPositioning?.isAvailable ||
+                snapshot.intermarketPulse.rbobGasoline?.isAvailable ||
+                snapshot.intermarketPulse.creditSpread?.isAvailable ||
+                snapshot.intermarketPulse.realYieldProxy?.isAvailable ||
+                snapshot.intermarketPulse.fredMacro?.isAvailable) && (
                 <div
                   data-testid="tab3-macro-intermarket-context-bar"
                   className="pt-0.5 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums"
@@ -3716,6 +3862,87 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                         {snapshot.intermarketPulse.goldPositioning.change3dPercent >= 0 ? '+' : ''}
                         {snapshot.intermarketPulse.goldPositioning.change3dPercent.toFixed(2)}%
                       </span>
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.rbobGasoline?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.rbobGasoline.noteEn : snapshot.intermarketPulse.rbobGasoline.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">RBOB 20D:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {snapshot.intermarketPulse.rbobGasoline.change20dAvgPct >= 0 ? '+' : ''}
+                        {snapshot.intermarketPulse.rbobGasoline.change20dAvgPct.toFixed(2)}%
+                      </span>
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.creditSpread?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.creditSpread.noteEn : snapshot.intermarketPulse.creditSpread.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">HYG/IEF:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {snapshot.intermarketPulse.creditSpread.spreadPct >= 0 ? '+' : ''}
+                        {snapshot.intermarketPulse.creditSpread.spreadPct.toFixed(2)}%
+                      </span>
+                      {snapshot.intermarketPulse.creditSpread.isWideningStress
+                        ? tr(' · Stress', ' · Stress')
+                        : ''}
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.realYieldProxy?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.realYieldProxy.noteEn : snapshot.intermarketPulse.realYieldProxy.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">TIP/IEF:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {snapshot.intermarketPulse.realYieldProxy.tipMinusIefPct >= 0 ? '+' : ''}
+                        {snapshot.intermarketPulse.realYieldProxy.tipMinusIefPct.toFixed(2)}%
+                      </span>
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.fredMacro?.realYield10y?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.fredMacro.realYield10y.noteEn : snapshot.intermarketPulse.fredMacro.realYield10y.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">DFII10:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {snapshot.intermarketPulse.fredMacro.realYield10y.realYieldPercent.toFixed(2)}%
+                      </span>
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.fredMacro?.breakeven10y?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.fredMacro.breakeven10y.noteEn : snapshot.intermarketPulse.fredMacro.breakeven10y.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">T10YIE:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {snapshot.intermarketPulse.fredMacro.breakeven10y.breakevenPercent.toFixed(2)}%
+                      </span>
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.fredMacro?.walcl?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.fredMacro.walcl.noteEn : snapshot.intermarketPulse.fredMacro.walcl.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">WALCL:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        ${(snapshot.intermarketPulse.fredMacro.walcl.latestBillions / 1000).toFixed(2)}T ·{' '}
+                        {snapshot.intermarketPulse.fredMacro.walcl.regime === 'QE_EXPANSION'
+                          ? 'QE'
+                          : snapshot.intermarketPulse.fredMacro.walcl.regime === 'QT_RUNOFF'
+                          ? 'QT'
+                          : 'Ample'}
+                      </span>
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.fredMacro?.hyOas?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.fredMacro.hyOas.noteEn : snapshot.intermarketPulse.fredMacro.hyOas.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">HY OAS:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {Math.round(snapshot.intermarketPulse.fredMacro.hyOas.oasBps)}bps
+                      </span>
+                      {snapshot.intermarketPulse.fredMacro.hyOas.isWideningStress
+                        ? tr(' · Stress', ' · Stress')
+                        : ''}
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.fredMacro?.sofr?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.fredMacro.sofr.noteEn : snapshot.intermarketPulse.fredMacro.sofr.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">SOFR:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {snapshot.intermarketPulse.fredMacro.sofr.sofrPercent.toFixed(2)}%
+                      </span>
+                      {snapshot.intermarketPulse.fredMacro.sofr.isFundingSpike
+                        ? tr(' · Spike', ' · Spike')
+                        : ''}
                     </span>
                   )}
                 </div>

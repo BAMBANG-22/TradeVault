@@ -5,6 +5,7 @@ import {
   DualHorizonAnalysis,
   FrozenPreReleaseRecord,
   MacroCalendarEvent,
+  OfficialFedBlsDigest,
   PreNewsFlowIntelligence,
   PreNewsScenarioMatrix,
   formatLiveUpdateClockWib,
@@ -49,6 +50,7 @@ interface MacroDeepDivePanelProps {
   conciseExecutionPoints: Array<{ title: string; body: string; tone?: 'normal' | 'warning' }>;
   conciseThesisPoints: Array<{ title: string; body: string }>;
   pillarBadgeLabel: (pillar: string) => string;
+  officialMacroDigest?: OfficialFedBlsDigest;
 }
 
 export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
@@ -74,6 +76,7 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
   conciseExecutionPoints,
   conciseThesisPoints,
   pillarBadgeLabel,
+  officialMacroDigest,
 }) => {
   const { isEn, tr } = useLanguage();
   const [activeSubTab, setActiveSubTab] = useState<DeepDiveSubTab>('EXECUTION');
@@ -277,8 +280,150 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
                           </ul>
                         </div>
                       )}
+
+                    {displayedPreNewsFlow.inflationForensics &&
+                      (displayedPreNewsFlow.inflationForensics.summaryId ||
+                        displayedPreNewsFlow.inflationForensics.summaryEn) && (
+                        <div
+                          data-testid="macro-inflation-forensics-block"
+                          className="space-y-1 md:col-span-2"
+                        >
+                          <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7] block">
+                            {tr('Forensik Struktur Inflasi', 'Inflation Forensics')}
+                          </span>
+                          <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                            {isEn
+                              ? displayedPreNewsFlow.inflationForensics.summaryEn
+                              : displayedPreNewsFlow.inflationForensics.summaryId}
+                          </p>
+                        </div>
+                      )}
                   </div>
                 )}
+              </div>
+            )}
+
+            {officialMacroDigest?.isAvailable && (
+              <div
+                data-testid="macro-official-fed-bls-block"
+                className="pt-4 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#526071] dark:text-[#929BA9]">
+                    {tr('Rilis Resmi Fed & BLS (Primer)', 'Official Fed & BLS Releases (Primary)')}
+                  </span>
+                  {officialMacroDigest.fomcStatement && (
+                    <span
+                      className={`text-[11px] font-semibold font-mono-numbers tabular-nums ${
+                        officialMacroDigest.fomcStatement.policyStance === 'HAWKISH'
+                          ? 'text-[#E11D48] dark:text-[#E05260]'
+                          : officialMacroDigest.fomcStatement.policyStance === 'DOVISH'
+                          ? 'text-[#059669] dark:text-[#00A878]'
+                          : 'text-[#0F172A] dark:text-[#F2F4F7]'
+                      }`}
+                    >
+                      FOMC {officialMacroDigest.fomcStatement.policyStance}
+                      {officialMacroDigest.fomcStatement.targetRangeText
+                        ? ` · ${officialMacroDigest.fomcStatement.targetRangeText}`
+                        : ''}
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {officialMacroDigest.fomcStatement && (
+                    <div className="space-y-1">
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7] block">
+                        {tr('Pernyataan FOMC Resmi', 'Official FOMC Statement')}
+                        {officialMacroDigest.fomcStatement.voteSummary
+                          ? ` (${officialMacroDigest.fomcStatement.voteSummary})`
+                          : ''}
+                      </span>
+                      <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                        {isEn
+                          ? officialMacroDigest.fomcStatement.summaryEn
+                          : officialMacroDigest.fomcStatement.summaryId}
+                      </p>
+                    </div>
+                  )}
+
+                  {officialMacroDigest.blsLatestHighlights && (
+                    <div className="space-y-1">
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7] block">
+                        {tr('Indikator Resmi BLS (ECI & Produktivitas)', 'BLS Official Highlights (ECI & Productivity)')}
+                        {officialMacroDigest.blsLatestHighlights.supplySideDisinflationActive
+                          ? tr(' · Disinflasi Suplai', ' · Supply Disinflation')
+                          : ''}
+                      </span>
+                      <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                        {isEn
+                          ? officialMacroDigest.blsLatestHighlights.noteEn
+                          : officialMacroDigest.blsLatestHighlights.noteId}
+                      </p>
+                      {(officialMacroDigest.blsLatestHighlights.eciText ||
+                        officialMacroDigest.blsLatestHighlights.productivityText ||
+                        officialMacroDigest.blsLatestHighlights.cpiText ||
+                        officialMacroDigest.blsLatestHighlights.payrollsText) && (
+                        <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] pt-0.5">
+                          {officialMacroDigest.blsLatestHighlights.productivityText && (
+                            <span>
+                              Prod:{' '}
+                              <strong className="text-[#0F172A] dark:text-[#F2F4F7]">
+                                {officialMacroDigest.blsLatestHighlights.productivityText}
+                              </strong>
+                            </span>
+                          )}
+                          {officialMacroDigest.blsLatestHighlights.eciText && (
+                            <span>
+                              ECI:{' '}
+                              <strong className="text-[#0F172A] dark:text-[#F2F4F7]">
+                                {officialMacroDigest.blsLatestHighlights.eciText}
+                              </strong>
+                            </span>
+                          )}
+                          {officialMacroDigest.blsLatestHighlights.cpiText && (
+                            <span>
+                              CPI:{' '}
+                              <strong className="text-[#0F172A] dark:text-[#F2F4F7]">
+                                {officialMacroDigest.blsLatestHighlights.cpiText}
+                              </strong>
+                            </span>
+                          )}
+                          {officialMacroDigest.blsLatestHighlights.payrollsText && (
+                            <span>
+                              NFP:{' '}
+                              <strong className="text-[#0F172A] dark:text-[#F2F4F7]">
+                                {officialMacroDigest.blsLatestHighlights.payrollsText}
+                              </strong>
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {officialMacroDigest.fedSpeeches.length > 0 && (
+                    <div className="space-y-1 md:col-span-2">
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7] block">
+                        {tr('Pidato Resmi Federal Reserve Terbaru', 'Latest Official Federal Reserve Speeches')}
+                      </span>
+                      <ul className="space-y-1 text-[#526071] dark:text-[#929BA9]">
+                        {officialMacroDigest.fedSpeeches.slice(0, 2).map((speech, idx) => (
+                          <li key={`${speech.link || speech.title}-${idx}`} className="flex items-start justify-between gap-3">
+                            <span className="min-w-0 truncate text-[#0F172A] dark:text-[#F2F4F7]">
+                              · {speech.title}
+                            </span>
+                            {speech.pubDate && (
+                              <span className="shrink-0 text-[11px] font-mono-numbers tabular-nums">
+                                {formatTimestampWib(speech.pubDate, isEn ? 'en' : 'id')}
+                              </span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>

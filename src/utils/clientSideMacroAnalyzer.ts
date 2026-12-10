@@ -7,7 +7,13 @@ import {
   BreakingNewsHeadline,
   CmeFedWatchState,
   RssFeedHealthStatus,
+  RbobGasolinePulse,
+  CreditSpreadPulse,
+  RealYieldProxyPulse,
+  FredMacroStructuralPulse,
+  OfficialFedBlsDigest,
   createUnavailableFedWatchState,
+  extractOfficialFedBlsHeadlines,
   computeDeterministicMacroSnapshot,
   saveMacroSnapshotToCache,
   evaluateSingleEventForGold,
@@ -45,6 +51,8 @@ import {
   fetchClientGoldPositioning,
   fetchClientExtendedFundamentalFeeds,
   fetchClientExtendedAsset,
+  fetchClientTradeNewsStructuralExtras,
+  fetchClientOfficialFedBlsDigest,
   fetchClientBtcFundamentalFeeds,
 } from './macroFeedFetcher';
 import {
@@ -75,10 +83,15 @@ export async function analyzeMacroWithGeminiClient(params: {
     us10y: IntermarketAssetPulse;
     vix?: VixRiskPulse;
     goldPositioning?: GoldPositioningPulse;
+    rbobGasoline?: RbobGasolinePulse;
+    creditSpread?: CreditSpreadPulse;
+    realYieldProxy?: RealYieldProxyPulse;
+    fredMacro?: FredMacroStructuralPulse;
   };
   breakingNews: BreakingNewsHeadline[];
   rssFeedHealth?: RssFeedHealthStatus;
   cmeFedWatchBackup?: CmeFedWatchState;
+  officialMacroDigest?: OfficialFedBlsDigest;
   selectedEventId?: string;
   forceRefresh?: boolean;
   priorCalendarEvents?: MacroCalendarEvent[];
@@ -89,6 +102,7 @@ export async function analyzeMacroWithGeminiClient(params: {
     breakingNews,
     rssFeedHealth,
     cmeFedWatchBackup,
+    officialMacroDigest,
     selectedEventId,
     forceRefresh = false,
     priorCalendarEvents,
@@ -113,8 +127,12 @@ export async function analyzeMacroWithGeminiClient(params: {
     sourceMode: 'RULE_BASED_FALLBACK',
     modelUsed: 'deterministic-playbook-v1',
     priorCalendarEvents,
+    officialMacroDigest,
   });
   baselineSnapshot.rssFeedHealth = rssFeedHealth;
+  if (officialMacroDigest?.isAvailable) {
+    baselineSnapshot.officialMacroDigest = officialMacroDigest;
+  }
   baselineSnapshot.threeSystemState = computeMacroThreeSystemState({
     snapshot: baselineSnapshot,
     selectedEventId,
@@ -130,6 +148,7 @@ export async function analyzeMacroWithGeminiClient(params: {
       breakingNews,
       rssFeedHealth,
       cmeFedWatch: fallbackFedWatch,
+      officialMacroDigest,
     },
   };
 
@@ -316,7 +335,7 @@ export async function executeClientSideMacroAnalysis(
   }
 
   // Step 1: Pull all live public feeds + throttled 90-day 0-token historical backfill in parallel
-  const [rawCalendarEvents, backfillRes, dxy, us02y, usoil, us10y, vix, goldPositioning, rssResult, eurUsd] =
+  const [rawCalendarEvents, backfillRes, dxy, us02y, usoil, us10y, vix, goldPositioning, rssResult, eurUsd, structuralExtras, officialMacroDigest] =
     await Promise.all([
       fetchClientForexFactoryCalendar(),
       syncHistoricalActualsArchive(forceRefresh),
@@ -334,6 +353,8 @@ export async function executeClientSideMacroAnalysis(
         category: 'FX_G10',
         bullishWhenUp: true,
       }).catch(() => undefined),
+      fetchClientTradeNewsStructuralExtras(forceRefresh).catch(() => undefined),
+      fetchClientOfficialFedBlsDigest(forceRefresh).catch(() => undefined),
     ]);
 
   // Persist any fresh calendar actuals immediately and fill gaps/prior-week releases from Offline Archive
@@ -358,13 +379,37 @@ export async function executeClientSideMacroAnalysis(
     calendarEvents = hydrateEventsWithOfflineArchive(rawCalendarEvents, nowCheckMs);
   }
 
-  const breakingNews = rssResult.headlines;
+  const officialHeadlines = extractOfficialFedBlsHeadlines(officialMacroDigest);
+  const breakingNews = (() => {
+    if (officialHeadlines.length === 0) return rssResult.headlines;
+    const seen = new Set<string>();
+    const merged: BreakingNewsHeadline[] = [];
+    for (const item of [...officialHeadlines, ...(rssResult.headlines || [])]) {
+      const key = item.title.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 64);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
+    }
+    return merged.slice(0, 24);
+  })();
   if (breakingNews.length > 0) {
     recordBreakingNewsToMonthlyArchive(breakingNews);
   }
   const rssFeedHealth = rssResult.rssFeedHealth;
 
-  const intermarketPulse = { dxy, us02y, usoil, us10y, vix, goldPositioning, eurUsd };
+  const intermarketPulse = {
+    dxy,
+    us02y,
+    usoil,
+    us10y,
+    vix,
+    goldPositioning,
+    eurUsd,
+    rbobGasoline: structuralExtras?.rbobGasoline,
+    creditSpread: structuralExtras?.creditSpread,
+    realYieldProxy: structuralExtras?.realYieldProxy,
+    fredMacro: structuralExtras?.fredMacro,
+  };
   const cmeFedWatchBackup = await fetchClientFedFundsFuturesBackup(us10y);
 
   // Step 2: Analyze with server-side Gemini proxy
@@ -374,12 +419,16 @@ export async function executeClientSideMacroAnalysis(
     breakingNews,
     rssFeedHealth,
     cmeFedWatchBackup,
+    officialMacroDigest,
     selectedEventId,
     forceRefresh,
     priorCalendarEvents,
   });
   if (!analyzedSnapshot.rssFeedHealth && rssFeedHealth) {
     analyzedSnapshot.rssFeedHealth = rssFeedHealth;
+  }
+  if (!analyzedSnapshot.officialMacroDigest?.isAvailable && officialMacroDigest?.isAvailable) {
+    analyzedSnapshot.officialMacroDigest = officialMacroDigest;
   }
 
   // Preserve live calendar events from client or server (including server TradingView / Grounding actual enrichment)
@@ -465,6 +514,7 @@ export async function executeClientSideMacroAnalysis(
         sourceMode: analyzedSnapshot.sourceMode,
         modelUsed: analyzedSnapshot.modelUsed,
         priorCalendarEvents,
+        officialMacroDigest: analyzedSnapshot.officialMacroDigest || officialMacroDigest,
       });
 
       if (analyzedSnapshot.sourceMode === 'GEMINI_AI' && !primaryClusterUpdated) {
@@ -503,7 +553,7 @@ export async function executeClientSideMacroAnalysis(
     }
   }
 
-  // Ensure VIX, GC=F positioning, and EUR/USD remain attached if server did not include them
+  // Ensure VIX, GC=F positioning, EUR/USD, RBOB, Credit Spread, & Real Yield Proxy remain attached if server omitted them
   if (analyzedSnapshot.intermarketPulse) {
     if (!analyzedSnapshot.intermarketPulse.vix?.isAvailable && vix.isAvailable) {
       analyzedSnapshot.intermarketPulse.vix = vix;
@@ -513,6 +563,18 @@ export async function executeClientSideMacroAnalysis(
     }
     if (!analyzedSnapshot.intermarketPulse.eurUsd?.isAvailable && eurUsd?.isAvailable) {
       analyzedSnapshot.intermarketPulse.eurUsd = eurUsd;
+    }
+    if (!analyzedSnapshot.intermarketPulse.rbobGasoline?.isAvailable && structuralExtras?.rbobGasoline?.isAvailable) {
+      analyzedSnapshot.intermarketPulse.rbobGasoline = structuralExtras.rbobGasoline;
+    }
+    if (!analyzedSnapshot.intermarketPulse.creditSpread?.isAvailable && structuralExtras?.creditSpread?.isAvailable) {
+      analyzedSnapshot.intermarketPulse.creditSpread = structuralExtras.creditSpread;
+    }
+    if (!analyzedSnapshot.intermarketPulse.realYieldProxy?.isAvailable && structuralExtras?.realYieldProxy?.isAvailable) {
+      analyzedSnapshot.intermarketPulse.realYieldProxy = structuralExtras.realYieldProxy;
+    }
+    if (!analyzedSnapshot.intermarketPulse.fredMacro?.isAvailable && structuralExtras?.fredMacro?.isAvailable) {
+      analyzedSnapshot.intermarketPulse.fredMacro = structuralExtras.fredMacro;
     }
   }
 

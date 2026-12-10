@@ -22,7 +22,7 @@ declare const __TESSERACT_CORE_VERSION__: string | undefined;
 export const APP_VERSION = '1.5.1';
 export const APP_CHANGE_CODE = 'VLO-2612-ALF15';
 export const APP_RELEASE_DATE = '2026-12-01';
-export const OCR_PIPELINE_VERSION = 'offline-mt5-ocr-v3.2-lossless-png';
+export const OCR_PIPELINE_VERSION = 'offline-mt5-ocr-v3.3-precision-digits';
 
 export const BUILD_GIT_SHA: string =
   typeof __BUILD_GIT_SHA__ !== 'undefined' && __BUILD_GIT_SHA__ ? __BUILD_GIT_SHA__ : 'dev-local';

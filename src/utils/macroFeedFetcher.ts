@@ -32,7 +32,21 @@ import {
   extractVerifiedActualFromWireHeadlines,
   parseFredLatestCsvValues,
   deriveUs02yFromZtAndDgs2,
+  deriveUs02yIntradayYieldBarsFromZt,
+  computeIntradaySpikeReversalFromBars,
+  buildRbobGasolinePulseFromBars,
+  computeCreditSpreadPulse,
+  computeRealYieldProxyPulse,
+  RbobGasolinePulse,
+  CreditSpreadPulse,
+  RealYieldProxyPulse,
+  FredMacroStructuralPulse,
+  OfficialFedBlsDigest,
+  IntradayOhlcBar,
   parseCftcCotSeriesRows,
+  buildFredMacroStructuralBundle,
+  parseOfficialFeedEntries,
+  buildOfficialFedBlsDigest,
 } from './macroNewsEngine';
 import { isMarketDay } from './date';
 import { BtcLiveFeedsPayload } from './btcFundamentalEngine';
@@ -43,19 +57,20 @@ import {
   nativeHttpGetText,
 } from './apiConfig';
 
-function isValidFeedPayload(text: string): boolean {
+function isValidFeedPayload(text: string, allowHtml = false): boolean {
   if (!text) return false;
   const trimmed = text.trim();
   if (trimmed.length < 15) return false;
-  const lower = trimmed.slice(0, 200).toLowerCase();
+  const lower = trimmed.slice(0, 300).toLowerCase();
   if (
-    lower.startsWith('<!doctype') ||
-    lower.startsWith('<html') ||
     lower.includes('keyless_legacy_url') ||
     lower.includes('"error":"a valid api key is required') ||
     lower.includes('error 522') ||
     lower.includes('cloudflare')
   ) {
+    return false;
+  }
+  if (!allowHtml && (lower.startsWith('<!doctype') || lower.startsWith('<html'))) {
     return false;
   }
   return true;
@@ -72,12 +87,13 @@ export async function fetchWithCorsProxy(
   timeoutMs = 8000,
   acceptHeader = 'application/json, application/xml, text/xml, text/plain, */*'
 ): Promise<string> {
+  const allowHtml = acceptHeader.toLowerCase().includes('text/html');
   const encodedUrl = encodeURIComponent(targetUrl);
 
   // Fast path 1 (Native Android APK): CORS-free direct native HTTP via CapacitorHttp
   if (isNativeAndroidOrIos()) {
     const nativeText = await nativeHttpGetText(targetUrl, timeoutMs, acceptHeader);
-    if (nativeText && isValidFeedPayload(nativeText)) {
+    if (nativeText && isValidFeedPayload(nativeText, allowHtml)) {
       return nativeText;
     }
   }
@@ -89,7 +105,7 @@ export async function fetchWithCorsProxy(
       const proxyFullUrl = `${proxyBase}?url=${encodedUrl}`;
       if (isNativeAndroidOrIos() && /^https?:\/\//i.test(proxyFullUrl)) {
         const nativeProxyText = await nativeHttpGetText(proxyFullUrl, Math.min(5500, timeoutMs), acceptHeader);
-        if (nativeProxyText && isValidFeedPayload(nativeProxyText)) {
+        if (nativeProxyText && isValidFeedPayload(nativeProxyText, allowHtml)) {
           return nativeProxyText;
         }
       } else {
@@ -104,7 +120,7 @@ export async function fetchWithCorsProxy(
         clearTimeout(timer);
         if (res.ok) {
           const text = await res.text();
-          if (isValidFeedPayload(text)) {
+          if (isValidFeedPayload(text, allowHtml)) {
             return text;
           }
         }
@@ -118,19 +134,21 @@ export async function fetchWithCorsProxy(
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.min(4000, timeoutMs));
+    const isGovTarget = /(?:^|\.|\/)(?:bls\.gov|federalreserve\.gov)/i.test(targetUrl);
     const res = await fetch(targetUrl, {
       cache: 'no-store',
       headers: {
         Accept: acceptHeader,
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)',
+        'User-Agent': isGovTarget
+          ? 'TradeVault-Research/1.0 (macro@tradevault.app)'
+          : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)',
       },
       signal: controller.signal,
     });
     clearTimeout(timer);
     if (res.ok) {
       const text = await res.text();
-      if (isValidFeedPayload(text)) {
+      if (isValidFeedPayload(text, allowHtml)) {
         return text;
       }
     }
@@ -554,6 +572,7 @@ export async function fetchClientYahooAsset(
   let price = 0;
   let previousClose = 0;
   let hasLivePrice = false;
+  let intradayBars: IntradayOhlcBar[] = [];
 
   try {
     const encodedTicker = encodeURIComponent(yahooTicker);
@@ -564,13 +583,24 @@ export async function fetchClientYahooAsset(
     const meta = result?.meta;
     if (meta) {
       const timestamps: any[] = result?.timestamp || [];
-      const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
+      const quote0 = result?.indicators?.quote?.[0] || {};
+      const rawCloses: any[] = quote0.close || [];
+      const rawHighs: any[] = quote0.high || [];
+      const rawLows: any[] = quote0.low || [];
       const validCloses: number[] = [];
       for (let i = 0; i < rawCloses.length; i++) {
         const c = Number(rawCloses[i]);
+        const h = Number(rawHighs[i]);
+        const l = Number(rawLows[i]);
         const ts = Number(timestamps[i]);
         if (Number.isFinite(c) && c > 0 && isWeekdayMarketTimestampSec(ts)) {
           validCloses.push(c);
+          intradayBars.push({
+            ts: Number.isFinite(ts) ? ts : 0,
+            high: Number.isFinite(h) && h > 0 ? Math.max(h, c) : c,
+            low: Number.isFinite(l) && l > 0 ? Math.min(l, c) : c,
+            close: c,
+          });
         }
       }
       const latestCandleClose = validCloses.length > 0 ? validCloses[validCloses.length - 1] : NaN;
@@ -722,6 +752,11 @@ export async function fetchClientYahooAsset(
   }
 
   const decimals = symbol === 'USOIL' ? 2 : 3;
+  const reversalMeta = computeIntradaySpikeReversalFromBars({
+    symbol,
+    currentPrice: Number(price.toFixed(decimals)),
+    bars: intradayBars,
+  });
 
   return {
     symbol,
@@ -737,6 +772,7 @@ export async function fetchClientYahooAsset(
     summaryEn,
     updatedAt: new Date().toISOString(),
     isAvailable: true,
+    ...reversalMeta,
   };
 }
 
@@ -744,8 +780,9 @@ function buildUs02yIntermarketPulse(params: {
   price: number;
   previousClose: number;
   yahooTicker?: string;
+  bars?: IntradayOhlcBar[];
 }): IntermarketAssetPulse {
-  const { price, previousClose, yahooTicker = '2YY=F' } = params;
+  const { price, previousClose, yahooTicker = '2YY=F', bars = [] } = params;
   const cleanPrice = Number(price.toFixed(3));
   const cleanPrev = Number((previousClose > 0 ? previousClose : price).toFixed(3));
   const change = Number((cleanPrice - cleanPrev).toFixed(3));
@@ -754,6 +791,11 @@ function buildUs02yIntermarketPulse(params: {
     changePercent > 0.03 ? 'UP' : changePercent < -0.03 ? 'DOWN' : 'FLAT';
   const goldCorrelationEffect: IntermarketAssetPulse['goldCorrelationEffect'] =
     direction === 'UP' ? 'BEARISH_GOLD' : direction === 'DOWN' ? 'BULLISH_GOLD' : 'NEUTRAL';
+  const reversalMeta = computeIntradaySpikeReversalFromBars({
+    symbol: 'US02Y',
+    currentPrice: cleanPrice,
+    bars,
+  });
   return {
     symbol: 'US02Y',
     yahooTicker,
@@ -778,6 +820,7 @@ function buildUs02yIntermarketPulse(params: {
         : '2Y Yield stable awaiting Fed catalysts',
     updatedAt: new Date().toISOString(),
     isAvailable: true,
+    ...reversalMeta,
   };
 }
 
@@ -816,10 +859,19 @@ export async function fetchClientUs02yPulse(): Promise<IntermarketAssetPulse> {
         ztPreviousClose: ztQuote.previousClose ?? 0,
       });
       if (derived && derived.price > 0) {
+        const derivedBars =
+          ztQuote.previousClose && ztQuote.bars.length > 0
+            ? deriveUs02yIntradayYieldBarsFromZt({
+                baseYield,
+                ztPreviousClose: ztQuote.previousClose,
+                ztBars: ztQuote.bars,
+              })
+            : [];
         return buildUs02yIntermarketPulse({
           price: derived.price,
           previousClose: derived.previousClose,
           yahooTicker: ztQuote.price ? 'ZT=F / DGS2' : 'FRED:DGS2',
+          bars: derivedBars,
         });
       }
     } catch {
@@ -832,6 +884,7 @@ export async function fetchClientUs02yPulse(): Promise<IntermarketAssetPulse> {
       price: primary2y.price!,
       previousClose: primary2y.previousClose ?? primary2y.price!,
       yahooTicker: '2YY=F',
+      bars: primary2y.bars,
     });
   }
 
@@ -864,6 +917,18 @@ function parseRssXml(
         pubDate: pubDateMatch?.[1]?.trim() || new Date().toISOString(),
         link: linkMatch?.[1]?.trim(),
         description: descMatch?.[1]?.trim(),
+      });
+    }
+  }
+  if (items.length === 0) {
+    const atomEntries = parseOfficialFeedEntries(xmlText, sourceName);
+    for (const e of atomEntries) {
+      items.push({
+        title: e.title,
+        source: e.source,
+        pubDate: e.pubDate || new Date().toISOString(),
+        link: e.link,
+        description: e.summary,
       });
     }
   }
@@ -1022,6 +1087,7 @@ async function fetchYahooQuoteNumbers(
   previousClose: number | null;
   regularMarketTimeSec: number | null;
   intradayBarCount: number;
+  bars: IntradayOhlcBar[];
 }> {
   try {
     const encodedTicker = encodeURIComponent(yahooTicker);
@@ -1032,8 +1098,29 @@ async function fetchYahooQuoteNumbers(
     const meta = result?.meta;
     if (meta) {
       const timestamps: any[] = result?.timestamp || [];
-      const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
-      const intradayBarCount = rawCloses.filter((c) => Number.isFinite(Number(c)) && Number(c) > 0).length;
+      const quote0 = result?.indicators?.quote?.[0] || {};
+      const rawCloses: any[] = quote0.close || [];
+      const rawHighs: any[] = quote0.high || [];
+      const rawLows: any[] = quote0.low || [];
+      const bars: IntradayOhlcBar[] = [];
+      let intradayBarCount = 0;
+      for (let i = 0; i < rawCloses.length; i++) {
+        const c = Number(rawCloses[i]);
+        const h = Number(rawHighs[i]);
+        const l = Number(rawLows[i]);
+        const ts = Number(timestamps[i]);
+        if (Number.isFinite(c) && c > 0) {
+          intradayBarCount += 1;
+          if (isWeekdayMarketTimestampSec(ts)) {
+            bars.push({
+              ts: Number.isFinite(ts) ? ts : 0,
+              high: Number.isFinite(h) && h > 0 ? Math.max(h, c) : c,
+              low: Number.isFinite(l) && l > 0 ? Math.min(l, c) : c,
+              close: c,
+            });
+          }
+        }
+      }
       const regPrice = Number(meta.regularMarketPrice);
       const regTimeSec = Number(meta.regularMarketTime);
       const dailyPrev = Number(meta.previousClose ?? meta.regularMarketPreviousClose);
@@ -1062,12 +1149,13 @@ async function fetchYahooQuoteNumbers(
         previousClose: Number.isFinite(prev) && prev > 0 ? prev : null,
         regularMarketTimeSec: Number.isFinite(regTimeSec) && regTimeSec > 0 ? regTimeSec : null,
         intradayBarCount,
+        bars,
       };
     }
   } catch {
     // ignore
   }
-  return { price: null, previousClose: null, regularMarketTimeSec: null, intradayBarCount: 0 };
+  return { price: null, previousClose: null, regularMarketTimeSec: null, intradayBarCount: 0, bars: [] };
 }
 
 export async function fetchClientVixPulse(): Promise<VixRiskPulse> {
@@ -1276,6 +1364,10 @@ export async function fetchLiveIntermarketPulseBundle(): Promise<{
   vix: VixRiskPulse;
   goldPositioning: GoldPositioningPulse;
   eurUsd?: ExtendedMarketAssetPulse;
+  rbobGasoline?: RbobGasolinePulse;
+  creditSpread?: CreditSpreadPulse;
+  realYieldProxy?: RealYieldProxyPulse;
+  fredMacro?: FredMacroStructuralPulse;
   fetchedAt: string;
 } | null> {
   const endpoints = getApiEndpointCandidates('/api/macro-news/intermarket-live');
@@ -1504,6 +1596,176 @@ export async function fetchClientExtendedAsset(params: {
   } catch {
     return unavailable();
   }
+}
+
+export async function fetchClientRbobGasolinePulse(): Promise<RbobGasolinePulse> {
+  try {
+    const targetUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent('RB=F')}?interval=1d&range=3mo&_t=${Date.now()}`;
+    const jsonStr = await fetchWithCorsProxy(targetUrl, 6500, 'application/json');
+    const json = JSON.parse(jsonStr);
+    const result = json?.chart?.result?.[0];
+    const meta = result?.meta;
+    const rawCloses: any[] = result?.indicators?.quote?.[0]?.close || [];
+    const dailyCloses = rawCloses.map((c) => Number(c)).filter((c) => Number.isFinite(c) && c > 0);
+    const regPrice = Number(meta?.regularMarketPrice);
+    return buildRbobGasolinePulseFromBars({
+      dailyCloses,
+      currentPrice: Number.isFinite(regPrice) && regPrice > 0 ? regPrice : null,
+    });
+  } catch {
+    return buildRbobGasolinePulseFromBars({ dailyCloses: [] });
+  }
+}
+
+let clientFredMacroCache: { fetchedAt: number; data: FredMacroStructuralPulse } | null = null;
+const CLIENT_FRED_TTL_MS = 15 * 60 * 1000;
+
+async function fetchClientFredCsvText(seriesId: string): Promise<string | undefined> {
+  try {
+    const targetUrl = `https://fred.stlouisfed.org/graph/fredgraph.csv?id=${encodeURIComponent(seriesId)}`;
+    const text = await fetchWithCorsProxy(targetUrl, 6000, 'text/csv, text/plain, */*');
+    return text && text.includes(',') ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function fetchClientFredMacroStructuralPulse(
+  forceRefresh = false
+): Promise<FredMacroStructuralPulse> {
+  if (
+    !forceRefresh &&
+    clientFredMacroCache &&
+    clientFredMacroCache.data.isAvailable &&
+    Date.now() - clientFredMacroCache.fetchedAt < CLIENT_FRED_TTL_MS
+  ) {
+    return clientFredMacroCache.data;
+  }
+
+  const [walclCsv, hyOasCsv, breakeven10yCsv, realYield10yCsv, sofrCsv] = await Promise.all([
+    fetchClientFredCsvText('WALCL'),
+    fetchClientFredCsvText('BAMLH0A0HYM2'),
+    fetchClientFredCsvText('T10YIE'),
+    fetchClientFredCsvText('DFII10'),
+    fetchClientFredCsvText('SOFR'),
+  ]);
+
+  const bundle = buildFredMacroStructuralBundle({
+    walclCsv,
+    hyOasCsv,
+    breakeven10yCsv,
+    realYield10yCsv,
+    sofrCsv,
+  });
+  if (bundle.isAvailable) {
+    clientFredMacroCache = { fetchedAt: Date.now(), data: bundle };
+  }
+  return bundle;
+}
+
+let clientOfficialDigestCache: { fetchedAt: number; data: OfficialFedBlsDigest } | null = null;
+const CLIENT_OFFICIAL_DIGEST_TTL_MS = 10 * 60 * 1000;
+
+export async function fetchClientOfficialFedBlsDigest(
+  forceRefresh = false
+): Promise<OfficialFedBlsDigest> {
+  if (
+    !forceRefresh &&
+    clientOfficialDigestCache &&
+    clientOfficialDigestCache.data.isAvailable &&
+    Date.now() - clientOfficialDigestCache.fetchedAt < CLIENT_OFFICIAL_DIGEST_TTL_MS
+  ) {
+    return clientOfficialDigestCache.data;
+  }
+
+  // Fast path: backend aggregated official feeds endpoint (zero CORS, cached server-side)
+  const endpoints = getApiEndpointCandidates('/api/macro-news/official-feeds');
+  for (const endpoint of endpoints) {
+    try {
+      const urlWithTs = `${endpoint}?_t=${Date.now()}${forceRefresh ? '&force=1' : ''}`;
+      if (isNativeAndroidOrIos() && /^https?:\/\//i.test(urlWithTs)) {
+        const raw = await nativeHttpGetText(urlWithTs, 7000, 'application/json');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.success && parsed?.digest?.isAvailable) {
+            clientOfficialDigestCache = { fetchedAt: Date.now(), data: parsed.digest };
+            return parsed.digest as OfficialFedBlsDigest;
+          }
+        }
+      } else {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7000);
+        const res = await fetch(urlWithTs, { cache: 'no-store', signal: controller.signal });
+        clearTimeout(timer);
+        if (res.ok) {
+          const parsed = await res.json();
+          if (parsed?.success && parsed?.digest?.isAvailable) {
+            clientOfficialDigestCache = { fetchedAt: Date.now(), data: parsed.digest };
+            return parsed.digest as OfficialFedBlsDigest;
+          }
+        }
+      }
+    } catch {
+      // Fallback to direct/proxy fetches below
+    }
+  }
+
+  const safeProxyText = async (u: string, accept: string) => {
+    try {
+      return await fetchWithCorsProxy(u, 6500, accept);
+    } catch {
+      return undefined;
+    }
+  };
+
+  const [monetaryXml, speechesXml, blsCpiAtomXml, blsLatestXml] = await Promise.all([
+    safeProxyText('https://www.federalreserve.gov/feeds/press_monetary.xml', 'application/rss+xml, text/xml'),
+    safeProxyText('https://www.federalreserve.gov/feeds/speeches.xml', 'application/rss+xml, text/xml'),
+    safeProxyText('https://www.bls.gov/feed/cpi.rss', 'application/atom+xml, text/xml'),
+    safeProxyText('https://www.bls.gov/feed/bls_latest.rss', 'application/rss+xml, text/xml'),
+  ]);
+
+  let fomcStatementHtml: string | undefined;
+  if (monetaryXml) {
+    const entries = parseOfficialFeedEntries(monetaryXml, 'Federal Reserve Monetary');
+    const stmtEntry = entries.find((e) => /FOMC\s+statement/i.test(e.title)) || entries[0];
+    if (stmtEntry?.link && /federalreserve\.gov\/newsevents\/pressreleases\/monetary\d+[a-z]?\.htm/i.test(stmtEntry.link)) {
+      fomcStatementHtml = await safeProxyText(stmtEntry.link, 'text/html, application/xhtml+xml');
+    }
+  }
+
+  const digest = buildOfficialFedBlsDigest({
+    monetaryXml,
+    fomcStatementHtml,
+    speechesXml,
+    blsCpiAtomXml,
+    blsLatestXml,
+  });
+  if (digest.isAvailable) {
+    clientOfficialDigestCache = { fetchedAt: Date.now(), data: digest };
+  }
+  return digest;
+}
+
+export async function fetchClientTradeNewsStructuralExtras(forceRefresh = false): Promise<{
+  rbobGasoline: RbobGasolinePulse;
+  creditSpread: CreditSpreadPulse;
+  realYieldProxy: RealYieldProxyPulse;
+  fredMacro: FredMacroStructuralPulse;
+}> {
+  const [rbobGasoline, tipEtf, iefEtf, hygEtf, fredMacro] = await Promise.all([
+    fetchClientRbobGasolinePulse(),
+    fetchClientExtendedAsset({ symbol: 'TIP', yahooTicker: 'TIP', name: 'TIPS Inflation ETF', category: 'REAL_YIELD', bullishWhenUp: true }),
+    fetchClientExtendedAsset({ symbol: 'IEF', yahooTicker: 'IEF', name: 'US 7-10Y Bond ETF', category: 'REAL_YIELD', bullishWhenUp: true }),
+    fetchClientExtendedAsset({ symbol: 'HYG', yahooTicker: 'HYG', name: 'High Yield Credit ETF', category: 'CREDIT_STRESS', bullishWhenUp: false }),
+    fetchClientFredMacroStructuralPulse(forceRefresh),
+  ]);
+  return {
+    rbobGasoline,
+    creditSpread: computeCreditSpreadPulse(hygEtf, iefEtf),
+    realYieldProxy: computeRealYieldProxyPulse(tipEtf, iefEtf),
+    fredMacro,
+  };
 }
 
 /**

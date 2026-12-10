@@ -203,6 +203,11 @@ export const IntermarketDetailSheet: React.FC<IntermarketDetailSheetProps> = ({
             <p className="text-sm text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed mt-0.5 text-editorial-justify">
               {isEn ? asset.summaryEn : asset.summaryId}
             </p>
+            {asset.intradayReversalState && asset.intradayReversalState !== 'NONE' && (
+              <p className="text-xs font-medium text-[#526071] dark:text-[#929BA9] mt-2 leading-relaxed">
+                {isEn ? asset.intradayWindowLabelEn : asset.intradayWindowLabelId}
+              </p>
+            )}
           </div>
         </div>
 
