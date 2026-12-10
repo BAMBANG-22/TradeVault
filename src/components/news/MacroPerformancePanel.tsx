@@ -62,7 +62,7 @@ export const MacroPerformancePanel: React.FC<MacroPerformancePanelProps> = ({
           <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
             {tr('KINERJA AKURASI PRA-RILIS VS ACTUAL', 'PRE-RELEASE VS ACTUAL ACCURACY')}
           </h2>
-          <p className="text-xs text-[#526071] dark:text-[#929BA9]">
+          <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
             {tr(
               'Perbandingan langsung bias Pra-Rilis terhadap hasil Actual pada data rilis sebelumnya.',
               'Direct comparison of Pre-Release bias against Actual outcomes across prior releases.'
@@ -418,12 +418,12 @@ export const MacroPerformancePanel: React.FC<MacroPerformancePanelProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-[#526071] dark:text-[#929BA9]">
-            <span>
+            <p className="text-editorial-justify leading-relaxed flex-1 min-w-[240px]">
               {tr(
                 'Win-rate dihitung dari rilis berarah tegas (BUY vs SELL); rilis Netral/Inline ditampilkan terpisah. Klik baris untuk rincian per indikator.',
                 'Win-rate measures directional calls (BUY vs SELL); Neutral/Inline prints are tracked separately. Tap a row for indicator breakdown.'
               )}
-            </span>
+            </p>
 
             {summary.items.length > 8 && (
               <button

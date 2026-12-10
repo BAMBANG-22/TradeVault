@@ -185,7 +185,7 @@ const InstitutionalEventRow: React.FC<InstitutionalEventRowProps> = ({
                 </span>
               )}
             </div>
-            <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+            <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
               {isEn ? ev.biasReasonEn : ev.biasReasonId}
             </p>
           </div>
@@ -645,7 +645,7 @@ export const PostNewsArchiveSection: React.FC<PostNewsArchiveSectionProps> = ({
       </div>
 
       {archiveSyncFeedback && (
-        <p className="text-xs text-[#526071] dark:text-[#929BA9] px-3 py-2 rounded-lg bg-[#FAFAFA] dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D]">
+        <p className="text-xs text-[#526071] dark:text-[#929BA9] px-3 py-2 rounded-lg bg-[#FAFAFA] dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] leading-relaxed text-editorial-justify">
           {archiveSyncFeedback}
         </p>
       )}

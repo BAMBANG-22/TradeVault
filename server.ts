@@ -4923,7 +4923,7 @@ app.post('/api/macro-news/analyze', async (req, res) => {
                     },
                     dynamicPivotTriggered: {
                       type: Type.BOOLEAN,
-                      description: 'True if Dynamic Pivot Rule (Aturan Pindah Haluan) flipped bias to 1-Way SELL',
+                      description: 'True if Dynamic Directional Shift flipped bias to 1-Way SELL',
                     },
                     topBreakingEvalId: {
                       type: Type.STRING,

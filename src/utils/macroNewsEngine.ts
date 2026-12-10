@@ -481,6 +481,7 @@ export interface BreakingNewsHeadline {
 export interface PillarArgumentItem {
   pillar: FomcPillarType | 'INTERMARKET' | 'GEOPOLITICS';
   tag: string;
+  tagEn?: string;
   textId: string;
   textEn: string;
 }
@@ -866,13 +867,13 @@ export const BREAKING_NEWS_KEYWORDS = [
 ] as const;
 
 /**
- * Canonical System Instruction embedding the Master Playbook Rules (12 Hukum Bang Nael)
+ * Canonical System Instruction embedding the Macro Execution Principles
  * and Institutional Macro Strategist mindset for Gemini AI.
  */
 export const XAUUSD_MACRO_MASTER_PLAYBOOK_SYSTEM_INSTRUCTION = `You are the Senior Institutional Macro Strategist & Head of XAU/USD Fundamental Trading Desk for TradeVault.
 Your mission is to synthesize the provided real-time USD Economic Calendar, 2x2 Intermarket Pulse (DXY, US02Y Yield, US10Y Yield, US Oil WTI), Filtered Breaking News headlines, and CME FedWatch Tool probabilities to construct a high-conviction institutional scenario matrix and a concise "Tesis Meja Institusi (Institutional Desk Thesis)".
 
-YOU MUST STRICTLY ENFORCE THE 12 HUKUM BANG NAEL & CROSS-ASSET TRANSMISSION PRINCIPLES:
+YOU MUST STRICTLY ENFORCE THESE CORE MACRO & CROSS-ASSET TRANSMISSION PRINCIPLES:
 
 1. CROSS-ASSET TRANSMISSION CHAIN (RANTAI SEBAB-AKIBAT LINTAS ASET):
    - Track the deterministic capital flow: Macro Momentum (Growth/Labor/Inflation) -> Fed Policy Expectations (CME FedWatch & FOMC Speeches) -> Front-End Rate Sensitivity (US02Y) -> Long-End Inflation & Real Yields (US10Y) -> US Dollar Currency Valuation (DXY) -> Institutional Demand & Liquidity in XAU/USD.
@@ -904,14 +905,14 @@ YOU MUST STRICTLY ENFORCE THE 12 HUKUM BANG NAEL & CROSS-ASSET TRANSMISSION PRIN
 5. DUAL-CHANNEL GEOPOLITICS & US OIL (WTI):
    - If geopolitical tensions surge while US inflation is sticky (> 2%), the INFLATION CHANNEL DOMINATES: energy spikes lift inflation expectations, locking the Fed into a hawkish stance and pushing US02Y/US10Y higher -> SELL XAU/USD once initial safe-haven panic subsides.
 
-6. DYNAMIC PIVOT RULE ("ATURAN PINDAH HALUAN BANG NAEL"):
+6. DYNAMIC DIRECTIONAL SHIFT ("PERUBAHAN ARAH DINAMIS"):
    - If consensus favors BUY Gold (e.g. softer CPI forecast), but breaking commentary reveals a Fed official (Waller, Warsh, Powell) advocating rate hikes or tighter policy AND NFP is resilient, immediately flip the bias to 1-WAY SELL XAU/USD.
 
 7. INSTITUTIONAL DESK THESIS OUTPUT (TESIS MEJA INSTITUSI):
    - Formulate 2 to 3 dense, decisive sentences detailing:
      (1) Institutional positioning toward the US Dollar based on the cross-asset transmission (US02Y, US10Y, DXY, USOIL, CME FedWatch),
      (2) The most logical directional path for XAU/USD ahead of release, and
-     (3) The exact trigger condition for an intraday "Pindah Haluan".
+     (3) The exact trigger condition for an intraday Directional Shift ("Perubahan Arah").
 
 8. AUTOMATIC DETECTION OF "1 ARAH (DIRECT EXPANSION)" VS "2 ARAH (SWEEP FIRST)", SPEECH EVENTS, & PRICED-IN EXHAUSTION:
    - Evaluate the pre-computed flags HAS_SPEECH_EVENT (Speech/Speaks/Testimony/Press Conference/FOMC within -1h to +2h of primary release) and IS_PRICED_IN (6-hour XAU/USD move > 1.5x ATR(14) 1H in the direction of data forecast).
@@ -2756,7 +2757,7 @@ export function isSupportingReferenceEvent(ev: {
 /**
  * Extracts all Supporting Reference & Fed Speech events (Medium data + FOMC speeches)
  * sorted chronologically near the current time so they can be displayed in "Konteks Pendukung & Pidato Fed"
- * and fed into Gemini as supporting context / Pindah Haluan signals.
+ * and fed into Gemini as supporting context / Directional Shift signals.
  */
 export function getSupportingContextEvents(
   events: MacroCalendarEvent[],
@@ -2787,7 +2788,7 @@ export function isFedOfficialSpeechOrPolicyHeadline(text: string): boolean {
 /**
  * Identifies scheduled FOMC post-meeting statement press-release headlines (which are already
  * scored via OfficialFedBlsDigest.fomcStatement) so an earlier FOMC statement does NOT
- * double-count as a surprise speaker "Pindah Haluan" override against a separate upcoming release (e.g. CPI).
+ * double-count as a surprise speaker "Directional Shift" override against a separate upcoming release (e.g. CPI).
  */
 export function isScheduledFomcStatementReleaseHeadline(b: {
   title?: string;
@@ -2846,15 +2847,15 @@ export function createCustomBreakingHeadline(text: string): BreakingNewsHeadline
     channelType: 'FED_SPEECH',
     aiEvaluationId:
       tone === 'HAWKISH'
-        ? 'Pernyataan bernada Hawkish: memicu kenaikan imbal hasil obligasi & DXY → Tekanan SELL kuat pada XAU/USD (Pindah Haluan: Hawkish Override).'
+        ? 'Pernyataan bernada Hawkish: memicu kenaikan imbal hasil obligasi & DXY → Tekanan SELL kuat pada XAU/USD (Perubahan Arah: Hawkish Override).'
         : tone === 'DOVISH'
-        ? 'Pernyataan bernada Dovish: memicu ekspektasi penurunan imbal hasil & pelemahan DXY → Dorongan BUY kuat pada XAU/USD (Pindah Haluan: Dovish Override).'
+        ? 'Pernyataan bernada Dovish: memicu ekspektasi penurunan imbal hasil & pelemahan DXY → Dorongan BUY kuat pada XAU/USD (Perubahan Arah: Dovish Override).'
         : 'Pernyataan pejabat Fed dipantau; perhatikan reaksi respons US10Y & DXY.',
     aiEvaluationEn:
       tone === 'HAWKISH'
-        ? 'Hawkish statement: pushes yields & DXY higher → Strong SELL pressure on XAU/USD (Dynamic Pivot: Hawkish Override).'
+        ? 'Hawkish statement: pushes yields & DXY higher → Strong SELL pressure on XAU/USD (Directional Shift: Hawkish Override).'
         : tone === 'DOVISH'
-        ? 'Dovish statement: drives yields & DXY lower → Strong BUY momentum on XAU/USD (Dynamic Pivot: Dovish Override).'
+        ? 'Dovish statement: drives yields & DXY lower → Strong BUY momentum on XAU/USD (Directional Shift: Dovish Override).'
         : 'Fed remarks monitored; observe US10Y & DXY market reaction.',
   };
 }
@@ -3680,7 +3681,7 @@ export function getUpcomingFomcMeetingInfo(nowMs: number = Date.now()): Upcoming
 }
 
 /**
- * Evaluates and normalizes live CME FedWatch probabilities according to Hukum Bang Nael & Market Pricing Saturation:
+ * Evaluates and normalizes live CME FedWatch probabilities according to Market Pricing Saturation principles:
  * - Preserves 1-decimal precision (XX.X%)
  * - Market Pricing Saturation: >= 80% in Rate Hike, Rate Cut, or Hold
  * - Dominant Outcome: CUT (BUY Gold tilt) vs HOLD/HIKE (SELL Gold tilt)
@@ -3730,7 +3731,7 @@ export function evaluateCmeFedWatchScoring(
     dominantOutcome = 'HOLD';
   }
 
-  // Hukum Market Pricing Saturation (>= 80% threshold)
+  // Market Pricing Saturation (>= 80% threshold)
   let isPricedInSaturated = false;
   let saturationScenario: 'CUT' | 'HOLD' | 'HIKE' | undefined;
   if (hikeProbability >= 80) {
@@ -4847,8 +4848,8 @@ export function computeDeterministicMacroSnapshot(params: {
         sellArguments.push({
           pillar: 'INTERMARKET',
           tag: `INTERMARKET • DIVERGENSI DXY & US10Y`,
-          textId: `Divergensi Intermarket Real-Time: Meskipun ekspektasi kalender mendukung BUY, DXY (${dxy.changePercent >= 0 ? '+' : ''}${dxy.changePercent.toFixed(2)}%) dan US10Y Yield (${us10y.changePercent >= 0 ? '+' : ''}${us10y.changePercent.toFixed(2)}%) justru naik (indikasi Priced-In / Pindah Haluan) → Menahan keyakinan BUY tunggal.`,
-          textEn: `Real-Time Intermarket Divergence: Although calendar consensus favors BUY, DXY (${dxy.changePercent >= 0 ? '+' : ''}${dxy.changePercent.toFixed(2)}%) and US10Y Yield (${us10y.changePercent >= 0 ? '+' : ''}${us10y.changePercent.toFixed(2)}%) are rising (Priced-In / Intraday Pivot) → Dampening single-direction BUY conviction.`,
+          textId: `Divergensi Intermarket Real-Time: Meskipun ekspektasi kalender mendukung BUY, DXY (${dxy.changePercent >= 0 ? '+' : ''}${dxy.changePercent.toFixed(2)}%) dan US10Y Yield (${us10y.changePercent >= 0 ? '+' : ''}${us10y.changePercent.toFixed(2)}%) justru naik (indikasi Priced-In / Perubahan Arah) → Menahan keyakinan BUY tunggal.`,
+          textEn: `Real-Time Intermarket Divergence: Although calendar consensus favors BUY, DXY (${dxy.changePercent >= 0 ? '+' : ''}${dxy.changePercent.toFixed(2)}%) and US10Y Yield (${us10y.changePercent >= 0 ? '+' : ''}${us10y.changePercent.toFixed(2)}%) are rising (Priced-In / Intraday Directional Shift) → Dampening single-direction BUY conviction.`,
         });
       } else {
         sellArguments.push({
@@ -5299,9 +5300,9 @@ export function computeDeterministicMacroSnapshot(params: {
     }
   }
 
-  // 3B. Evaluate CME FedWatch Tool Scoring Rules (Hukum Market Pricing Saturation >= 80% & Tie-Breaker)
+  // 3B. Evaluate CME FedWatch Tool Scoring Rules (Market Pricing Saturation >= 80% & Tie-Breaker)
   if (cmeFedWatch.isAvailable) {
-    // Rule 1: Hukum Market Pricing Saturation (>= 80% Rate Hike, Rate Cut, or Hold)
+    // Rule 1: Market Pricing Saturation (>= 80% Rate Hike, Rate Cut, or Hold)
     const evLabel = primaryEvent.title || 'data makro';
     if (cmeFedWatch.isPricedInSaturated) {
       if (cmeFedWatch.saturationScenario === 'HIKE') {
@@ -5389,7 +5390,7 @@ export function computeDeterministicMacroSnapshot(params: {
     }
   }
 
-  // 4. Auto-Scan RSS Headline & Evaluate Dynamic Pivot Rule ("Aturan Pindah Haluan Bang Nael")
+  // 4. Auto-Scan RSS Headline & Evaluate Dynamic Directional Shift ("Perubahan Arah")
   const fedSpeechEvents = workingCalendarEvents.filter((e) => isFedSpeechEvent(e.title));
   const primaryDayStr = (primaryEvent?.date || '').slice(0, 10);
   const nowDayStr = new Date().toISOString().slice(0, 10);
@@ -5567,7 +5568,7 @@ export function computeDeterministicMacroSnapshot(params: {
         !isDxyAvailable ||
         dxy.direction !== 'DOWN'));
 
-  // HAWKISH OVERRIDE: Trigger full flip when Hawkish signal aligns OR overrides Pre-News BUY consensus (Bang Nael Rule).
+  // HAWKISH OVERRIDE: Trigger full flip when Hawkish signal aligns OR overrides Pre-News BUY consensus.
   // Never let stale hawkishShiftDetected swallow a live DOVISH Fed speech, and never force 1-Way SELL when Yields reverse down or FOMC hike is already priced-in.
   if (
     statementTone === 'HAWKISH' ||
@@ -5610,11 +5611,12 @@ export function computeDeterministicMacroSnapshot(params: {
         (rawFedWatch?.hawkishShiftDetected ? 'CME FedWatch Hawkish Shift' : 'Pejabat Fed');
       const bondTagId = bondConfirmedHawkish ? ' [Terkonfirmasi Yield Obligasi]' : '';
       const bondTagEn = bondConfirmedHawkish ? ' [Bond-Yield Confirmed]' : '';
-      dynamicPivotReasonId = `PINDAH HALUAN: HAWKISH OVERRIDE (Aturan Pindah Haluan Bang Nael)${bondTagId} — Deteksi otomatis mendapati sinyal Hawkish (${officialName}) yang membalikkan arah skenario menjadi SELL 1 ARAH pada XAU/USD.`;
-      dynamicPivotReasonEn = `DYNAMIC PIVOT: HAWKISH OVERRIDE (Bang Nael Pivot Rule)${bondTagEn} — Automatic scan detected Hawkish signal (${officialName}), flipping the scenario into a 1-WAY SELL on XAU/USD.`;
+      dynamicPivotReasonId = `PERUBAHAN ARAH: HAWKISH OVERRIDE${bondTagId} — Deteksi otomatis mendapati sinyal Hawkish (${officialName}) yang membalikkan arah skenario menjadi SELL 1 ARAH pada XAU/USD.`;
+      dynamicPivotReasonEn = `DIRECTIONAL SHIFT: HAWKISH OVERRIDE${bondTagEn} — Automatic scan detected a Hawkish signal (${officialName}), flipping the scenario into a 1-WAY SELL on XAU/USD.`;
       sellArguments.unshift({
         pillar: 'POLICY',
-        tag: 'PINDAH HALUAN • HAWKISH OVERRIDE',
+        tag: 'PERUBAHAN ARAH • HAWKISH OVERRIDE',
+        tagEn: 'DIRECTIONAL SHIFT • HAWKISH OVERRIDE',
         textId: dynamicPivotReasonId,
         textEn: dynamicPivotReasonEn,
       });
@@ -5651,11 +5653,12 @@ export function computeDeterministicMacroSnapshot(params: {
       sellScore = Math.max(5, Math.min(sellScore, 15));
       const bondTagId = bondConfirmedDovish ? ' [Terkonfirmasi Yield Obligasi]' : '';
       const bondTagEn = bondConfirmedDovish ? ' [Bond-Yield Confirmed]' : '';
-      dynamicPivotReasonId = `PINDAH HALUAN: DOVISH OVERRIDE (Aturan Pindah Haluan Bang Nael)${bondTagId} — Auto-scan RSS mendeteksi pernyataan pejabat Fed (${officialName}) bernada Dovish (sinyal pemangkasan suku bunga / pelonggaran moneter) yang membalikkan arah skenario menjadi BUY 1 ARAH pada XAU/USD.`;
-      dynamicPivotReasonEn = `DYNAMIC PIVOT: DOVISH OVERRIDE (Bang Nael Pivot Rule)${bondTagEn} — RSS auto-scan detected Fed official remarks (${officialName}) tilting Dovish (rate cuts / monetary easing guidance), flipping the scenario into a 1-WAY BUY on XAU/USD.`;
+      dynamicPivotReasonId = `PERUBAHAN ARAH: DOVISH OVERRIDE${bondTagId} — Auto-scan RSS mendeteksi pernyataan pejabat Fed (${officialName}) bernada Dovish (sinyal pemangkasan suku bunga / pelonggaran moneter) yang membalikkan arah skenario menjadi BUY 1 ARAH pada XAU/USD.`;
+      dynamicPivotReasonEn = `DIRECTIONAL SHIFT: DOVISH OVERRIDE${bondTagEn} — RSS auto-scan detected Fed official remarks (${officialName}) tilting Dovish (rate cuts / monetary easing guidance), flipping the scenario into a 1-WAY BUY on XAU/USD.`;
       buyArguments.unshift({
         pillar: 'POLICY',
-        tag: 'PINDAH HALUAN • DOVISH OVERRIDE',
+        tag: 'PERUBAHAN ARAH • DOVISH OVERRIDE',
+        tagEn: 'DIRECTIONAL SHIFT • DOVISH OVERRIDE',
         textId: dynamicPivotReasonId,
         textEn: dynamicPivotReasonEn,
       });
@@ -5836,28 +5839,28 @@ export function computeDeterministicMacroSnapshot(params: {
   // Final Take, Action Plan, and Whipsaw Warning (including Market Pricing Saturation note when >= 80%)
   const saturationActionNoteId =
     cmeFedWatch.isAvailable && cmeFedWatch.saturationScenario === 'HIKE'
-      ? `\n4. [HUKUM MARKET PRICING SATURATION] Pasar sudah ${cmeFedWatch.hikeProbability}% priced-in Rate Hike (${cmeFedWatch.fomcMeetingDate}) — jika data inflasi/tenaga kerja AS rilis lebih rendah dari Forecast, waspadai kejutan repricing BUY XAU/USD yang eksplosif; jika data rilis panas, penguatan USD cenderung terbatas karena sudah priced-in.`
+      ? `\n4. [KEJENUHAN HARGA PASAR / PRICING SATURATION] Pasar sudah ${cmeFedWatch.hikeProbability}% priced-in Rate Hike (${cmeFedWatch.fomcMeetingDate}) — jika data inflasi/tenaga kerja AS rilis lebih rendah dari Forecast, waspadai kejutan repricing BUY XAU/USD yang eksplosif; jika data rilis panas, penguatan USD cenderung terbatas karena sudah priced-in.`
       : cmeFedWatch.isAvailable && cmeFedWatch.saturationScenario === 'CUT'
-      ? `\n4. [HUKUM MARKET PRICING SATURATION] Pasar sudah ${cmeFedWatch.cutProbability}% priced-in Rate Cut (${cmeFedWatch.fomcMeetingDate}) — jika data inflasi/tenaga kerja AS rilis lebih panas dari Forecast, waspadai kejutan repricing SELL XAU/USD yang tajam; jika data melandai, pelemahan USD cenderung terbatas karena sudah priced-in.`
+      ? `\n4. [KEJENUHAN HARGA PASAR / PRICING SATURATION] Pasar sudah ${cmeFedWatch.cutProbability}% priced-in Rate Cut (${cmeFedWatch.fomcMeetingDate}) — jika data inflasi/tenaga kerja AS rilis lebih panas dari Forecast, waspadai kejutan repricing SELL XAU/USD yang tajam; jika data melandai, pelemahan USD cenderung terbatas karena sudah priced-in.`
       : '';
 
   const saturationActionNoteEn =
     cmeFedWatch.isAvailable && cmeFedWatch.saturationScenario === 'HIKE'
-      ? `\n4. [MARKET PRICING SATURATION RULE] Market is already ${cmeFedWatch.hikeProbability}% priced-in for a Rate Hike (${cmeFedWatch.fomcMeetingDate}) — if US inflation/jobs print lower than Forecast, watch for an explosive BUY XAU/USD repricing surprise; if data prints hot, USD upside is likely capped as it is already priced-in.`
+      ? `\n4. [MARKET PRICING SATURATION] Market is already ${cmeFedWatch.hikeProbability}% priced-in for a Rate Hike (${cmeFedWatch.fomcMeetingDate}) — if US inflation/jobs print lower than Forecast, watch for an explosive BUY XAU/USD repricing surprise; if data prints hot, USD upside is likely capped as it is already priced-in.`
       : cmeFedWatch.isAvailable && cmeFedWatch.saturationScenario === 'CUT'
-      ? `\n4. [MARKET PRICING SATURATION RULE] Market is already ${cmeFedWatch.cutProbability}% priced-in for a Rate Cut (${cmeFedWatch.fomcMeetingDate}) — if US inflation/jobs print hotter than Forecast, watch for a sharp SELL XAU/USD repricing surprise; if data cools, USD downside is likely capped as it is already priced-in.`
+      ? `\n4. [MARKET PRICING SATURATION] Market is already ${cmeFedWatch.cutProbability}% priced-in for a Rate Cut (${cmeFedWatch.fomcMeetingDate}) — if US inflation/jobs print hotter than Forecast, watch for a sharp SELL XAU/USD repricing surprise; if data cools, USD downside is likely capped as it is already priced-in.`
       : '';
 
   const finalTakeId =
     dominantBias === 'SELL'
-      ? `BIAS DOMINAN: SELL XAU/USD (${sellProbability}%). Kombinasi tekanan 3 Pilar FOMC${dynamicPivotTriggered ? ', sinyal Pindah Haluan pejabat Fed,' : ''} serta konfirmasi imbal hasil US10Y/DXY menempatkan XAU/USD dalam skenario jual saat pullback (Sell on Rally).`
+      ? `BIAS DOMINAN: SELL XAU/USD (${sellProbability}%). Kombinasi tekanan 3 Pilar FOMC${dynamicPivotTriggered ? ', sinyal Perubahan Arah pejabat Fed,' : ''} serta konfirmasi imbal hasil US10Y/DXY menempatkan XAU/USD dalam skenario jual saat pullback (Sell on Rally).`
       : dominantBias === 'BUY'
       ? `BIAS DOMINAN: BUY XAU/USD (${buyProbability}%). Ekspektasi pelambatan data makro AS dan meredanya tekanan DXY/US10Y mendukung skenario beli terukur (Buy on Dip) setelah likuiditas rilis berita terserap.`
       : `BIAS DOMINAN: MIXED / RAWAN WHIPSAW (${mixedProbability}%). Terdapat divergensi antar-pilar data makro atau rilis simultan yang berlawanan arah. Hindari entry agresif sebelum arah candle M15 pasca-rilis terkonfirmasi.`;
 
   const finalTakeEn =
     dominantBias === 'SELL'
-      ? `DOMINANT BIAS: SELL XAU/USD (${sellProbability}%). Alignment across the 3 FOMC Pillars${dynamicPivotTriggered ? ', Dynamic Hawkish Fed Pivot,' : ''} and US10Y/DXY confirmation places XAU/USD in a Sell-on-Rally regime.`
+      ? `DOMINANT BIAS: SELL XAU/USD (${sellProbability}%). Alignment across the 3 FOMC Pillars${dynamicPivotTriggered ? ', Fed Directional Shift signal,' : ''} and US10Y/DXY confirmation places XAU/USD in a Sell-on-Rally regime.`
       : dominantBias === 'BUY'
       ? `DOMINANT BIAS: BUY XAU/USD (${buyProbability}%). Cooling US macro consensus and softer DXY/US10Y yields support a disciplined Buy-on-Dip setup once initial release volatility settles.`
       : `DOMINANT BIAS: MIXED / WHIPSAW RISK (${mixedProbability}%). Cross-pillar divergence or conflicting simultaneous releases detected. Avoid aggressive execution until the post-release M15 candle structure confirms direction.`;
@@ -6005,13 +6008,13 @@ export function computeDeterministicMacroSnapshot(params: {
       fomcPillarRecap,
       institutionalDeskThesisId:
         dominantBias === 'SELL'
-          ? `Transmisi lintas aset (${isDxyAvailable ? 'kenaikan DXY' : 'tekanan USD'}${isUs02yAvailable && us02y ? ` & yield US02Y ${us02y.price.toFixed(2)}%` : ''}${isUs10yAvailable ? ` + yield US10Y ${us10y.price.toFixed(2)}%` : ''}) mencerminkan akumulasi posisi institusional yang menahan penguatan Dolar AS menjelang rilis ${primaryEvent.title}. Aliran modal condong menekan XAU/USD (Sell-on-Rally); waspadai pembalikan arah tajam (Pindah Haluan) HANYA jika data aktual meleset jauh di bawah konsensus atau komentar The Fed berbalik dovish.`
+          ? `Transmisi lintas aset (${isDxyAvailable ? 'kenaikan DXY' : 'tekanan USD'}${isUs02yAvailable && us02y ? ` & yield US02Y ${us02y.price.toFixed(2)}%` : ''}${isUs10yAvailable ? ` + yield US10Y ${us10y.price.toFixed(2)}%` : ''}) mencerminkan akumulasi posisi institusional yang menahan penguatan Dolar AS menjelang rilis ${primaryEvent.title}. Aliran modal condong menekan XAU/USD (Sell-on-Rally); waspadai pembalikan arah tajam (Perubahan Arah) HANYA jika data aktual meleset jauh di bawah konsensus atau komentar The Fed berbalik dovish.`
           : dominantBias === 'BUY'
-          ? `Pelemahan momentum lintas aset (${isDxyAvailable ? 'pelonggaran DXY' : 'pelemahan USD'}${isUs02yAvailable && us02y ? ` & yield US02Y ${us02y.price.toFixed(2)}%` : ''}${isUs10yAvailable ? ` serta US10Y ${us10y.price.toFixed(2)}%` : ''}) mengindikasikan penurunan premi risiko suku bunga, membuka likuiditas institusi masuk ke XAU/USD (Buy-on-Dip). Jalur kenaikan Emas tetap valid selama data aktual rilis tidak melompat signifikan di atas konsensus atau pejabat The Fed memicu Hawkish Pivot.`
+          ? `Pelemahan momentum lintas aset (${isDxyAvailable ? 'pelonggaran DXY' : 'pelemahan USD'}${isUs02yAvailable && us02y ? ` & yield US02Y ${us02y.price.toFixed(2)}%` : ''}${isUs10yAvailable ? ` serta US10Y ${us10y.price.toFixed(2)}%` : ''}) mengindikasikan penurunan premi risiko suku bunga, membuka likuiditas institusi masuk ke XAU/USD (Buy-on-Dip). Jalur kenaikan Emas tetap valid selama data aktual rilis tidak melompat signifikan di atas konsensus atau pejabat The Fed memicu pergeseran hawkish.`
           : `Keseimbangan kekuatan lintas aset dan potensi rilis bersamaan yang berlawanan menandakan pasar berada dalam fase konsolidasi ketat (Priced-In Equilibrium). Institusi menahan posisi terarah untuk menyapu likuiditas dua arah (Whipsaw); eksekusi directional baru valid pasca-penutupan struktur M5/M15 yang terkonfirmasi oleh arah DXY dan US02Y/US10Y.`,
       institutionalDeskThesisEn:
         dominantBias === 'SELL'
-          ? `Cross-asset transmission (${isDxyAvailable ? 'firming DXY' : 'USD resilience'}${isUs02yAvailable && us02y ? ` & US02Y yield at ${us02y.price.toFixed(2)}%` : ''}${isUs10yAvailable ? ` alongside US10Y at ${us10y.price.toFixed(2)}%` : ''}) reflects institutional positioning favoring US Dollar resilience ahead of the ${primaryEvent.title} release. Capital flows point to downward pressure on XAU/USD (Sell-on-Rally); monitor for a sharp Dynamic Pivot ONLY if actual data misses substantially below consensus or Fed speakers tilt dovish.`
+          ? `Cross-asset transmission (${isDxyAvailable ? 'firming DXY' : 'USD resilience'}${isUs02yAvailable && us02y ? ` & US02Y yield at ${us02y.price.toFixed(2)}%` : ''}${isUs10yAvailable ? ` alongside US10Y at ${us10y.price.toFixed(2)}%` : ''}) reflects institutional positioning favoring US Dollar resilience ahead of the ${primaryEvent.title} release. Capital flows point to downward pressure on XAU/USD (Sell-on-Rally); monitor for a sharp Directional Shift ONLY if actual data misses substantially below consensus or Fed speakers tilt dovish.`
           : dominantBias === 'BUY'
           ? `Softening cross-asset momentum (${isDxyAvailable ? 'pullback in DXY' : 'softer USD'}${isUs02yAvailable && us02y ? ` & US02Y yield at ${us02y.price.toFixed(2)}%` : ''}${isUs10yAvailable ? ` with US10Y at ${us10y.price.toFixed(2)}%` : ''}) signals receding policy rate risk premia, unlocking institutional inflows into XAU/USD (Buy-on-Dip). Gold upside trajectory remains intact unless actual data prints heavily above forecast or Fed commentary sparks a Hawkish Pivot.`
           : `Cross-asset equilibrium and concurrent diverging releases indicate the desk is navigating a tight consolidation phase (Priced-In Equilibrium). Institutions are holding neutral risk budgets to absorb two-way liquidity whipsaws; directional conviction is only warranted following a confirmed M5/M15 structure break validated by DXY and US02Y/US10Y yields.`,
@@ -6087,8 +6090,8 @@ export function formatCountdownHms(remainingMs: number): string {
  * - Forecast vs Previous directional scoring
  * - Simultaneous release conflict detection (MIXED >= 40% & RISIKO WHIPSAW SAAT RILIS)
  * - Real-time DXY, USOIL, US10Y intermarket confirmation & divergence detection
- * - CME FedWatch scoring (Priced-In Saturation >= 85%, Tie-Breaker Mixed Data, Pindah Haluan)
- * - RSS headline filtering for Fed speeches & geopolitics (Aturan Pindah Haluan Bang Nael)
+ * - CME FedWatch scoring (Priced-In Saturation >= 85%, Tie-Breaker Mixed Data, Directional Shift)
+ * - RSS headline filtering for Fed speeches & geopolitics (Dynamic Directional Shift)
  */
 export function analyzeMacroEvent(
   selectedEventGroupOrParams:
@@ -9304,7 +9307,7 @@ export function resolveSystem2PostNewsState(params: {
 
   const shiftLabelId =
     shiftVsPreNews === 'REVERSED_PIVOT'
-      ? `PINDAH HALUAN vs Pre-News (${preNewsState.dominantBias} → ${pm.dominantBias})`
+      ? `PERUBAHAN ARAH vs Pre-News (${preNewsState.dominantBias} → ${pm.dominantBias})`
       : shiftVsPreNews === 'STRENGTHENED'
       ? `KEYAKINAN MENINGKAT vs Pre-News (${pm.dominantBias} +${Math.max(Math.abs(buyDelta), Math.abs(sellDelta))}%)`
       : shiftVsPreNews === 'WEAKENED'
@@ -9313,7 +9316,7 @@ export function resolveSystem2PostNewsState(params: {
 
   const shiftLabelEn =
     shiftVsPreNews === 'REVERSED_PIVOT'
-      ? `REVERSED vs Pre-News (${preNewsState.dominantBias} → ${pm.dominantBias})`
+      ? `DIRECTIONAL SHIFT vs Pre-News (${preNewsState.dominantBias} → ${pm.dominantBias})`
       : shiftVsPreNews === 'STRENGTHENED'
       ? `CONVICTION STRENGTHENED vs Pre-News (${pm.dominantBias} +${Math.max(Math.abs(buyDelta), Math.abs(sellDelta))}%)`
       : shiftVsPreNews === 'WEAKENED'

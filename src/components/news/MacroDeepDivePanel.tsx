@@ -162,16 +162,16 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
         {activeSubTab === 'EXECUTION' && (
           <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D]">
             {conciseExecutionPoints.slice(0, 3).map((pt, idx) => (
-              <div key={idx} className="py-3.5 first:pt-0 last:pb-0 space-y-1">
+              <div key={idx} className="py-3.5 first:pt-0 last:pb-0 space-y-1.5">
                 <span className="text-xs font-semibold flex items-center gap-1.5 text-[#526071] dark:text-[#929BA9]">
                   {pt.tone === 'warning' && (
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#D97706] dark:text-[#F59E0B]" />
                   )}
-                  <span className={pt.tone === 'warning' ? 'text-[#B45309] dark:text-[#F59E0B]' : ''}>
+                  <span className={pt.tone === 'warning' ? 'text-[#B45309] dark:text-[#F59E0B]' : 'text-[#0F172A] dark:text-[#F2F4F7]'}>
                     {pt.title}
                   </span>
                 </span>
-                <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
                   {pt.body}
                 </p>
               </div>
@@ -183,11 +183,11 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
           <div className="space-y-4">
             <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D]">
               {conciseThesisPoints.slice(0, 3).map((pt, idx) => (
-                <div key={idx} className="py-3.5 first:pt-0 last:pb-0 space-y-1">
-                  <span className="text-xs font-semibold text-[#526071] dark:text-[#929BA9] block">
+                <div key={idx} className="py-3.5 first:pt-0 last:pb-0 space-y-1.5">
+                  <span className="text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] block">
                     {pt.title}
                   </span>
-                  <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                  <p className="text-xs sm:text-[13px] text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                     {pt.body}
                   </p>
                 </div>
@@ -212,7 +212,7 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
                 </div>
 
                 {isPreReleaseUnrecorded ? (
-                  <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                  <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                     {tr(
                       'Detail Alur Pra-Rilis tidak terekam karena aplikasi dibuka setelah waktu rilis lewat. Pilih news mendatang untuk pemantauan real-time.',
                       'Pre-News Flow details were not captured because the app opened after release time. Select an upcoming release for real-time tracking.'
@@ -224,7 +224,7 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
                       <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7] block">
                         {tr('Margin Konsensus', 'Consensus Margin')} · {displayedPreNewsFlow.consensusTightness}
                       </span>
-                      <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                      <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                         {isEn ? displayedPreNewsFlow.consensusNoteEn : displayedPreNewsFlow.consensusNoteId}
                       </p>
                     </div>
@@ -234,7 +234,7 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
                         {tr('Rantai Indikator Pendahulu', 'Leading Indicator Chain')} ·{' '}
                         {displayedPreNewsFlow.leadingChain.direction}
                       </span>
-                      <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                      <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                         {isEn
                           ? displayedPreNewsFlow.leadingChain.summaryEn
                           : displayedPreNewsFlow.leadingChain.summaryId}
@@ -249,7 +249,7 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
                             ? displayedPreNewsFlow.marketSentiment.labelEn
                             : displayedPreNewsFlow.marketSentiment.labelId}
                         </span>
-                        <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                        <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                           {displayedPreNewsFlow.riskRegime
                             ? isEn
                               ? displayedPreNewsFlow.riskRegime.regimeLabelEn
@@ -291,7 +291,7 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
                           <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7] block">
                             {tr('Forensik Struktur Inflasi', 'Inflation Forensics')}
                           </span>
-                          <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                          <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                             {isEn
                               ? displayedPreNewsFlow.inflationForensics.summaryEn
                               : displayedPreNewsFlow.inflationForensics.summaryId}
@@ -339,7 +339,7 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
                           ? ` (${officialMacroDigest.fomcStatement.voteSummary})`
                           : ''}
                       </span>
-                      <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                      <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                         {isEn
                           ? officialMacroDigest.fomcStatement.summaryEn
                           : officialMacroDigest.fomcStatement.summaryId}
@@ -355,7 +355,7 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
                           ? tr(' · Disinflasi Suplai', ' · Supply Disinflation')
                           : ''}
                       </span>
-                      <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                      <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                         {isEn
                           ? officialMacroDigest.blsLatestHighlights.noteEn
                           : officialMacroDigest.blsLatestHighlights.noteId}
@@ -432,7 +432,7 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
         {activeSubTab === 'SPIKE_MAP' && (
           <div data-testid="macro-manipulation-map-box" className="space-y-4">
             {isPreReleaseUnrecorded ? (
-              <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed">
+              <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                 {tr(
                   'Peta manipulasi sebelum rilis tidak terekam untuk event lampau ini. Pilih rilis mendatang untuk memantau zona sapuan BSL/SSL secara live.',
                   'Pre-release manipulation map was not recorded for this past event. Select an upcoming release for live BSL/SSL sweep zones.'
@@ -463,18 +463,23 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
                     {tr('Deteksi Pra-Rilis & Pemicu Spike', 'Pre-Release Detection & Spike Triggers')}
                   </span>
                   {(dualHorizon.spikeTriggerReasonsId?.length ?? 0) > 0 ? (
-                    <ul className="space-y-1 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                    <ul className="space-y-1.5 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
                       {(isEn ? dualHorizon.spikeTriggerReasonsEn : dualHorizon.spikeTriggerReasonsId)?.map(
                         (reason, idx) => (
                           <li key={idx} className="flex items-start gap-2">
-                            <span className="text-[#526071] dark:text-[#929BA9] shrink-0">—</span>
-                            <span>{reason}</span>
+                            <span
+                              className="font-mono-numbers tabular-nums text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] shrink-0 pt-0.5"
+                              aria-hidden="true"
+                            >
+                              {idx + 1}.
+                            </span>
+                            <span className="flex-1 text-editorial-justify">{reason}</span>
                           </li>
                         )
                       )}
                     </ul>
                   ) : (
-                    <p className="text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                    <p className="text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
                       {isEn ? dualHorizon.movementSummaryEn : dualHorizon.movementSummaryId}
                     </p>
                   )}
@@ -483,27 +488,27 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
                 {/* 2-Phase Manipulation Scenario */}
                 <div
                   data-testid="macro-manipulation-two-phases"
-                  className="pt-3 border-t border-[#E4E4E7] dark:border-[#20252D] grid grid-cols-1 md:grid-cols-2 gap-4 text-xs leading-relaxed"
+                  className="pt-3 border-t border-[#E4E4E7] dark:border-[#20252D] grid grid-cols-1 md:grid-cols-2 gap-3 text-xs leading-relaxed"
                 >
-                  <div className="space-y-1">
+                  <div className="rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] p-3 space-y-1">
                     <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7] block">
                       {tr('Fase 1 (Menit 0–5 Rilis)', 'Phase 1 (Min 0–5 Release)')}
                     </span>
-                    <p className="text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums">
+                    <p className="text-[#526071] dark:text-[#929BA9] text-editorial-justify">
                       {isEn ? dualHorizon.phase1Minute0to5En : dualHorizon.phase1Minute0to5Id}
                     </p>
                   </div>
-                  <div className="space-y-1">
+                  <div className="rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] p-3 space-y-1">
                     <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7] block">
                       {tr('Fase 2 (Menit 15+ / Lanjutan)', 'Phase 2 (Min 15+ / Continuation)')}
                     </span>
-                    <p className="text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums">
+                    <p className="text-[#526071] dark:text-[#929BA9] text-editorial-justify">
                       {isEn ? dualHorizon.phase2Minute15PlusEn : dualHorizon.phase2Minute15PlusId}
                     </p>
                   </div>
                   {dualHorizon.movementType === 'TWO_WAY_SWEEP_FIRST' &&
                     dualHorizon.sessionPrimaryBias !== 'MIXED' && (
-                      <p className="md:col-span-2 text-xs font-medium text-[#B45309] dark:text-[#F59E0B]">
+                      <p className="md:col-span-2 text-xs font-medium text-[#B45309] dark:text-[#F59E0B] leading-relaxed text-editorial-justify">
                         {tr(
                           `Aturan Eksekusi: Potensi sapuan awal bukan sinyal entry lawan arah di detik ke-0 — tetap fokus cari ${dualHorizon.sessionPrimaryBias} searah Bias Utama.`,
                           `Execution Rule: An initial sweep is not a 0-second counter-trend entry signal — stay focused strictly on ${dualHorizon.sessionPrimaryBias} with Main Bias.`
@@ -637,7 +642,7 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
                 {/* AMD Context & Integration Audit */}
                 <div className="pt-3 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-2 text-xs">
                   {hasConfluenceCandles && amdHeadlineId ? (
-                    <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                    <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                       <strong className="text-[#0F172A] dark:text-[#F2F4F7] font-semibold">
                         {sessionLabelForAmd ? `${sessionLabelForAmd} · ` : ''}
                         {amdHeadlineId}
@@ -798,7 +803,7 @@ export const MacroDeepDivePanel: React.FC<MacroDeepDivePanelProps> = ({
                 </div>
               </>
             ) : (
-              <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed">
+              <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                 {biasHistory.length === 1
                   ? tr(
                       'Titik histori bias pertama sudah tercatat. Grafik tren pergeseran probabilitas akan muncul otomatis setelah pembaruan snapshot berikutnya.',

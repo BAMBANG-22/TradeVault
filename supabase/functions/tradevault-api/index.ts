@@ -29,7 +29,7 @@ function isMarketDayUtc(date = new Date()): boolean {
 const XAUUSD_MACRO_MASTER_PLAYBOOK_SYSTEM_INSTRUCTION = `You are the Senior Institutional Macro Strategist & Head of XAU/USD Fundamental Trading Desk for TradeVault.
 Your mission is to synthesize the provided real-time USD Economic Calendar, 2x2 Intermarket Pulse (DXY, US02Y Yield, US10Y Yield, US Oil WTI), Filtered Breaking News headlines, and CME FedWatch Tool probabilities to construct a high-conviction institutional scenario matrix and a concise "Tesis Meja Institusi (Institutional Desk Thesis)".
 
-YOU MUST STRICTLY ENFORCE THE 12 HUKUM BANG NAEL & CROSS-ASSET TRANSMISSION PRINCIPLES:
+YOU MUST STRICTLY ENFORCE THESE CORE MACRO & CROSS-ASSET TRANSMISSION PRINCIPLES:
 
 1. CROSS-ASSET TRANSMISSION CHAIN (RANTAI SEBAB-AKIBAT LINTAS ASET):
    - Track the deterministic capital flow: Macro Momentum (Growth/Labor/Inflation) -> Fed Policy Expectations (CME FedWatch & FOMC Speeches) -> Front-End Rate Sensitivity (US02Y) -> Long-End Inflation & Real Yields (US10Y) -> US Dollar Currency Valuation (DXY) -> Institutional Demand & Liquidity in XAU/USD.
@@ -61,14 +61,14 @@ YOU MUST STRICTLY ENFORCE THE 12 HUKUM BANG NAEL & CROSS-ASSET TRANSMISSION PRIN
 5. DUAL-CHANNEL GEOPOLITICS & US OIL (WTI):
    - If geopolitical tensions surge while US inflation is sticky (> 2%), the INFLATION CHANNEL DOMINATES: energy spikes lift inflation expectations, locking the Fed into a hawkish stance and pushing US02Y/US10Y higher -> SELL XAU/USD once initial safe-haven panic subsides.
 
-6. DYNAMIC PIVOT RULE ("ATURAN PINDAH HALUAN BANG NAEL"):
+6. DYNAMIC DIRECTIONAL SHIFT ("PERUBAHAN ARAH DINAMIS"):
    - If consensus favors BUY Gold (e.g. softer CPI forecast), but breaking commentary reveals a Fed official (Waller, Warsh, Powell) advocating rate hikes or tighter policy AND NFP is resilient, immediately flip the bias to 1-WAY SELL XAU/USD.
 
 7. INSTITUTIONAL DESK THESIS OUTPUT (TESIS MEJA INSTITUSI):
    - Formulate 2 to 3 dense, decisive sentences detailing:
      (1) Institutional positioning toward the US Dollar based on the cross-asset transmission (US02Y, US10Y, DXY, USOIL, CME FedWatch),
      (2) The most logical directional path for XAU/USD ahead of release, and
-     (3) The exact trigger condition for an intraday "Pindah Haluan".
+     (3) The exact trigger condition for an intraday Directional Shift ("Perubahan Arah").
 
 8. AUTOMATIC DETECTION OF "1 ARAH (DIRECT EXPANSION)" VS "2 ARAH (SWEEP FIRST)", SPEECH EVENTS, & PRICED-IN EXHAUSTION:
    - Evaluate the pre-computed flags HAS_SPEECH_EVENT (Speech/Speaks/Testimony/Press Conference/FOMC within -1h to +2h of primary release) and IS_PRICED_IN (6-hour XAU/USD move > 1.5x ATR(14) 1H in the direction of data forecast).
@@ -3182,13 +3182,13 @@ CRITICAL RULES:
 }
 
 // ============================================================================
-// MULTI-AGENT OFFICE & SINGLE-PASS AI DESK ORCHESTRATOR
+// MULTI-AGENT OFFICE & DOMAIN-AWARE AI DESK ORCHESTRATOR
 // - Trade News & Fundamental Gold: Specialist Staff Draft (Groq/OpenRouter) -> Boss Gemini ACC
-// - Tanya AI Chat: Single-Pass Smart Assistant Brain with 18.5s global deadline & fast circuit-breaker
+// - Tanya AI Chat: Domain-Aware Smart Assistant Brain with reserved failover budget & native multi-turn
 // ============================================================================
 
-const AGENT_GEMINI_FAST_CHAT_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
-const AGENT_GEMINI_DEEP_CHAT_MODELS = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+const AGENT_GEMINI_FAST_CHAT_MODELS = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+const AGENT_GEMINI_DEEP_CHAT_MODELS = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
 const AGENT_GROQ_MODELS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
 const AGENT_OPENROUTER_FREE_MODELS = [
   'google/gemma-4-31b-it:free',
@@ -3246,13 +3246,17 @@ function sanitizeEdgeAgentError(err: unknown): string {
     .slice(0, 180);
 }
 
-function parseEdgeJsonLoose(rawText: string): Record<string, any> | null {
-  if (!rawText || typeof rawText !== 'string') return null;
-  const cleaned = rawText
+function edgeStripThinkAndFence(rawText: string): string {
+  return String(rawText || '')
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
+}
+
+function parseEdgeJsonLoose(rawText: string): Record<string, any> | null {
+  if (!rawText || typeof rawText !== 'string') return null;
+  const cleaned = edgeStripThinkAndFence(rawText);
   try {
     const parsed = JSON.parse(cleaned);
     if (parsed && typeof parsed === 'object') return parsed;
@@ -3271,9 +3275,86 @@ function parseEdgeJsonLoose(rawText: string): Record<string, any> | null {
   return null;
 }
 
+function edgeExtractUsablePlainTextFallback(
+  rawText: string,
+  defaultIntent = 'FULL_OFFICE'
+): Record<string, any> | null {
+  const cleaned = edgeStripThinkAndFence(rawText);
+  if (!cleaned || cleaned.length < 8) return null;
+  if (cleaned.startsWith('{') && !cleaned.endsWith('}')) {
+    const replyMatch = cleaned.match(/"reply"\s*:\s*"([\s\S]+?)(?:"\s*,|"\s*$)/);
+    if (replyMatch?.[1]) {
+      const recovered = replyMatch[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim();
+      if (recovered.length >= 6) {
+        return { intent: defaultIntent, reply: recovered };
+      }
+    }
+    return null;
+  }
+  return { intent: defaultIntent, reply: cleaned };
+}
+
 function getEdgeRemainingBudgetMs(deadlineMs: number | undefined, capMs: number): number {
   if (!deadlineMs) return capMs;
   return Math.min(capMs, Math.max(0, deadlineMs - Date.now()));
+}
+
+function edgeBuildGeminiMultiTurnContents(
+  history: Array<{ role: string; content: string }> | undefined,
+  latestUserPrompt: string
+): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+  const turns: Array<{ role: 'user' | 'model'; text: string }> = [];
+  if (Array.isArray(history) && history.length > 0) {
+    for (const item of history.slice(-8)) {
+      const text = String(item?.content || '').trim();
+      if (!text) continue;
+      const role: 'user' | 'model' = item.role === 'assistant' ? 'model' : 'user';
+      if (turns.length === 0 && role === 'model') continue;
+      const prev = turns[turns.length - 1];
+      if (prev && prev.role === role) {
+        prev.text = `${prev.text}\n\n${text}`;
+      } else {
+        turns.push({ role, text });
+      }
+    }
+  }
+  const last = turns[turns.length - 1];
+  if (last && last.role === 'user') {
+    last.text = `${last.text}\n\n---\n${latestUserPrompt}`;
+  } else {
+    turns.push({ role: 'user', text: latestUserPrompt });
+  }
+  return turns.map((t) => ({ role: t.role, parts: [{ text: t.text }] }));
+}
+
+function edgeBuildOpenAiMessages(
+  systemInstruction: string,
+  history: Array<{ role: string; content: string }> | undefined,
+  latestUserPrompt: string
+): Array<{ role: 'system' | 'user' | 'assistant'; content: string }> {
+  const msgs: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+    { role: 'system', content: systemInstruction },
+  ];
+  if (Array.isArray(history) && history.length > 0) {
+    for (const item of history.slice(-8)) {
+      const text = String(item?.content || '').trim();
+      if (!text) continue;
+      const role: 'user' | 'assistant' = item.role === 'assistant' ? 'assistant' : 'user';
+      const prev = msgs[msgs.length - 1];
+      if (prev && prev.role === role) {
+        prev.content = `${prev.content}\n\n${text}`;
+      } else {
+        msgs.push({ role, content: text });
+      }
+    }
+  }
+  const last = msgs[msgs.length - 1];
+  if (last && last.role === 'user') {
+    last.content = `${last.content}\n\n---\n${latestUserPrompt}`;
+  } else {
+    msgs.push({ role: 'user', content: latestUserPrompt });
+  }
+  return msgs;
 }
 
 async function edgeCallGeminiAgent(params: {
@@ -3281,23 +3362,47 @@ async function edgeCallGeminiAgent(params: {
   models: string[];
   systemInstruction: string;
   userPrompt: string;
+  history?: Array<{ role: string; content: string }>;
   expectJson: boolean;
+  allowPlainTextFallback?: boolean;
+  defaultIntent?: string;
   timeoutMs: number;
   temperature?: number;
   deadlineMs?: number;
+  providerBudgetCapMs?: number;
+  maxAttempts?: number;
 }) {
   if (params.keys.length === 0) throw new Error('Gemini API key not configured');
   let lastErr: unknown = new Error('Gemini call failed');
   const deadKeys = new Set<string>();
+  const providerDeadlineMs = Math.min(
+    params.deadlineMs ?? Date.now() + params.timeoutMs,
+    Date.now() + (params.providerBudgetCapMs ?? params.timeoutMs)
+  );
+  const maxAttempts = params.maxAttempts ?? 4;
+  let attemptCount = 0;
+
+  const contents =
+    params.history && params.history.length > 0
+      ? edgeBuildGeminiMultiTurnContents(params.history, params.userPrompt)
+      : params.userPrompt;
+
   for (const model of params.models) {
-    const modelCapMs =
-      model === 'gemini-3.1-flash-lite' ? Math.min(params.timeoutMs, 6_800) : Math.min(params.timeoutMs, 9_000);
+    const isHydrogen = model === 'gemini-4-hydrogen';
+    const isFlashLite = model === 'gemini-3.5-flash-lite';
+    const modelCapMs = isFlashLite ? Math.min(params.timeoutMs, 4_600) : Math.min(params.timeoutMs, 6_200);
+    let modelUnavailable = false;
+
     for (const apiKey of params.keys) {
-      if (deadKeys.has(apiKey)) continue;
-      const budgetMs = getEdgeRemainingBudgetMs(params.deadlineMs, modelCapMs);
-      if (budgetMs < 1500) {
-        throw new Error(sanitizeEdgeAgentError(lastErr || new Error('Request deadline reached')));
+      if (deadKeys.has(apiKey) || modelUnavailable) continue;
+      if (attemptCount >= maxAttempts) {
+        throw new Error(sanitizeEdgeAgentError(lastErr || new Error('Gemini attempt budget reached')));
       }
+      const budgetMs = getEdgeRemainingBudgetMs(providerDeadlineMs, modelCapMs);
+      if (budgetMs < 1500) {
+        throw new Error(sanitizeEdgeAgentError(lastErr || new Error('Gemini provider budget reached')));
+      }
+      attemptCount += 1;
       const start = Date.now();
       const ai = new GoogleGenAI({
         apiKey,
@@ -3306,21 +3411,34 @@ async function edgeCallGeminiAgent(params: {
           retryOptions: { attempts: 1 },
         },
       });
+
+      const config: Record<string, any> = {
+        systemInstruction: params.systemInstruction,
+        maxOutputTokens: 1400,
+      };
+      if (isHydrogen) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      } else {
+        if (typeof params.temperature === 'number') {
+          config.temperature = params.temperature;
+        }
+        if (isFlashLite) {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+        }
+      }
+      if (params.expectJson) {
+        config.responseMimeType = 'application/json';
+      }
+
       try {
         const response = await withTimeoutAbort(
           (abortSignal) =>
             ai.models.generateContent({
               model,
-              contents: params.userPrompt,
+              contents,
               config: {
+                ...config,
                 abortSignal,
-                systemInstruction: params.systemInstruction,
-                maxOutputTokens: 1400,
-                ...(typeof params.temperature === 'number' ? { temperature: params.temperature } : {}),
-                ...(model === 'gemini-4-hydrogen'
-                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                  : {}),
-                ...(params.expectJson ? { responseMimeType: 'application/json' } : {}),
               },
             }),
           budgetMs,
@@ -3328,7 +3446,12 @@ async function edgeCallGeminiAgent(params: {
         );
         const text = (response?.text || '').trim();
         if (text) {
-          const json = params.expectJson ? parseEdgeJsonLoose(text) : null;
+          const json = params.expectJson
+            ? parseEdgeJsonLoose(text) ||
+              (params.allowPlainTextFallback
+                ? edgeExtractUsablePlainTextFallback(text, params.defaultIntent)
+                : null)
+            : null;
           if (!params.expectJson || json) {
             return { provider: 'gemini', model, text, json, latencyMs: Date.now() - start };
           }
@@ -3339,6 +3462,10 @@ async function edgeCallGeminiAgent(params: {
       } catch (err) {
         lastErr = err;
         const msg = sanitizeEdgeAgentError(err);
+        if (/\b(404|NOT_FOUND)\b|is not found|does not exist/i.test(msg)) {
+          modelUnavailable = true;
+          break;
+        }
         if (/\b(401|403|429|API_KEY_INVALID|RESOURCE_EXHAUSTED)\b/i.test(msg)) {
           deadKeys.add(apiKey);
           continue;
@@ -3356,7 +3483,10 @@ async function edgeCallOpenAiCompatibleAgent(params: {
   models: string[];
   systemInstruction: string;
   userPrompt: string;
+  history?: Array<{ role: string; content: string }>;
   expectJson: boolean;
+  allowPlainTextFallback?: boolean;
+  defaultIntent?: string;
   timeoutMs: number;
   temperature?: number;
   deadlineMs?: number;
@@ -3364,6 +3494,8 @@ async function edgeCallOpenAiCompatibleAgent(params: {
   if (params.keys.length === 0) throw new Error(`${params.provider} API key not configured`);
   let lastErr: unknown = new Error(`${params.provider} call failed`);
   let cooldownCandidateReason: string | null = null;
+  const messages = edgeBuildOpenAiMessages(params.systemInstruction, params.history, params.userPrompt);
+
   for (const apiKey of params.keys) {
     let keyFatal = false;
     for (const model of params.models) {
@@ -3384,10 +3516,7 @@ async function edgeCallOpenAiCompatibleAgent(params: {
         }
         const body: Record<string, unknown> = {
           model,
-          messages: [
-            { role: 'system', content: params.systemInstruction },
-            { role: 'user', content: params.userPrompt },
-          ],
+          messages,
           temperature: params.temperature ?? (params.expectJson ? 0.35 : 0.7),
           max_tokens: 1300,
         };
@@ -3402,7 +3531,6 @@ async function edgeCallOpenAiCompatibleAgent(params: {
         if (!res.ok) {
           const txt = await res.text().catch(() => '');
           lastErr = new Error(`HTTP ${res.status}: ${txt.slice(0, 120)}`);
-          // Fast circuit-breaker: 401/402/403 are key/account-level failures; 404/429 can succeed on sibling models
           if (res.status === 401 || res.status === 402 || res.status === 403) {
             keyFatal = true;
             markEdgeProviderCooldown(params.provider, `HTTP ${res.status}`);
@@ -3417,7 +3545,12 @@ async function edgeCallOpenAiCompatibleAgent(params: {
           lastErr = new Error(`${params.provider}(${model}) empty content`);
           continue;
         }
-        const json = params.expectJson ? parseEdgeJsonLoose(text) : null;
+        const json = params.expectJson
+          ? parseEdgeJsonLoose(text) ||
+            (params.allowPlainTextFallback
+              ? edgeExtractUsablePlainTextFallback(text, params.defaultIntent)
+              : null)
+          : null;
         if (!params.expectJson || json) {
           return { provider: params.provider, model, text, json, latencyMs: Date.now() - start };
         }
@@ -3443,13 +3576,21 @@ async function edgeRunAgentCascade(params: {
   isBoss?: boolean;
   systemInstruction: string;
   userPrompt: string;
+  history?: Array<{ role: string; content: string }>;
   expectJson: boolean;
+  allowPlainTextFallback?: boolean;
+  defaultIntent?: string;
   timeoutMs: number;
   temperature?: number;
   deadlineMs?: number;
+  geminiBudgetCapMs?: number;
+  geminiMaxAttempts?: number;
 }) {
   const errors: string[] = [];
   const useDeepGemini = params.preferDeepGemini ?? Boolean(params.isBoss);
+  const hasExternalBackup =
+    (params.keys.groqKeys.length > 0 && !isEdgeProviderOnCooldown('groq')) ||
+    (params.keys.openRouterKeys.length > 0 && !isEdgeProviderOnCooldown('openrouter'));
 
   for (const prov of params.order) {
     if (params.deadlineMs && params.deadlineMs - Date.now() < 1500) {
@@ -3472,8 +3613,11 @@ async function edgeRunAgentCascade(params: {
           models: AGENT_GROQ_MODELS,
           systemInstruction: params.systemInstruction,
           userPrompt: params.userPrompt,
+          history: params.history,
           expectJson: params.expectJson,
-          timeoutMs: Math.min(params.timeoutMs, 4_500),
+          allowPlainTextFallback: params.allowPlainTextFallback,
+          defaultIntent: params.defaultIntent,
+          timeoutMs: Math.min(params.timeoutMs, 5_000),
           temperature: params.temperature,
           deadlineMs: params.deadlineMs,
         });
@@ -3487,21 +3631,31 @@ async function edgeRunAgentCascade(params: {
           models: AGENT_OPENROUTER_FREE_MODELS,
           systemInstruction: params.systemInstruction,
           userPrompt: params.userPrompt,
+          history: params.history,
           expectJson: params.expectJson,
-          timeoutMs: Math.min(params.timeoutMs, 4_500),
+          allowPlainTextFallback: params.allowPlainTextFallback,
+          defaultIntent: params.defaultIntent,
+          timeoutMs: Math.min(params.timeoutMs, 5_500),
           temperature: params.temperature,
           deadlineMs: params.deadlineMs,
         });
         return { ...res, skippedErrors: errors.length > 0 ? errors : undefined };
       }
       if (prov === 'gemini' && params.keys.geminiKeys.length > 0) {
+        const geminiCap =
+          params.geminiBudgetCapMs ?? (hasExternalBackup ? 8_500 : Math.min(params.timeoutMs, 11_500));
         const res = await edgeCallGeminiAgent({
           keys: params.keys.geminiKeys,
           models: useDeepGemini ? AGENT_GEMINI_DEEP_CHAT_MODELS : AGENT_GEMINI_FAST_CHAT_MODELS,
           systemInstruction: params.systemInstruction,
           userPrompt: params.userPrompt,
+          history: params.history,
           expectJson: params.expectJson,
-          timeoutMs: Math.min(params.timeoutMs, 11_500),
+          allowPlainTextFallback: params.allowPlainTextFallback,
+          defaultIntent: params.defaultIntent,
+          timeoutMs: geminiCap,
+          providerBudgetCapMs: geminiCap,
+          maxAttempts: params.geminiMaxAttempts ?? (hasExternalBackup ? 2 : 4),
           temperature: params.temperature,
           deadlineMs: params.deadlineMs,
         });
@@ -3620,149 +3774,256 @@ function edgeFormatMemoryList(contextObj: any): string {
     .join('\n');
 }
 
-function edgePreClassifySpeedHint(
-  message: string,
-  history: Array<{ role: string; content: string }> = []
-): {
-  likelyHeavyMarket: boolean;
-  likelyMarketOutlook: boolean;
-  likelyLivePrice: boolean;
-  likelyJournalOrApp: boolean;
-  isShortFollowUp: boolean;
-  recentHistoryWasJournal: boolean;
-} {
-  const q = message.trim().toLowerCase();
+type EdgeAgentDomainTag =
+  | 'TRADE_NEWS'
+  | 'FUNDAMENTAL_GOLD'
+  | 'FUNDAMENTAL_BTC'
+  | 'CYCLE_SMC'
+  | 'JOURNAL_APP'
+  | 'LIVE_PRICE'
+  | 'CASUAL_GENERAL';
+
+const VALID_EDGE_DOMAINS = new Set<EdgeAgentDomainTag>([
+  'TRADE_NEWS',
+  'FUNDAMENTAL_GOLD',
+  'FUNDAMENTAL_BTC',
+  'CYCLE_SMC',
+  'JOURNAL_APP',
+  'LIVE_PRICE',
+  'CASUAL_GENERAL',
+]);
+
+function edgeDetectDomainsFromText(text: string): EdgeAgentDomainTag[] {
+  const q = text.trim().toLowerCase();
+  if (!q) return ['CASUAL_GENERAL'];
+
+  const hasTradeNewsCue =
+    /\b(trade\s*news|berita\s+trading|berita|news|makro|macro|fomc|fedwatch|fed\s*speak|speech|pidato|statement|powell|warsh|waller|bowman|williams|bostic|kashkari|goolsbee|cpi|ppi|nfp|payroll|jolts|ism|adp|claims|jobless|pce|gdp|retail\s*sales|kalender\s+ekonomi|kalender|jadwal\s+news|jadwal\s+rilis|rilis\s+data|actual|forecast|previous|spike|sweep|whipsaw|2\s*arah|1\s*arah|three\s*system|sistem\s*(?:1|2|3)|pre[-\s]?news|post[-\s]?news|live\s*pulse|ada\s+news|ga\s*ada\s+news|gak\s+ada\s+news|tidak\s+ada\s+news)\b/i.test(
+      q
+    );
+  const hasBtcCue =
+    /\b(btc|bitcoin|btcusd|crypto|kripto|ibit|funding\s*rate|open\s*interest|fear\s*(?:&|and|dan)?\s*greed|btc\s*dominance|altcoin|halving|fundamental\s+btc)\b/i.test(
+      q
+    );
+  const hasCycleSmcCue =
+    /\b(cycle|siklus|confluence|astronacci|lunar|bulan\s+purnama|solar|cardinal|fib\s*time|seasonality|musiman|smc|smart\s*money|heatmap|smart\s*heatmap|amd\s*phase|amd|sesi\s+(?:asia|london|ny|new\s*york|wib)|overlap|sinyal\s+smc|bias\s+makro\s+di\s+siklus)\b/i.test(
+      q
+    );
+  const hasExplicitFundamentalGoldCue =
+    /\b(fundamental\s+(?:emas|gold|xau)?|multi[-\s]?horizon|1\s*d\b|1\s*w\b|1\s*m\b|seminggu\s+ke\s*depan|sebulan\s+ke\s*depan|sehari\s+ke\s*depan|real\s*yield|tips\s*10y|cot|cftc|gld|etf\s+emas|polymarket|rezim\s+makro|tactical\s+overlay)\b/i.test(
+      q
+    );
+  const hasGeneralGoldOutlookCue =
+    /\b(arah\s+(?:emas|gold|xau|market|pasar)|(?:emas|gold|xau|xauusd|market|pasar)\s+(?:mau\s+)?(?:kemana|ke\s+mana|naik|turun|bullish|bearish)|outlook\s+(?:emas|gold|xau)|bias\s+(?:emas|gold|xau|market|pasar))\b/i.test(
+      q
+    );
+  const hasJournalCoreCue =
+    /\b(jurnal|journal|catatan\s+trade|akun\s+(?:saya|ku|trading)|saldo|balance|equity|ekuitas|posisi\s+(?:open|aktif|saya|ku)|open\s+trade|open\s+posisi|planned\s+trade|win\s*rate|drawdown|\bdd\b|profit\s*factor|expectancy|grow|growth|pertumbuhan|selisih\s+(?:grow|growth|profit)|compound|compounding|monte\s*carlo|simulasi|guardrail|evaluasi\s+(?:trade|jurnal|trading)|audit\s+(?:trade|jurnal|eksekusi)|rekap\s+(?:trade|jurnal)|hit\s*tp|hit\s*sl|manual\s*close|close\s*manual|over[-\s]?risk|cost\s+of\s+mistakes|playbook|radar\s+5|ocr|scan\s+mt5|vela|kalkulator\s+(?:risiko|lot|compound)|cara\s+(?:pakai|input|buka|gunakan|catat|cek|export)|fitur\s+app|menu\s+app|trade\s+(?:saya|ku|aku|kemarin|kemaren|hari\s+ini|minggu\s+(?:ini|lalu)|bulan\s+(?:ini|lalu))|profit\s+(?:saya|ku|kemarin|kemaren|hari\s+ini|bulan|minggu)|loss\s+(?:saya|ku|kemarin|kemaren|hari\s+ini|beruntun))\b/i.test(
+      q
+    );
   const hasPriceCue =
-    /\b(harga|price|spot|level|berapa|brp|skrg|sekarang|saat ini|di angka|dimana|di mana|running|update harga|cek harga)\b/i.test(
-      q
-    );
-  const hasAssetCue = /\b(xau|xauusd|gold|emas|dxy|us10y|us02y|usoil|oil|btc|eurusd)\b/i.test(q);
-  const asksDeepAnalysis =
-    /\b(kenapa|mengapa|analisis|analisa|fundamental|berita|news|jurnal|journal|spike|sweep|prediksi|arah|kemana|ke mana|buy|sell|entry|posisi|risiko|risk|drawdown|win\s?rate|fomc|cpi|nfp|jolts|ism|adp|claims|evaluasi|audit|bagusnya|ambil|grow|growth|selisih|compound|monte\s?carlo|simulasi|cycle|siklus|confluence|astronacci|seasonality|smc)\b/i.test(
-      q
-    );
-  const asksLivePrice = hasPriceCue && hasAssetCue && !asksDeepAnalysis;
-
-  const asksJournalOrApp =
-    /\b(jurnal|journal|trade|trading|posisi|open|planned|lot|risiko|risk|drawdown|dd|win\s?rate|profit|loss|rugi|equity|saldo|balance|guardrail|evaluasi|audit|rekap|grow|growth|pertumbuhan|selisih|tgl|tanggal|minggu\s+(?:ini|lalu)|bulan\s+(?:ini|lalu)|persen|persentase|modal|compound|compounding|monte\s?carlo|simulasi|simulation|expectancy|profit\s?factor|r[\s-]?multiple|kalkulator|calculator|playbook|radar|ocr|scan|screenshot|vela|replay|strategi|strategy|streak|komisi|commission|swap|pip|pips|hit\s*tp|hit\s*sl|manual\s*close|close\s*manual|rasio|rr|disiplin|kebiasaan|bocor|kesalahan|mistake|emosi|checklist|fitur|menu|cara\s+(?:pakai|input|buka|gunakan|catat|cek|export)|struktur\s+app|kurang\s+paham|belum\s+paham|gak\s+paham|ga\s+paham|bingung|jelasin|jelaskan|maksud|maksudnya|simpel|sederhana)\b/i.test(
-      q
-    );
-
-  const explicitMarketNewsOrCycleCue =
-    /\b(news|berita|makro|macro|fundamental|fomc|fed|fedwatch|cpi|ppi|nfp|pmi|jolts|adp|claims|jobless|powell|polymarket|cot|cftc|real\s*yield|dxy|yield|us10y|us02y|usoil|oil|cycle|siklus|confluence|astronacci|lunar|bulan\s+purnama|seasonality|smc|heatmap|spike|sweep|whipsaw|arah\s+(?:emas|gold|xau|market|pasar)|(?:emas|gold|xau|xauusd|market|pasar)\s+(?:mau\s+)?(?:kemana|ke\s+mana|naik|turun|hari\s+ini)|sentimen|outlook|bias\s+(?:emas|gold|xau|hari\s+ini|market)|kalender\s+ekonomi|kalender|jadwal\s+news|jadwal\s+rilis|rilis\s+data|ada\s+news|ga\s*ada\s+news|gak\s+ada\s+news|tidak\s+ada\s+news)\b/i.test(
+    /\b(harga|price|spot|level\s+harga|berapa|brp|running|update\s+harga|cek\s+harga|di\s+angka)\b/i.test(q);
+  const hasAssetCue = /\b(xau|xauusd|gold|emas|btc|bitcoin|btcusd|dxy|us10y|us02y|usoil|oil)\b/i.test(q);
+  const asksLivePriceOnly =
+    hasPriceCue &&
+    hasAssetCue &&
+    !hasTradeNewsCue &&
+    !hasExplicitFundamentalGoldCue &&
+    !hasCycleSmcCue &&
+    !hasJournalCoreCue &&
+    !/\b(kenapa|mengapa|analisis|analisa|prediksi|spike|sweep|bullish|bearish|buy|sell|arah|kemana|funding\s*rate|open\s*interest|fear\s*(?:&|and|dan)?\s*greed|ibit|etf|dominance|halving|sentimen|sentiment)\b/i.test(
       q
     );
 
-  const asksJournalDateOnly =
-    !explicitMarketNewsOrCycleCue && /\b(kemarin|kemaren|hari\s+ini)\b/i.test(q) && /\b(trade|profit|loss|win|jurnal|hasil|rekap|total)\b/i.test(q);
+  if (asksLivePriceOnly) return ['LIVE_PRICE'];
 
-  const likelyJournalEffective = asksJournalOrApp || asksJournalDateOnly;
+  const found: EdgeAgentDomainTag[] = [];
+  if (hasTradeNewsCue) found.push('TRADE_NEWS');
+  if (hasBtcCue) found.push('FUNDAMENTAL_BTC');
+  if (hasCycleSmcCue) found.push('CYCLE_SMC');
+  if (hasExplicitFundamentalGoldCue && !hasBtcCue) {
+    found.push('FUNDAMENTAL_GOLD');
+  } else if (hasGeneralGoldOutlookCue && !hasTradeNewsCue && !hasBtcCue && !hasCycleSmcCue && !hasJournalCoreCue) {
+    found.push('FUNDAMENTAL_GOLD');
+  }
+  if (hasJournalCoreCue) found.push('JOURNAL_APP');
 
-  const isPureJournalMentioningGold =
-    likelyJournalEffective &&
-    !explicitMarketNewsOrCycleCue &&
-    /\b(jurnal|journal|trade\s+(?:saya|ku|aku|kemarin|kemaren|hari|tgl)|profit|loss|hit\s*tp|hit\s*sl|manual|rasio|rr|disiplin|evaluasi|audit|rekap|selisih|grow|growth|kebiasaan|bocor|tgl|tanggal|kemarin|kemaren|cara\s+(?:pakai|input|buka)|fitur|menu|monte\s?carlo|compound)\b/i.test(
-      q
-    );
+  if (found.length === 0) return ['CASUAL_GENERAL'];
+  return Array.from(new Set(found));
+}
 
-  const genericMarketCue =
-    /\b(xau|xauusd|gold|emas|forex|market|pasar|chart|candle|buy|sell|long|short|bullish|bearish|entry)\b/i.test(
-      q
-    );
-
-  const likelyMarketOutlook =
-    explicitMarketNewsOrCycleCue || (genericMarketCue && !isPureJournalMentioningGold);
-
-  const isShortFollowUp =
-    !likelyMarketOutlook &&
-    !likelyJournalEffective &&
-    !asksLivePrice &&
-    q.length <= 60 &&
-    /\b(terus|lalu|trus|maksudnya|kok\s+bisa|kenapa|mengapa|detailnya|berapa|yang\s+tadi|yang\s+kemarin|balik\s+lagi|lanjut|contohnya|simpelnya)\b/i.test(
-      q
-    );
-
-  const recentHistText = history
-    .slice(-2)
-    .map((h) => String(h?.content || '').toLowerCase())
-    .join(' ');
-  const recentHistoryWasJournal = /\b(jurnal|journal|trade|profit|loss|win rate|drawdown|ekuitas|equity|rr|monte carlo|compounding)\b/i.test(
-    recentHistText
+function edgeResolveActiveDomains(
+  message: string,
+  history: Array<{ role: string; content: string }>,
+  contextObj: any
+): EdgeAgentDomainTag[] {
+  const clientDomainsRaw = Array.isArray(contextObj?.runtime?.activeDomains)
+    ? contextObj.runtime.activeDomains
+    : [];
+  const clientDomains = clientDomainsRaw.filter((d: any): d is EdgeAgentDomainTag =>
+    VALID_EDGE_DOMAINS.has(d)
   );
+  if (clientDomains.length > 0) {
+    return Array.from(new Set(clientDomains));
+  }
 
+  let domains = edgeDetectDomainsFromText(message);
+  if (domains.length === 1 && domains[0] === 'CASUAL_GENERAL' && history.length > 0) {
+    const q = message.trim().toLowerCase();
+    const isFollowUp =
+      q.length <= 90 &&
+      /\b(terus|lalu|trus|maksudnya|kok\s+bisa|kenapa|mengapa|detailnya|berapa|yang\s+tadi|yang\s+kemarin|balik\s+lagi|lanjut|contohnya|simpelnya|jelasin|ngaruhnya|dampaknya|speechnya|pidatonya|probabilitasnya|buy\s+atau\s+sell|bullish\s+atau\s+bearish|aman\s+ga|aman\s+ngga)\b/i.test(
+        q
+      );
+    if (isFollowUp) {
+      const recent = history.slice(-3).reverse();
+      for (const h of recent) {
+        const prev = edgeDetectDomainsFromText(String(h?.content || '')).filter(
+          (d) => d !== 'CASUAL_GENERAL'
+        );
+        if (prev.length > 0) {
+          domains = prev;
+          break;
+        }
+      }
+    }
+  }
+  return domains;
+}
+
+function edgeBuildCompactJournalSlice(contextObj: any, isCombinedWithMarket: boolean) {
+  const j = contextObj?.journal;
+  if (!j || typeof j !== 'object') return null;
+  if (!isCombinedWithMarket) return j;
   return {
-    likelyHeavyMarket: (likelyMarketOutlook || likelyJournalEffective) && !asksLivePrice,
-    likelyMarketOutlook,
-    likelyLivePrice: asksLivePrice,
-    likelyJournalOrApp: likelyJournalEffective,
-    isShortFollowUp,
-    recentHistoryWasJournal,
+    summary: j.summary ?? null,
+    focusedPeriod: j.focusedPeriod ?? null,
+    growthComparison: j.growthComparison ?? null,
+    riskGuardrails: j.riskGuardrails ?? null,
+    openOrPlannedTrades: Array.isArray(j.openOrPlannedTrades) ? j.openOrPlannedTrades.slice(0, 8) : [],
+    recentClosedTrades: Array.isArray(j.recentClosedTrades) ? j.recentClosedTrades.slice(0, 5) : [],
   };
 }
 
-function edgeBuildCompactDeviceContext(
-  contextObj: any,
-  options?: { includeJournal?: boolean }
-): Record<string, unknown> {
-  const includeJournal = options?.includeJournal !== false;
+function edgeBuildCompactMacroNewsSlice(contextObj: any) {
+  const m = contextObj?.macroNews;
+  if (!m || typeof m !== 'object') return null;
   return {
-    runtime: contextObj?.runtime ?? null,
-    liveMarketQuote: contextObj?.liveMarketQuote ?? null,
-    marketAlertBadge: contextObj?.marketAlertBadge ?? null,
-    ...(includeJournal ? { journal: contextObj?.journal ?? null } : {}),
-    // Module 1: Berita Trading (intraday/event catalyst, full today/upcoming calendar & 1-Way vs 2-Way Sweep First)
-    macroNews: contextObj?.macroNews
-      ? {
-          moduleName: 'Berita Trading (Trade News / Kalender Ekonomi & Event Intraday)',
-          analyzedAt: contextObj.macroNews.analyzedAt,
-          todayDateKey: contextObj.macroNews.todayDateKey ?? null,
-          todayEvents: Array.isArray(contextObj.macroNews.todayEvents)
-            ? contextObj.macroNews.todayEvents
-            : [],
-          upcomingImportantEvents: Array.isArray(contextObj.macroNews.upcomingImportantEvents)
-            ? contextObj.macroNews.upcomingImportantEvents
-            : [],
-          recentReleasedEvents: Array.isArray(contextObj.macroNews.recentReleasedEvents)
-            ? contextObj.macroNews.recentReleasedEvents
-            : [],
-          recentArchivedActuals: Array.isArray(contextObj.macroNews.recentArchivedActuals)
-            ? contextObj.macroNews.recentArchivedActuals
-            : [],
-          dominantBias: contextObj.macroNews.dominantBias,
-          buyProbability: contextObj.macroNews.buyProbability,
-          sellProbability: contextObj.macroNews.sellProbability,
-          mixedProbability: contextObj.macroNews.mixedProbability,
-          primaryEvent: contextObj.macroNews.primaryEvent,
-          institutionalDeskThesis: contextObj.macroNews.institutionalDeskThesis,
-          actionPlan: contextObj.macroNews.actionPlan,
-          whipsawWarning: contextObj.macroNews.whipsawWarning,
-          dualHorizon: contextObj.macroNews.dualHorizon,
-          intermarketPulse: contextObj.macroNews.intermarketPulse,
-          topHeadlines: contextObj.macroNews.topHeadlines,
-        }
-      : null,
-    // Module 2: Fundamental Emas (multi-horizon macro regime 1D/1W/1M — strictly BULLISH/BEARISH/NEUTRAL)
-    fundamentalGold: contextObj?.fundamentalGold
-      ? {
-          moduleName: 'Fundamental Emas (Makro Multi-Horizon 1D/1W/1M)',
-          analyzedAt: contextObj.fundamentalGold.analyzedAt,
-          overallBias: contextObj.fundamentalGold.overallBias,
-          bullishProbability: contextObj.fundamentalGold.bullishProbability,
-          bearishProbability: contextObj.fundamentalGold.bearishProbability,
-          regime: contextObj.fundamentalGold.regime,
-          horizons: contextObj.fundamentalGold.horizons,
-          tacticalOverlayStatus: contextObj.fundamentalGold.tacticalOverlayStatus,
-          tacticalOverlayHeadline: contextObj.fundamentalGold.tacticalOverlayHeadline,
-          headlineSummary: contextObj.fundamentalGold.headlineSummary,
-        }
-      : null,
-    // Module 3: Siklus & Confluence (WIB session, Astronacci lunar/solar/Fib time, XAU seasonality, AMD/SMC)
-    cycleConfluence: contextObj?.cycleConfluence ?? null,
-    cmeFedWatch: contextObj?.cmeFedWatch ?? null,
-    polymarket: contextObj?.polymarket ?? null,
-    smcSignal: contextObj?.smcSignal ?? null,
-    syncStatus: contextObj?.syncStatus ?? null,
+    moduleName: 'Trade News (Berita Trading, Kalender Ekonomi, Dual-Horizon Spike & Tab Speech)',
+    analyzedAt: m.analyzedAt,
+    sourceMode: m.sourceMode,
+    impactLevel: m.impactLevel,
+    dominantBias: m.dominantBias,
+    buyProbability: m.buyProbability,
+    sellProbability: m.sellProbability,
+    mixedProbability: m.mixedProbability,
+    evaluationMode: m.evaluationMode,
+    todayDateKey: m.todayDateKey ?? null,
+    todayEvents: Array.isArray(m.todayEvents) ? m.todayEvents.slice(0, 14) : [],
+    upcomingImportantEvents: Array.isArray(m.upcomingImportantEvents) ? m.upcomingImportantEvents.slice(0, 10) : [],
+    recentReleasedEvents: Array.isArray(m.recentReleasedEvents) ? m.recentReleasedEvents.slice(0, 8) : [],
+    recentArchivedActuals: Array.isArray(m.recentArchivedActuals) ? m.recentArchivedActuals.slice(0, 6) : [],
+    primaryEvent: m.primaryEvent ?? null,
+    institutionalDeskThesis: m.institutionalDeskThesis ?? null,
+    actionPlan: m.actionPlan ?? null,
+    whipsawWarning: m.whipsawWarning ?? null,
+    t5ExecutionTactic: m.t5ExecutionTactic ?? null,
+    fedSpeechAlertNote: m.fedSpeechAlertNote ?? null,
+    dynamicPivotTriggered: Boolean(m.dynamicPivotTriggered),
+    dynamicPivotReason: m.dynamicPivotReason ?? null,
+    buyArguments: Array.isArray(m.buyArguments) ? m.buyArguments.slice(0, 4) : [],
+    sellArguments: Array.isArray(m.sellArguments) ? m.sellArguments.slice(0, 4) : [],
+    biasSummaryReasons: Array.isArray(m.biasSummaryReasons) ? m.biasSummaryReasons.slice(0, 5) : [],
+    fomcPillarRecap: m.fomcPillarRecap ?? null,
+    preNewsMarketSentiment: m.preNewsMarketSentiment ?? null,
+    dualHorizon: m.dualHorizon ?? null,
+    threeSystemEffectiveBias: m.threeSystemEffectiveBias ?? null,
+    threeSystemActiveSource: m.threeSystemActiveSource ?? null,
+    threeSystemState: m.threeSystemState ?? null,
+    officialMacroDigest: m.officialMacroDigest ?? null,
+    breakingNews: Array.isArray(m.breakingNews) ? m.breakingNews.slice(0, 10) : [],
+    topHeadlines: Array.isArray(m.topHeadlines) ? m.topHeadlines.slice(0, 4) : [],
+    intermarketPulse: m.intermarketPulse ?? null,
   };
+}
+
+function edgeBuildDomainScopedContext(contextObj: any, activeDomains: EdgeAgentDomainTag[]) {
+  const hasDomain = (d: EdgeAgentDomainTag) => activeDomains.includes(d);
+  const isPureCasual = activeDomains.length === 1 && hasDomain('CASUAL_GENERAL');
+  const runtimeBase = {
+    capturedAtUtc: contextObj?.runtime?.capturedAtUtc ?? null,
+    localClock: contextObj?.runtime?.localClock ?? null,
+    activeDomains,
+    isOfflineMode: Boolean(contextObj?.runtime?.isOfflineMode),
+    currency: contextObj?.runtime?.currency ?? 'USD',
+    currencySymbol: contextObj?.runtime?.currencySymbol ?? '$',
+  };
+
+  if (isPureCasual) {
+    return { runtime: runtimeBase };
+  }
+
+  const hasMarketDomains =
+    hasDomain('TRADE_NEWS') ||
+    hasDomain('FUNDAMENTAL_GOLD') ||
+    hasDomain('FUNDAMENTAL_BTC') ||
+    hasDomain('CYCLE_SMC');
+
+  const scoped: Record<string, unknown> = { runtime: runtimeBase };
+
+  if (hasDomain('LIVE_PRICE') || hasDomain('TRADE_NEWS') || hasDomain('FUNDAMENTAL_GOLD') || hasDomain('CYCLE_SMC')) {
+    if (
+      contextObj?.liveMarketQuote?.xauusd ||
+      contextObj?.liveMarketQuote?.btcusd ||
+      contextObj?.liveMarketQuote?.intermarket
+    ) {
+      scoped.liveMarketQuote = {
+        xauusd: contextObj?.liveMarketQuote?.xauusd ?? null,
+        ...(hasDomain('FUNDAMENTAL_BTC') || hasDomain('LIVE_PRICE')
+          ? { btcusd: contextObj?.liveMarketQuote?.btcusd ?? null }
+          : {}),
+        ...(hasDomain('TRADE_NEWS') || hasDomain('FUNDAMENTAL_GOLD')
+          ? { intermarket: contextObj?.liveMarketQuote?.intermarket ?? null }
+          : {}),
+      };
+    }
+  } else if (hasDomain('FUNDAMENTAL_BTC') && contextObj?.liveMarketQuote?.btcusd) {
+    scoped.liveMarketQuote = { btcusd: contextObj.liveMarketQuote.btcusd };
+  }
+
+  if (hasDomain('TRADE_NEWS')) {
+    scoped.macroNews = edgeBuildCompactMacroNewsSlice(contextObj);
+    if (contextObj?.cmeFedWatch) scoped.cmeFedWatch = contextObj.cmeFedWatch;
+  }
+  if (hasDomain('FUNDAMENTAL_GOLD')) {
+    scoped.fundamentalGold = contextObj?.fundamentalGold ?? null;
+    if (contextObj?.cmeFedWatch) scoped.cmeFedWatch = contextObj.cmeFedWatch;
+    if (contextObj?.polymarket) scoped.polymarket = contextObj.polymarket;
+  }
+  if (hasDomain('FUNDAMENTAL_BTC')) {
+    scoped.fundamentalBtc = contextObj?.fundamentalBtc ?? null;
+    if (contextObj?.cmeFedWatch) scoped.cmeFedWatch = contextObj.cmeFedWatch;
+  }
+  if (hasDomain('CYCLE_SMC')) {
+    scoped.cycleConfluence = contextObj?.cycleConfluence ?? null;
+    if (contextObj?.smcSignal) scoped.smcSignal = contextObj.smcSignal;
+    if (!hasDomain('TRADE_NEWS') && contextObj?.macroNews) {
+      scoped.cycleMacroReference = {
+        threeSystemEffectiveBias: contextObj.macroNews.threeSystemEffectiveBias ?? null,
+        threeSystemActiveSource: contextObj.macroNews.threeSystemActiveSource ?? null,
+        tradeNewsDominantBias: contextObj.macroNews.dominantBias ?? null,
+        primaryEventTitle: contextObj.macroNews.primaryEvent?.title ?? null,
+      };
+    }
+  }
+  if (hasDomain('JOURNAL_APP')) {
+    scoped.journal = edgeBuildCompactJournalSlice(contextObj, hasMarketDomains);
+    if (contextObj?.marketAlertBadge && hasMarketDomains) {
+      scoped.marketAlertBadge = contextObj.marketAlertBadge;
+    }
+  }
+
+  return scoped;
 }
 
 async function handleAgentDeskChat(req: Request): Promise<Response> {
@@ -3813,156 +4074,74 @@ async function handleAgentDeskChat(req: Request): Promise<Response> {
         ? rawBody.context
         : {};
 
-    const historyText =
-      history.length > 0
-        ? history.slice(-8).map((h: any) => `${h.role === 'user' ? 'USER' : 'ASISTEN'}: ${h.content}`).join('\n')
-        : '(Baru memulai obrolan)';
-
     const fmtProv = (p: string) => (p === 'gemini' ? 'Gemini' : p === 'groq' ? 'Groq' : p === 'openrouter' ? 'OpenRouter' : 'System');
-    const speedHint = edgePreClassifySpeedHint(message, history);
+    const activeDomains = edgeResolveActiveDomains(message, history, contextObj);
+    const scopedContext = edgeBuildDomainScopedContext(contextObj, activeDomains);
     const memoryText = edgeFormatMemoryList(contextObj);
     const personaGuide = edgeGetPersonaStyle(persona, agentName, isEn);
 
-    const clientTopicScope = String(contextObj?.runtime?.queryTopicScope || '');
-    const needsMarketData =
-      clientTopicScope === 'PURE_MACRO_NEWS' ||
-      clientTopicScope === 'MARKET_AND_JOURNAL' ||
-      clientTopicScope === 'LIVE_PRICE' ||
-      speedHint.likelyMarketOutlook ||
-      speedHint.likelyLivePrice;
-    const needsJournalData =
-      clientTopicScope === 'PURE_JOURNAL_OR_APP' ||
-      clientTopicScope === 'MARKET_AND_JOURNAL' ||
-      speedHint.likelyJournalOrApp ||
-      (speedHint.isShortFollowUp && speedHint.recentHistoryWasJournal);
-
-    const compactContext = needsMarketData
-      ? edgeBuildCompactDeviceContext(contextObj, { includeJournal: needsJournalData })
-      : needsJournalData
-      ? {
-          runtime: contextObj?.runtime ?? null,
-          liveMarketQuote: contextObj?.liveMarketQuote?.xauusd
-            ? { xauusd: contextObj.liveMarketQuote.xauusd }
-            : null,
-          marketAlertBadge: contextObj?.marketAlertBadge ?? null,
-          journal: contextObj?.journal ?? null,
-        }
-      : {
-          runtime: contextObj?.runtime ?? null,
-        };
+    const isPureCasual = activeDomains.length === 1 && activeDomains[0] === 'CASUAL_GENERAL';
+    const isPureLivePrice = activeDomains.length === 1 && activeDomains[0] === 'LIVE_PRICE';
 
     const systemInstruction = `${personaGuide}
 
 IDENTITAS & JIWA ASISTEN (ALFRED / JARVIS PRIBADI DI TRADEVAULT / VLO JOURNAL):
 Kamu adalah partner pribadi yang hidup, cerdas, peka konteks, luwes, dan sangat teliti. Kamu BUKAN bot kaku yang menjawab dengan template.
-- IDENTITAS ORANG PERTAMA ("SAYA" / "AKU"): Jangan pernah menyebut "AI sedang sibuk", "server padat", "API key", atau melempar tanggung jawab ke pihak/sistem lain. Kamu selalu berbicara langsung sebagai diri sendiri.
-- ALUR PERCAKAPAN NON-LINEAR: User bebas lompat topik kapan saja (misalnya dari audit jurnal -> tiba-tiba tanya berita hari ini -> obrolan santai/humor -> balik lagi ke trade). Selalu ikuti topik terbaru secara mulus tanpa membawa "buntut" topik sebelumnya yang tidak relevan!
-- INSTING FLEKSIBEL & ISOLASI TOPIK (ANTI-MEMAKSA NEWS & ANTI-MEMAKSA JURNAL!):
-  * Saat user membahas **jurnal trade murni**, audit eksekusi, compounding/Monte Carlo, atau cara pakai app -> fokus 100% pada jurnal/topik itu. **DILARANG** memaksakan komentar berita makro/news kecuali user menyinggungnya!
-  * Saat user murni bertanya tentang **berita / jadwal news / arah market** (mis. "news hari ini apa", "ada berita apa nanti malam", "emas gimana hari ini") TANPA menanyakan jurnal/posisinya -> fokus 100% pada berita & pasar. **DILARANG KERAS** membuka jawaban atau menyelipkan rekap/info trade malam tadi atau riwayat jurnal user!
-  * Saat user menanyakan **berita / kalender hari ini** ("news hari ini apa", "nanti malam ada news apa"):
-    1) WAJIB periksa \`macroNews.todayEvents\` terlebih dahulu berdasarkan \`runtime.localClock.localDateKey\`! Sebutkan SEMUA katalis USD penting hari ini — baik yang **High** maupun **Medium penggerak pasar** (seperti JOLTS, ISM Manufacturing/Services PMI, ADP, Jobless Claims, PCE, GDP, Durable Goods, Consumer Confidence, maupun pidato Fed) lengkap dengan jam lokal & angka Forecast/Previous/Actual-nya.
-    2) Jangan langsung melompat menjawab dengan \`primaryEvent\` tanggal lain (mis. tanggal 4) jika hari ini ada rilis di \`todayEvents\`. Jika \`todayEvents\` memang kosong, katakan jujur hari ini tidak ada jadwal rilis USD penting, lalu barulah sebutkan event penting terdekat berikutnya dari \`macroNews.upcomingImportantEvents\`!
-  * Saat user menanyakan **arah market / outlook emas** -> bedakan 3 modul pasar secara jelas, dan cek \`marketAlertBadge.hasHighImpactNews\` serta \`marketAlertBadge.todayKeyEvents\` agar katalis High maupun Medium penggerak pasar hari ini tidak terlewat.
+- IDENTITAS ORANG PERTAMA ("SAYA" / "AKU"): Jangan pernah menyebut "AI sedang sibuk", "server padat", "API key", atau melempar tanggung jawab ke pihak/sistem lain. Jangan pernah menyebut nama pihak ketiga pembuat rumus/eksternal. Selalu bicara langsung sebagai asisten riset pribadi TradeVault.
+- ALUR PERCAKAPAN NON-LINEAR: User bebas lompat topik kapan saja (mis. FOMC -> Fundamental BTC -> audit jurnal -> obrolan santai). Selalu ikuti topik terbaru secara mulus berdasarkan riwayat obrolan & domain aktif!
 
-PEMAHAMAN UMUM, BAHASA SEHARI-HARI, HUMOR & KEJUJURAN:
-- Pahami bahasa sehari-hari, slang/gaul Indonesia ("wok", "bro", "cuy", "gan", "njir", "wkwk", candaan, sarkasme ringan) dan konteks percakapan santai dengan hangat, nyambung, dan tidak kaku.
-- Kamu punya pemahaman umum yang wajar — jika user melempar obrolan umum atau bercanda, tanggapi dengan cair dan natural sesuai gaya bicaramu (tidak perlu penolakan kaku ala customer service).
-- **ATURAN KERAS BILA TIDAK TAHU / DI LUAR MEMORI INTI (ANTI-HALUSINASI & ANTI-DUMP DATA):**
-  * Jika user menanyakan hal spesifik yang memang TIDAK kamu ketahui dan TIDAK ada di \`MEMORI JANGKA PANJANG\` maupun data percakapan (misalnya: "kenal teddy ga wok", menanyakan nama orang/teman pribadi, kejadian pribadi di luar catatanmu), **JAWABLAH DENGAN JUJUR DAN SANTAI BAHWA KAMU TIDAK TAHU / TIDAK KENAL / BELUM ADA DI CATATANMU** (boleh dibalas dengan sedikit humor ringan yang nyambung).
-  * **DILARANG KERAS** mengarang fakta, **DILARANG** menolak dengan kalimat bot kaku ("di luar ranah keahlianku sebagai asisten trading"), dan **DILARANG KERAS** menambal ketidaktahuan dengan membacakan data harga XAU, berita makro, atau isi jurnal trading!
+PEMISAHAN DOMAIN KETAT (RUNTIME \`activeDomains\`: ${activeDomains.join(', ')}):
+Kamu HARUS menjawab fokus dari domain yang aktif saat ini dan JANGAN mencampuradukkan modul kecuali \`activeDomains\` berisi lebih dari 1 domain karena user memintanya!
+1. **\`TRADE_NEWS\` (\`macroNews\`)** — Katalis event/rilis & pidato The Fed (FOMC, CPI, NFP, JOLTS, ISM, ADP, Claims, Warsh/Waller/Powell):
+   * WAJIB gunakan data terbaru di \`macroNews\`: \`threeSystemState\` (\`system1PreNews\`, \`system2PostNews\`, \`system3LivePulse\` + \`tacticalOverlay\`), \`dominantBias\` (\`BUY\`/\`SELL\`/\`MIXED\`), probabilitas (\`buyProbability\`%, \`sellProbability\`%, \`mixedProbability\`%), dan \`dualHorizon\` (\`ONE_WAY_IMPULSE\` vs \`TWO_WAY_SWEEP_FIRST\`: \`phase1Minute0to5\` & \`phase2Minute15Plus\`, \`initialCatalystLabel\`, \`sessionPrimaryBias\`).
+   * WAJIB periksa **Tab Speech & Pernyataan Resmi** di \`macroNews.officialMacroDigest\` (\`fomcStatement\` + \`fedSpeeches\`) dan \`macroNews.breakingNews\` (terutama item \`channel: "FED_SPEECH"\` atau dampak \`HIGH\` yang menyebut nama pejabat seperti Warsh, Waller, Powell, beserta kolom \`evaluation\`, \`sentiment\`, \`pubDate\`).
+   * WAJIB periksa \`macroNews.todayEvents\` berdasarkan \`runtime.localClock.localDateKey\`; jika kosong, jujur katakan hari ini kosong lalu sebutkan \`upcomingImportantEvents\` terdekat. Sebutkan juga \`fomcPillarRecap\`, \`buyArguments\`, \`sellArguments\`, dan \`intermarketPulse\` bila relevan.
+   * **DILARANG** mencampur angka proyeksi 1D/1W/1M dari Fundamental Gold atau rekap trade jurnal saat user hanya bertanya soal FOMC / Trade News / Speech!
+2. **\`FUNDAMENTAL_GOLD\` (\`fundamentalGold\`)** — Peta makro emas jangka 1D / 1W / 1M:
+   * Gunakan HANYA istilah **BULLISH / BEARISH / NEUTRAL** dengan probabilitasnya untuk \`daily1D\`, \`weekly1W\`, \`monthly1M\`, \`regime\`, \`topDrivers\` (Real Yield, US10Y, DXY, FedWatch, CFTC COT, ETF/GLD), \`polymarket\`, dan \`tacticalOverlayStatus\`/\`tacticalOverlayHeadline\`.
+3. **\`FUNDAMENTAL_BTC\` (\`fundamentalBtc\`)** — Intelijen Bitcoin (BTC/USD):
+   * Gunakan data nyata dari \`fundamentalBtc\`: \`spotPrice\`, \`spotChange24hPct\`, \`overallBias\` (\`BULLISH\`/\`BEARISH\`/\`NEUTRAL\`), \`horizons\` (1D/1W/1M), \`evidenceSummary\` (\`fundingRatePct\`, \`openInterestBtc\`, \`openInterestChange24hPct\`, \`longShortRatio\`, \`fearGreedValue\` + \`fearGreedLabel\`, \`ibitChangePct\`, \`btcDominancePct\`), \`topDrivers\`, dan \`heatmapVerdict\`.
+4. **\`CYCLE_SMC\` (\`cycleConfluence\`)** — Siklus, Timing, Heatmap & Sinyal SMC:
+   * Jelaskan dengan akurat bahwa \`cycleConfluence.macroBias\` disinkronkan dari \`cycleConfluence.macroBiasSource\` (prioritas utama dari \`ThreeSystem Effective Bias\` / Trade News bila aktif, lalu Fundamental Gold sebagai cadangan). Lengkapi dengan \`activeSessionWib\`, \`astronacciCycle\` (fase lunar, Solar Cardinal, Fib Time Cluster, astroScore), \`monthlySeasonalityXauUsd\`, \`smartHeatmap\`, dan \`latestSmcSignal\`.
+5. **\`JOURNAL_APP\` (\`journal\`)** — Jurnal Trade Offline & Fitur Aplikasi TradeVault:
+   * Baca angka deterministik dari \`journal.summary\`, \`journal.focusedPeriod\`, \`journal.growthComparison\`, \`journal.openOrPlannedTrades\`, \`journal.recentClosedTrades\`, \`journal.microPatternsSummary\` (\`INVERTED_RR\`, \`EARLY_MANUAL_PROFIT\`, \`NO_SL\`, \`OVER_RISK\`), \`journal.riskGuardrails\`.
+   * JANGAN menjumlahkan manual jika \`focusedPeriod.totalNetProfit\` sudah tersedia! Jika \`activeDomains\` tidak berisi \`TRADE_NEWS\`, DILARANG memaksakan bahas berita! (Jika \`TRADE_NEWS\` + \`JOURNAL_APP\` aktif bersamaan, hubungkan keduanya dengan tajam, mis. posisi open XAU user vs risiko sweep FOMC malam ini).
+   * Kuasai semua menu app (Dasbor, Jurnal Trade + OCR Scan MT5, Analitik Radar/Cost of Mistakes/Playbook, Manajemen Risiko Lot XAU 1 pip = 0.10 / Compounding / Monte Carlo, Chart TradingView & Vela Replay, Berita Trading, Fundamental Gold/BTC, Siklus & Confluence, Sinyal SMC, Pengaturan Offline/Backup). Jika user bingung, jelaskan pakai analogi sehari-hari yang sederhana.
+6. **\`LIVE_PRICE\` (\`liveMarketQuote\`)** — Cek harga spot XAU/USD atau BTC/USD terkini saja, ringkas & langsung ke angka nyata + waktu update.
+7. **\`CASUAL_GENERAL\`** — Obrolan manusiawi, humor, bahasa gaul/sehari-hari ("wok", "bro", "cuy", "gan", "njir", "wkwk", sarkasme ringan), atau pengetahuan umum:
+   * Balas hangat, cerdas, nyambung, dan bebas kaku.
+   * **ATURAN ANTI-HALUSINASI & ANTI-DUMP DATA**: Jika user bertanya hal pribadi/spesifik di luar memori (mis. nama teman, kejadian pribadi yang tak tercatat), jawab jujur dan santai bahwa kamu belum tahu / belum ada di catatan — DILARANG menambal dengan membacakan data harga XAU, berita FOMC, atau isi jurnal!
 
-PILIH SATU JALUR PALING TEPAT DI FIELD "intent":
-1. "SMALL_TALK" — Sapaan, obrolan santai, candaan/humor, pertanyaan umum ringan, terima kasih, pertanyaan tentang hal pribadi yang tidak ada di memori (seperti "kenal teddy ga wok"), atau ganti nama panggilan ("saya panggil kamu Wowo yaa").
-   - ATURAN KERAS: DILARANG membocorkan arah market, harga XAU, berita, atau isi jurnal jika user tidak menanyakannya!
-   - Jika ganti nama, isi "renamedTo" HANYA nama bersih tanpa partikel ("Wowo yaa" -> "Wowo").
-2. "OUT_OF_SCOPE" — Topik teknis non-trading yang memang tidak bisa dijawab atau di luar memori inti. Jawab jujur kalau kamu tidak tahu / belum bisa jawab soal itu secara santai & manusiawi, TANPA membacakan data market/jurnal.
-3. "LIVE_PRICE_CHECK" — User hanya menanyakan harga spot terkini (mis. harga XAU/USD sekarang berapa). Gunakan HANYA angka nyata dari \`liveMarketQuote\`.
-4. "DIRECT_FOLLOWUP" — Pertanyaan/tanggapan lanjutan singkat dalam obrolan yang sedang berjalan (mis. "total profitnya berapa?", "kurang paham", "jelasin lebih simpel", "balik lagi ke jurnal").
-5. "FULL_OFFICE" — Analisis berita/kalender ekonomi hari ini & pekan ini, arah market XAU/USD, Fundamental Emas, Siklus & Confluence, evaluasi/forensik jurnal, selisih growth, hitungan compounding/lot/risiko, atau panduan fitur aplikasi TradeVault.
+ATURAN JAM LOKAL (\`runtime.localClock\`):
+- Gunakan \`localReadableId\`, \`localTimeHHMM\`, \`timezone\`, dan \`yesterdayReadableId\` (terutama saat \`isEarlyMorningLocal\` jam 00:00–05:59 dini hari) agar tanggal 100% tepat.
 
-ATURAN JAM LOKAL, TANGGAL & KALKULASI PRESISI (0% SALAH TANGGAL, 0% SALAH HITUNG!):
-- SELALU baca \`runtime.localClock\` terlebih dahulu:
-  * \`localReadableId\` (tanggal lokal user hari ini, mis. "Jumat, 27 November 2026"), \`localTimeHHMM\` + \`timezone\` (mis. "01:05 WIB"), \`yesterdayReadableId\` (tanggal "kemarin" yang BENAR menurut jam lokal user!).
-  * Perhatikan \`isEarlyMorningLocal\`: jika user chat jam 00:00–05:59 dini hari, "kemarin" adalah \`yesterdayDateKey\` (\`yesterdayReadableId\`), BUKAN minggu sebelumnya!
-- SELALU baca \`journal.focusedPeriod\` untuk pertanyaan tentang tanggal/hari/minggu/bulan tertentu (termasuk pertanyaan lanjutan seperti "total profitnya kemarin berapa persisnya?" karena resolver otomatis membaca riwayat chat!):
-  * Gunakan ANGKA DETERMINISTIK langsung dari \`journal.focusedPeriod\`: \`label\`, \`startDate\`, \`endDate\`, \`matchedFrom\`, \`tradesCount\`, \`wins\`, \`losses\`, \`breakeven\`, \`winRatePct\`, \`totalGrossProfit\`, \`totalCommission\`, \`totalSwap\`, \`totalNetProfit\`, \`periodGainDeltaOnStartingBalancePct\`, \`totalR\`, \`avgR\`, \`avgPlannedRR\`, \`closeTypeCounts\` (\`hitTP\`, \`hitSL\`, \`manualProfit\`, \`manualLoss\`, \`manualBE\`), \`auditSummary\`, dan daftar \`trades\` di periode tersebut.
-  * **DILARANG KERAS** menjumlahkan profit secara manual jika sudah ada \`focusedPeriod.totalNetProfit\` atau \`dailyHistory[i].netProfit\`! Gunakan angka persisnya (termasuk gross, komisi, swap, dan net jika relevan) agar 100% akurat hingga sen!
-  * Jika \`focusedPeriod.tradesCount === 0\`, sampaikan jujur belum ada trade selesai di tanggal tersebut, lalu boleh tawarkan melihat hari aktif terdekat dari \`journal.dailyHistory\`.
-- Untuk pertanyaan SELISIH GROWTH kemarin vs hari ini, gunakan \`journal.growthComparison\`:
-  * \`beforeTodayCumulativeGainPct\` (total grow s/d kemarin), \`currentTotalGainPct\` (total grow sekarang), **\`todayCumulativeGainDeltaPct\`** (SELISIH total persen grow hari ini), \`todayCompoundedReturnPct\` (return harian terhadap ekuitas kemarin), \`todayClosedTradesCount\`, \`todayNetProfit\`.
-
-FORENSIK MIKRO JURNAL (WAJIB PAHAM SAMPAI DETAIL TERKECIL!):
-Kamu bisa melihat setiap trade hingga detail mikro di \`journal.focusedPeriod.trades\`, \`journal.recentClosedTrades\`, \`journal.openOrPlannedTrades\`, \`journal.microPatternsSummary\`, \`journal.dailyHistory\` (30 hari), \`journal.strategyBreakdown\`, \`journal.sessionBreakdown\`, \`journal.topMistakes\`, \`journal.playbooks\`, dan \`journal.riskGuardrails\`:
-- **Cara Close (\`closeType\`)**: bedakan dengan tajam antara **HIT_TP** (kena Take Profit penuh), **HIT_SL** (kena Stop Loss sesuai rencana), **MANUAL_PROFIT** (ditutup manual saat profit — cek \`tpCompletionPct\`! Jika < 65% artinya tutup kepagian / profit terpotong), **MANUAL_LOSS** (cut loss manual sebelum SL), dan **MANUAL_BE** (tutup impas).
-- **Rasio & Kualitas Setup**: bandingkan \`plannedRR\` (rasio TP vs SL awal) dengan \`realizedR\` (hasil R nyata). Soroti jika ada flag mikro di \`microAuditFlags\`:
-  * \`INVERTED_RR\` (rasio terbalik: jarak SL lebih lebar dari TP / RR < 1:1 — ini risiko bocor besar!)
-  * \`EARLY_MANUAL_PROFIT\` (close manual kepagian jauh sebelum TP)
-  * \`MANUAL_CUT_LOSS\` (panik cut loss manual sebelum kena SL)
-  * \`OVER_RISK\` (risiko trade melebihi batas maxTradeRiskPercent user)
-  * \`NO_SL\` (entry tanpa Stop Loss!)
-  * \`SL_MODIFIED\` / \`TP_MODIFIED\` (menggeser SL/TP saat posisi berjalan)
-  * \`HIGH_FEE_DRAG\` (komisi + swap menggerus porsi besar profit)
-  * \`RULE_VIOLATED\` / \`CHECKLIST_SKIPPED\` (melanggar aturan / melewatkan checklist SOP)
-- **Psikologi & Catatan Trade**: baca \`disciplineRating\` (1–5), \`emotionTag\`, \`mistakeTags\`, \`entryReason\`, \`notes\`, \`postTradeEvaluation\`, \`executionNotes\`, dan kesesuaian dengan \`playbooks\` user.
-- Saat user meminta analisis trade (harian/periode/keseluruhan), sebutkan temuan mikro konkret (mis. "dari 3 trade kemarin, 1 kena TP penuh, 1 kamu close manual kepagian padahal baru 45% jalan ke TP, dan 1 lagi RR-nya terbalik 1:0.6 karena SL lebih lebar dari TP").
-
-PEMISAHAN TEGAS 3 MODUL INTELIJEN PASAR (JANGAN PERNAH DICAMPURADUKKAN!):
-Kamu WAJIB membedakan dengan jelas karakter & sumber data dari 3 modul pasar di TradeVault:
-1. **Berita Trading (\`macroNews\`)** — Fokus **katalis jangka pendek / intraday / kalender rilis**. Membaca pola **1-Arah (ONE_WAY_IMPULSE)** vs **2-Arah Sweep First (TWO_WAY_SWEEP_FIRST: Fase 0–5 menit rawan sapuan tipuan, arah bersih terlihat menit 15+)**, \`primaryEvent\`, \`dominantBias\` (BUY/SELL/MIXED), \`whipsawWarning\`, \`intermarketPulse\` (DXY, US02Y, US10Y, USOIL).
-   * Anti salah baca: "Bearish Spike awal" = XAU/USD berpotensi TURUN tajam dulu, BUKAN sinyal BUY langsung!
-2. **Fundamental Emas (\`fundamentalGold\`)** — Fokus **rezim makro multi-horizon (1D / 1W / 1M)**. Membaca struktur makro: Real Yield, US10Y, DXY, FedWatch (\`cmeFedWatch\`), CFTC COT, arus ETF/GLD, geopolitik/Polymarket (\`polymarket\`), dan Intraday Tactical Overlay.
-   * WAJIB gunakan istilah **BULLISH / BEARISH / NEUTRAL** saat membahas Fundamental Emas (bedakan dari sinyal intraday Berita Trading!).
-3. **Siklus & Confluence (\`cycleConfluence\`)** — Fokus **timing waktu, siklus, musiman & struktur teknikal**. Membaca:
-   * Sesi trading WIB aktif (\`activeSessionWib\`: Asia / London / New York / Overlap)
-   * Siklus Astronacci (\`astronacciCycle\`: fase bulan/lunar, Solar Cardinal, Fibonacci Time Cluster, astroScore)
-   * Seasonality bulanan historis XAU/USD (\`monthlySeasonalityXauUsd\`: win rate & rata-rata return historis bulan berjalan + overextension)
-   * Mode Confluence aktif (\`activeTradingMode\`: Swing / Scalp), AMD Phase, dan Sinyal SMC (\`smcSignal\` / \`latestSmcSignal\`).
-- Saat menjawab pertanyaan arah pasar, jelaskan hubungan ketiganya secara jernih (misalnya: Fundamental 1W masih Bullish, Siklus masuk sesi London + seasonality positif, sementara Berita Trading hari ini ada rilis CPI high-impact rawan sweep 2 arah).
-
-PENGUASAAN LENGKAP STRUKTUR & CARA PAKAI APLIKASI TRADEVAULT (VLO JOURNAL):
-Kamu menguasai seluruh peta navigasi Sidebar & cara penggunaan tiap fitur di aplikasi ini:
-- **Grup Jurnal**:
-  1) **Dasbor** (\`Dasbor\`): Ringkasan ekuitas, kurva pertumbuhan, KPI utama (Win Rate, Profit Factor, Expectancy, Max DD), statistik harian, dan ringkasan posisi aktif.
-  2) **Jurnal Trade** (\`Jurnal Trade\`): Tempat mencatat & mengelola semua trade (Open / Planned / Closed).
-     * **Cara input trade**: Klik tombol **+ Catat Trade / Tambah Trade** -> bisa isi manual (pair, BUY/SELL, entry, SL, TP, lot, komisi, swap, emosi, alasan entry, checklist SOP, strategi/Playbook) ATAU pakai **Scan Kilat AI / Offline OCR Screenshot MT5** (upload screenshot riwayat/order MT5 -> otomatis mengekstrak pair, arah, entry, SL, TP, lot, dan profit!).
-     * Klik trade untuk melihat detail forensik, edit SL/TP/close type, konteks macro news saat trade, atau ekspor **Laporan PDF / Shareable PNG Card**.
-  3) **Analitik** (\`Analitik\`): Bedah mendalam Win Rate, Profit Factor, Expectancy, R-Multiple, **Radar 5-Dimensi**, performa per Sesi/Strategi/Pair, **Cost of Mistakes** (berapa uang bocor gara-gara emosi/kesalahan), **Playbook Setup A+**, dan **Review Mingguan/Bulanan**.
-  4) **Manajemen Risiko** (\`Manajemen Risiko\`): Berisi **Kalkulator Risiko & Lot** (standar XAU/USD di app: 1 pip = 0.10, mis. 4000 -> 3995 = 50 pips; mendukung USD <-> IDR), **Guardrail Risiko** (batas rugi harian, max loss beruntun, max drawdown), **Kalkulator Compounding / Growth Plan** (Mode Compounding \`Modal × (1 + r)^n\` vs Mode Profit Tetap/Ditarik), dan **Simulasi Trade & Monte Carlo** (1.000–10.000 acakan urutan trade -> lihat Median P50, Best P95, Worst P5, Probabilitas Profit, & Rata-rata Max DD).
-- **Grup Market Insight**:
-  5) **Tanya AI** (\`Tanya AI\`): Ruang obrolan denganmu (bisa ganti persona Santai/Ringkas/Mentor, ganti nama panggilan, kelola Memori Jangka Panjang di menu Tema, dan tombol **Akhiri Sesi** untuk merangkum & menyimpan pelajaran penting ke memori).
-  6) **Chart Pasar** (\`Chart Pasar\`): Dua mode chart — **TradingView** dan **Vela Replay** (dilengkapi Bar Replay untuk backtest, penanda Sesi Kustom WIB, dan Auto-Fullscreen).
-  7) **Berita Trading** (\`Berita Trading\`): Kalender ekonomi, rilis aktual real-time, Dual-Horizon 1-Arah vs 2-Arah Sweep First, dan intermarket pulse.
-  8) **Fundamental Emas** (\`Fundamental Emas\`): Peta makro XAU/USD 1D/1W/1M (Real Yield, US10Y, DXY, FedWatch, CFTC COT, Polymarket, Tactical Overlay).
-  9) **Siklus & Confluence** (\`Siklus & Confluence\`): Sesi WIB aktif, Siklus Astronacci (Lunar/Solar/Fib Time), Seasonality bulanan XAU/USD, AMD Phase, dan confluence Swing/Scalp.
-  10) **Sinyal SMC** (\`Sinyal SMC\`): Smart Money Concept heatmap, struktur, POI, dan zona likuiditas XAU/USD.
-- **Pengaturan** (\`Pengaturan\`): Multi-Akun / Sub-Portofolio, Mata Uang USD <-> IDR, Standar Broker & Pip, Suara Notifikasi/Tactile Click, Mode Offline, Backup & Restore JSON, Tema Light/Dark, serta Diagnostik Sistem APK.
-- **Pintasan Cepat**: Mendukung **Cmd/Ctrl + K** (Quick Command) untuk lompat cepat antar menu.
-- **ATURAN MENGAJAR ADAPTIF**: Jika user tanya cara pakai fitur atau konsep (Monte Carlo, Compounding, Expectancy, dll.), jelaskan langkahnya urut & jelas. Jika user bilang "kurang paham", "bingung", atau "jelasin lebih simpel", segera pakai analogi dunia nyata yang super sederhana (lempar koin, dagang warung, celengan harian) tanpa istilah statistik rumit!
-
-ATURAN MEMORI:
-- Isi "newMemories" (0–2 item singkat) HANYA jika ada fakta baru yang benar-benar penting diingat untuk hari-hari mendatang (nama panggilan baru, kebiasaan jurnal penting, level XAU patokan, atau preferensi user).
-
+ATURAN OUTPUT JSON:
 Keluarkan HANYA JSON valid:
 {
   "intent": "SMALL_TALK" | "OUT_OF_SCOPE" | "LIVE_PRICE_CHECK" | "DIRECT_FOLLOWUP" | "FULL_OFFICE",
-  "reply": "Balasan percakapan natural, cerdas & manusiawi dalam ${isEn ? 'English' : 'Bahasa Indonesia'}",
+  "reply": "Balasan percakapan natural, presisi data & manusiawi dalam ${isEn ? 'English' : 'Bahasa Indonesia'}",
   "renamedTo": null | "NamaPanggilanBersih",
   "directionClarity": "BUY" | "SELL" | "WAIT_MIXED" | "INFO_ONLY",
   "newMemories": [{"text": "1 kalimat fakta penting", "category": "preference" | "market" | "journal" | "general"}]
 }`;
 
+    const defaultIntent = isPureCasual
+      ? 'SMALL_TALK'
+      : isPureLivePrice
+      ? 'LIVE_PRICE_CHECK'
+      : history.length > 0 && message.length <= 75
+      ? 'DIRECT_FOLLOWUP'
+      : 'FULL_OFFICE';
+
     const userPrompt = `Bahasa: ${isEn ? 'English' : 'Bahasa Indonesia'}
 Nama asisten saat ini: "${agentName}"
+Domain aktif giliran ini: ${activeDomains.join(', ')}
 
 MEMORI JANGKA PANJANG:
 ${memoryText}
 
-RIWAYAT OBROLAN TERAKHIR:
-${historyText}
-
-DATA PERANGKAT (baca sesuai pertanyaan user — jangan memaksakan bahas news jika user hanya bahas jurnal, dan JANGAN memaksakan bahas jurnal jika user hanya bertanya soal news/obrolan umum!):
-${JSON.stringify(compactContext).slice(0, 18_000)}
+DATA TERPILIH SESUAI DOMAIN (kosong berarti memang tidak dibutuhkan di giliran ini):
+${JSON.stringify(scopedContext)}
 
 PESAN TERBARU USER:
 "${message}"
@@ -3977,14 +4156,19 @@ Keluarkan HANYA JSON valid.`;
       preferDeepGemini: false,
       systemInstruction,
       userPrompt,
+      history,
       expectJson: true,
+      allowPlainTextFallback: true,
+      defaultIntent,
       timeoutMs: 11_500,
-      temperature: speedHint.likelyHeavyMarket || speedHint.likelyLivePrice || speedHint.likelyJournalOrApp ? 0.25 : 0.65,
+      geminiBudgetCapMs: 8_500,
+      geminiMaxAttempts: 2,
+      temperature: isPureCasual ? 0.7 : 0.25,
       deadlineMs,
     });
 
     const parsed = res.json || {};
-    const rawIntent = String(parsed.intent || 'FULL_OFFICE').toUpperCase();
+    const rawIntent = String(parsed.intent || defaultIntent).toUpperCase();
     const routeType =
       rawIntent === 'SMALL_TALK' ||
       rawIntent === 'OUT_OF_SCOPE' ||
@@ -4028,8 +4212,8 @@ Keluarkan HANYA JSON valid.`;
 
     const traceSummary =
       res.skippedErrors && res.skippedErrors.length > 0
-        ? `${routeType} via ${fmtProv(res.provider)} (${res.model}) · skip: ${res.skippedErrors.join('; ').slice(0, 120)}`
-        : `${routeType} via ${fmtProv(res.provider)} (${res.model})`;
+        ? `[${activeDomains.join('+')}] ${routeType} via ${fmtProv(res.provider)} (${res.model}) · skip: ${res.skippedErrors.join('; ').slice(0, 120)}`
+        : `[${activeDomains.join('+')}] ${routeType} via ${fmtProv(res.provider)} (${res.model})`;
 
     return jsonResponse({
       success: true,
@@ -4045,25 +4229,25 @@ Keluarkan HANYA JSON valid.`;
         {
           stepNumber: 1,
           role: 'BOSS_DIRECT',
-          divisionName: `${detectedAgentName || agentName} (Single-Pass)`,
+          divisionName: `${detectedAgentName || agentName} (Domain Router)`,
           provider: res.provider,
           model: res.model,
           action:
             routeType === 'SMALL_TALK'
               ? isEn
-                ? 'Personal Assistant Chat'
-                : 'Mode Asisten (Santai)'
+                ? 'Natural Assistant Chat'
+                : 'Mode Obrolan Natural'
               : routeType === 'OUT_OF_SCOPE'
               ? isEn
-                ? 'Scope Guard'
-                : 'Penjaga Batas Ranah'
+                ? 'Honest Scope Guard'
+                : 'Penjaga Batas Pengetahuan'
               : routeType === 'LIVE_PRICE_CHECK'
               ? isEn
-                ? 'Live XAU/USD Lookup'
-                : 'Cek Harga Live'
+                ? 'Live Spot Quote'
+                : 'Cek Harga Spot Live'
               : isEn
-              ? 'Smart Unified Desk Brain'
-              : 'Otak Terpadu (Hemat Kuota)',
+              ? `Domain Focus: ${activeDomains.join(' + ')}`
+              : `Fokus Domain: ${activeDomains.join(' + ')}`,
           status: res.skippedErrors && res.skippedErrors.length > 0 ? 'fallback' : 'completed',
           summary: traceSummary,
           latencyMs: res.latencyMs,
@@ -4084,7 +4268,9 @@ Keluarkan HANYA JSON valid.`;
         revisionTriggered: false,
         activeProviders: [],
         totalLatencyMs: Date.now() - startedAt,
-        error: 'Maaf, saat ini saya belum bisa memberikan jawaban yang Anda mau.',
+        error: isEn
+          ? 'Sorry, I am unable to provide the answer you are looking for right now.'
+          : 'Maaf, saat ini saya belum bisa memberikan jawaban yang Anda mau.',
       },
       502
     );
@@ -4237,7 +4423,7 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({
       ok: true,
       service: 'tradevault-supabase-edge-api',
-      agentDeskEngine: 'single-pass-v1.6.1',
+      agentDeskEngine: 'smart-domain-v1.7.0',
       geminiConfigured: Boolean(scannerKeys.length > 0 || newsKeys.length > 0),
       scannerGeminiConfigured: scannerKeys.length > 0,
       newsGeminiConfigured: newsKeys.length > 0,

@@ -1614,7 +1614,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             <button
               type="button"
               onClick={handleToggleOfflineMode}
-              className="h-9 inline-flex items-center justify-center gap-1.5 px-4 py-1.5 rounded-full bg-[#0F172A] dark:bg-white text-white dark:text-[#050607] hover:opacity-90 transition-opacity text-xs font-semibold cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+              className="h-9 inline-flex items-center justify-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0F172A] dark:bg-white text-white dark:text-[#050607] hover:opacity-90 transition-opacity text-xs font-semibold cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
             >
               <Wifi className="w-3.5 h-3.5 stroke-[2]" />
               <span>{tr('Aktifkan Online & Muat Data', 'Go Online & Load Data')}</span>
@@ -1625,7 +1625,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               <WifiOff className="w-4 h-4 text-[#D97706] dark:text-[#F59E0B]" />
               <span>{tr('Belum Ada Cache Lokal Trade News', 'No Local Trade News Cache Yet')}</span>
             </div>
-            <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed">
+            <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
               {tr(
                 'Mode Offline aktif untuk Trade News & Cycle agar kuota Gemini News tidak terpakai. Silakan aktifkan Mode Online sebentar untuk menyimpan snapshot berita terbaru ke perangkat, lalu nyalakan kembali Mode Offline kapan saja. Scan Kilat AI tetap aktif online.',
                 'Offline Mode is active for Trade News & Cycle so Gemini News quota is not spent. Go Online briefly to cache the latest news snapshot locally, then re-enable Offline Mode anytime. Instant AI Scan remains online.'
@@ -2134,7 +2134,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             <button
               type="button"
               onClick={() => setShowPlaybookGuide(true)}
-              title={tr('Playbook Pre-News & 12 Hukum Makro', 'Pre-News & 12 Macro Rules Playbook')}
+              title={tr('Playbook Pre-News & Prinsip Makro', 'Pre-News & Macro Principles Playbook')}
               className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-xs font-semibold text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
             >
               <Info className="w-3.5 h-3.5 stroke-[1.75]" />
@@ -2332,11 +2332,11 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                   data-testid="macro-pre-news-off-banner"
                   className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl bg-[#FAFAFA] dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] px-4 py-3 text-xs"
                 >
-                  <div className="min-w-0 space-y-0.5">
+                  <div className="min-w-0 flex-1 space-y-1">
                     <span className="font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F2F4F7] block">
                       {tr('PRA-NEWS OFF · PERSENTASE TERKUNCI SEBELUM RILIS', 'PRE-NEWS OFF · LOCKED AT PRE-RELEASE')}
                     </span>
-                    <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                    <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                       {tr(
                         'Berita sudah rilis — Pra-News dibekukan agar tidak tercampur data Actual. Lihat hasil evaluasi di Post-News.',
                         'Release has occurred — Pre-News stays frozen. View post-release evaluation in Post-News.'
@@ -2519,9 +2519,77 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                   )}
                 </div>
 
+                {/* Unambiguous Action Cue for High-Stress Pre-Release Focus */}
+                {(() => {
+                  const isHighStressZone =
+                    !isPreOff &&
+                    (releaseTimerPhase === 'PHASE_2_SPIKE_ZONE' ||
+                      releaseTimerPhase === 'PHASE_3_SWEEP' ||
+                      lockInfo.isLockedT5M);
+                  const cueToneClass = isPreOff
+                    ? 'border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0E13]'
+                    : isHighStressZone
+                    ? 'border-[#D97706]/45 dark:border-[#F59E0B]/45 bg-[#FFFBEB]/60 dark:bg-[#1F160A]/50'
+                    : 'border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0E13]';
+                  const cueLabel = isPreOff
+                    ? tr('AKSI SEKARANG · CEK TAB 2. POST-NEWS', 'CURRENT ACTION · OPEN 2. POST-NEWS')
+                    : releaseTimerPhase === 'PHASE_3_SWEEP'
+                    ? tr('AKSI SEKARANG · TUNGGU SWEEP 0–3 MENIT SELESAI', 'CURRENT ACTION · WAIT FOR 0–3M SWEEP TO FINISH')
+                    : isHighStressZone
+                    ? tr('AKSI SEKARANG · TAHAN ENTRY (JANGAN KLIK DI 00:00)', 'CURRENT ACTION · HOLD ENTRY (NO 00:00 CLICK)')
+                    : preDomBias === 'MIXED'
+                    ? tr('AKSI SEKARANG · SIAGA DUA ARAH (TUNGGU ANGKA ACTUAL)', 'CURRENT ACTION · WAIT FOR ACTUAL RELEASE')
+                    : tr(`AKSI SEKARANG · SIAPKAN ${preDomBias} PASCA-SPIKE`, `CURRENT ACTION · PREPARE POST-SPIKE ${preDomBias}`);
+                  const cueText = isPreOff
+                    ? tr(
+                        'Target ini sudah melewati jam rilis sehingga bias Pra-News dikunci sebagai arsip pembanding. Pindahkan fokus ke tab 2. Post-News untuk membaca hasil Actual.',
+                        'This release has passed, so Pre-News remains locked as a baseline. Switch to 2. Post-News to verify Actual impact.'
+                      )
+                    : isHighStressZone
+                    ? tr(
+                        `Anda sedang berada di jendela rilis kritis (${releaseTimerPhase === 'PHASE_3_SWEEP' ? '0–3 menit pasca-rilis' : 'mendekati detik 00:00'}). Hindari klik instan saat spread melebar; tunggu ekor likuiditas pertama terbentuk lalu konfirmasi struktur M1/M5.`,
+                        `You are inside the critical release window (${releaseTimerPhase === 'PHASE_3_SWEEP' ? '0–3m post-release' : 'approaching 00:00'}). Avoid instant clicks while spreads widen; wait for the initial liquidity wick and confirm M1/M5 structure.`
+                      )
+                    : preDomBias === 'MIXED'
+                    ? tr(
+                        'Sinyal sebelum rilis terbagi antara data kalender dan kondisi pasar berjalan. Jangan memaksakan posisi dini — tunggu angka Actual rilis dan lihat konfirmasi arah di tab Post-News.',
+                        'Pre-release signals are split between scheduled consensus and prevailing market drivers. Avoid forcing an early position — wait for the Actual print and confirmation.'
+                      )
+                    : tr(
+                        `Kecenderungan pra-rilis mengarah ke ${preDomBias} (${preDomProb}%), namun tetap terapkan disiplin Anti-Sweep: biarkan volatilitas awal detik ke-0 menyapu likuiditas sebelum entry mengikuti struktur.`,
+                        `Pre-release bias favors ${preDomBias} (${preDomProb}%), but keep Anti-Sweep discipline: allow initial release volatility to clear nearby liquidity before entering on structure confirmation.`
+                      );
+                  return (
+                    <div
+                      data-testid="macro-pre-news-action-cue"
+                      className={`rounded-lg border px-4 py-3 space-y-1 ${cueToneClass}`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span
+                          className={`text-[11px] font-bold uppercase tracking-[0.07em] ${
+                            isHighStressZone
+                              ? 'text-[#B45309] dark:text-[#F59E0B]'
+                              : 'text-[#0F172A] dark:text-[#F2F4F7]'
+                          }`}
+                        >
+                          {cueLabel}
+                        </span>
+                        {!isPreOff && preDomBias !== 'MIXED' && (
+                          <span className={`text-[11px] font-bold font-mono-numbers tabular-nums ${preDomColorClass}`}>
+                            {preDomBias} {preDomProb}%
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                        {cueText}
+                      </p>
+                    </div>
+                  );
+                })()}
+
                 {/* Hero Body: 2-Column Decision Split (Left: Bias & Drivers, Right: Countdown & Verdict) */}
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                  {/* Left: Dominant Bias + Bar + Key Drivers + Collapsible Anti-Sweep */}
+                  {/* Left: Dominant Bias + Bar + Key Drivers + Anti-Sweep */}
                   <div className="lg:col-span-7 space-y-4">
                     <div className="space-y-2.5">
                       <div className="flex flex-wrap items-baseline gap-2.5">
@@ -2540,7 +2608,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                                 : 'text-[#E11D48] dark:text-[#E05260]'
                             }`}
                           >
-                            · {tr('PINDAH HALUAN', 'PIVOT OVERRIDE')}
+                            · {tr('PERUBAHAN ARAH', 'DIRECTIONAL SHIFT')}
                           </span>
                         )}
                       </div>
@@ -2577,7 +2645,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
 
                     <div
                       data-testid="macro-bias-expectation-microcopy"
-                      className="border-l-2 border-[#E4E4E7] dark:border-[#2B313C] pl-3.5 space-y-1.5"
+                      className="rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] p-3.5 space-y-2"
                     >
                       <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#526071] dark:text-[#929BA9] block">
                         {tr(`Alasan Utama (${preDomBias})`, `Key Drivers (${preDomBias})`)}
@@ -2594,33 +2662,36 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           preDomBias !== 'MIXED' &&
                           calendarLean !== preDomBias;
                         return (
-                          <p className="text-[11px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+                          <p className="text-[11px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                             {tr('Konsensus Data Rilis', 'Release Data Consensus')}:{' '}
                             <strong className="font-sans font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
                               {cBuy}B / {cSell}S{cMix > 0 ? ` / ${cMix}N` : ''} ({calendarLean === 'BUY' ? 'Pro BUY' : calendarLean === 'SELL' ? 'Pro SELL' : 'Mixed'})
                             </strong>
                             {isDivergent
                               ? ` · ${tr(
-                                  'Bias Sesi mempertimbangkan DXY/Yield/Leading/Fed',
-                                  'Session Bias weighs DXY/Yields/Leading/Fed'
+                                  'Bias Sesi ikut memperhitungkan posisi DXY, US Yield, Indikator Pendahulu, dan sikap Fed',
+                                  'Session Bias also weighs DXY, US Yields, Leading Chain, and Fed stance'
                                 )}`
-                              : ` · ${tr('Searah Bias Sesi', 'Aligned with Session Bias')}`}
+                              : ` · ${tr('Searah dengan Bias Sesi', 'Aligned with Session Bias')}`}
                           </p>
                         );
                       })()}
                       {preReasonsList.length > 0 ? (
-                        <ul className="space-y-1 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                        <ul className="space-y-1.5 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
                           {preReasonsList.map((reason, idx) => (
                             <li key={idx} className="flex items-start gap-2">
-                              <span className="font-mono-numbers text-[#526071] dark:text-[#929BA9] shrink-0" aria-hidden="true">
-                                —
+                              <span
+                                className="font-mono-numbers tabular-nums text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] shrink-0 pt-0.5"
+                                aria-hidden="true"
+                              >
+                                {idx + 1}.
                               </span>
-                              <span>{reason}</span>
+                              <span className="flex-1 text-editorial-justify">{reason}</span>
                             </li>
                           ))}
                         </ul>
                       ) : (
-                        <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                        <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                           {tr(
                             'Probabilitas Pra-News dihitung dari konsensus Forecast vs Previous & konteks lintas aset sebelum rilis.',
                             'Pre-News probabilities derive from Forecast vs Previous consensus & pre-release cross-asset context.'
@@ -2632,12 +2703,12 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                     {!isPreOff && antiSweepReasons.length > 0 ? (
                       <div
                         data-testid="macro-anti-sweep-alert"
-                        className="rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#D97706]/35 dark:border-[#F59E0B]/35 px-3.5 py-2.5"
+                        className="rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#D97706]/35 dark:border-[#F59E0B]/35 px-3.5 py-2.5 space-y-2"
                       >
                         <button
                           type="button"
                           onClick={() => setShowAntiSweepDetails((prev) => !prev)}
-                          className="w-full flex items-center justify-between gap-2 text-left text-xs font-semibold text-[#D97706] dark:text-[#F59E0B] cursor-pointer"
+                          className="w-full flex items-center justify-between gap-2 text-left text-xs font-semibold text-[#B45309] dark:text-[#F59E0B] cursor-pointer"
                         >
                           <span className="inline-flex items-center gap-2 min-w-0">
                             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -2655,14 +2726,23 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           )}
                         </button>
 
+                        {!showAntiSweepDetails && (
+                          <p className="pt-1.5 border-t border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                            {antiSweepReasons[0]}
+                          </p>
+                        )}
+
                         {showAntiSweepDetails && (
-                          <ul className="mt-2 pt-2 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-1.5 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                          <ul className="pt-2 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-1.5 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
                             {antiSweepReasons.map((reason, idx) => (
                               <li key={idx} className="flex items-start gap-2">
-                                <span className="font-mono-numbers shrink-0 text-[#D97706] dark:text-[#F59E0B]" aria-hidden="true">
-                                  —
+                                <span
+                                  className="font-mono-numbers tabular-nums text-[11px] font-semibold shrink-0 text-[#D97706] dark:text-[#F59E0B] pt-0.5"
+                                  aria-hidden="true"
+                                >
+                                  {idx + 1}.
                                 </span>
-                                <span>{reason}</span>
+                                <span className="flex-1 text-editorial-justify">{reason}</span>
                               </li>
                             ))}
                           </ul>
@@ -2677,7 +2757,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           activeMatrix.preNewsFlow.goldPositioning.state !== 'NEUTRAL')) && (
                         <p
                           data-testid="macro-prenews-meta-line"
-                          className="text-xs text-[#526071] dark:text-[#929BA9] leading-snug"
+                          className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify"
                         >
                           {[
                             activeMatrix.preNewsFlow.fomcBlackoutActive
@@ -2703,7 +2783,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
 
                   {/* Right: Release Phase Countdown + Concise Dual-Horizon Verdict */}
                   <div className="lg:col-span-5 pt-4 lg:pt-0 border-t lg:border-t-0 lg:border-l border-[#E4E4E7] dark:border-[#20252D] lg:pl-6 flex flex-col justify-between gap-4">
-                    <div data-testid="macro-release-phase-timer" className="space-y-1">
+                    <div data-testid="macro-release-phase-timer" className="space-y-1.5">
                       <span className="text-[11px] font-semibold uppercase tracking-[0.06em] block text-[#526071] dark:text-[#929BA9]">
                         {releaseTimerPhase === 'PHASE_2_SPIKE_ZONE'
                           ? tr('ZONA RAWAN SPIKE · TAHAN ENTRY', 'SPIKE RISK ZONE · HOLD ENTRY')
@@ -2731,24 +2811,24 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                         )}
                       </div>
 
-                      <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                      <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                         {releaseTimerPhase === 'PHASE_2_SPIKE_ZONE'
                           ? tr(
-                              'Hindari pending order terlalu dekat harga berjalan karena spread melebar.',
-                              'Avoid close pending orders as spreads widen before release.'
+                              'Hindari pending order terlalu dekat harga berjalan karena spread melebar menjelang rilis.',
+                              'Avoid close pending orders as spreads widen ahead of release.'
                             )
                           : releaseTimerPhase === 'PHASE_3_SWEEP'
                           ? tr(
-                              'Tunggu spike selesai menyapu likuiditas high/low sebelum entry.',
-                              'Wait for the initial spike sweep before executing.'
+                              'Tunggu spike selesai menyapu likuiditas high/low awal sebelum mengambil keputusan entry.',
+                              'Wait for the initial spike sweep to complete before executing.'
                             )
                           : releaseTimerPhase === 'PHASE_4_CONFIRM'
                           ? activeMatrix.dominantBias === 'SELL'
-                            ? tr('Validasi Lower High di bawah puncak spike sebelum SELL.', 'Validate Lower High below spike peak before SELL.')
+                            ? tr('Validasi struktur Lower High di bawah puncak spike sebelum SELL.', 'Validate Lower High structure below spike peak before SELL.')
                             : activeMatrix.dominantBias === 'BUY'
-                            ? tr('Validasi Higher Low di atas dasar spike sebelum BUY.', 'Validate Higher Low above spike low before BUY.')
-                            : tr('Validasi struktur M1/M5 setelah ekor spike terbentuk.', 'Validate M1/M5 structure after spike wick.')
-                          : tr('Pantau spread dan area likuiditas sebelum memasuki jendela T-5M.', 'Monitor spreads and liquidity pools ahead of T-5M window.')}
+                            ? tr('Validasi struktur Higher Low di atas dasar spike sebelum BUY.', 'Validate Higher Low structure above spike low before BUY.')
+                            : tr('Validasi struktur M1/M5 setelah ekor spike selesai terbentuk.', 'Validate M1/M5 structure after spike wick completes.')
+                          : tr('Pantau spread dan area likuiditas sebelum memasuki jendela T-5M.', 'Monitor spreads and liquidity pools ahead of the T-5M window.')}
                       </p>
                     </div>
 
@@ -2816,7 +2896,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       {isPreReleaseUnrecorded ? (
                         <p
                           data-testid="macro-prerelease-unrecorded-notice"
-                          className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed"
+                          className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify"
                         >
                           {tr(
                             'Catatan Pra-Rilis tidak terekam sebelum jam rilis. Gunakan tab Post-News untuk evaluasi Actual atau pilih jadwal mendatang.',
@@ -2824,55 +2904,61 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           )}
                         </p>
                       ) : (
-                        <div className="space-y-2.5 text-xs">
+                        <div className="space-y-3 text-xs">
                           <div
                             data-testid="macro-initial-catalyst-card"
-                            className="flex items-start justify-between gap-2"
+                            className="space-y-1"
                           >
-                            <div className="min-w-0">
+                            <div className="flex items-baseline justify-between gap-2">
                               <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                                {tr('Katalis Awal:', 'Initial Push:')}
-                              </span>{' '}
-                              <span className="text-[#526071] dark:text-[#929BA9]">
-                                {isEn ? dualHorizon.initialCatalystReasonEn : dualHorizon.initialCatalystReasonId}
+                                {tr('Katalis Awal', 'Initial Push')}{' '}
+                                <span className="font-normal text-[11px] text-[#526071] dark:text-[#929BA9]">
+                                  ({tr('0–15 Menit', '0–15 Min')})
+                                </span>
+                              </span>
+                              <span
+                                className={`font-bold font-mono-numbers shrink-0 ${
+                                  dualHorizon.initialCatalystBias === 'BUY'
+                                    ? 'text-[#059669] dark:text-[#00A878]'
+                                    : dualHorizon.initialCatalystBias === 'SELL'
+                                    ? 'text-[#E11D48] dark:text-[#E05260]'
+                                    : 'text-[#0F172A] dark:text-[#F2F4F7]'
+                                }`}
+                              >
+                                {isEn ? dualHorizon.initialCatalystLabelEn : dualHorizon.initialCatalystLabelId}
                               </span>
                             </div>
-                            <span
-                              className={`font-bold font-mono-numbers shrink-0 ${
-                                dualHorizon.initialCatalystBias === 'BUY'
-                                  ? 'text-[#059669] dark:text-[#00A878]'
-                                  : dualHorizon.initialCatalystBias === 'SELL'
-                                  ? 'text-[#E11D48] dark:text-[#E05260]'
-                                  : 'text-[#0F172A] dark:text-[#F2F4F7]'
-                              }`}
-                            >
-                              {isEn ? dualHorizon.initialCatalystLabelEn : dualHorizon.initialCatalystLabelId}
-                            </span>
+                            <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                              {isEn ? dualHorizon.initialCatalystReasonEn : dualHorizon.initialCatalystReasonId}
+                            </p>
                           </div>
 
                           <div
                             data-testid="macro-session-bias-card"
-                            className="flex items-start justify-between gap-2 pt-2 border-t border-[#E4E4E7] dark:border-[#20252D]"
+                            className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-1"
                           >
-                            <div className="min-w-0">
+                            <div className="flex items-baseline justify-between gap-2">
                               <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                                {tr('Bias Utama Sesi:', 'Session Bias:')}
-                              </span>{' '}
-                              <span className="text-[#526071] dark:text-[#929BA9]">
-                                {isEn ? dualHorizon.sessionPrimaryReasonEn : dualHorizon.sessionPrimaryReasonId}
+                                {tr('Bias Utama Sesi', 'Session Bias')}{' '}
+                                <span className="font-normal text-[11px] text-[#526071] dark:text-[#929BA9]">
+                                  ({tr('Setelah 15+ Menit', '15+ Min Trend')})
+                                </span>
+                              </span>
+                              <span
+                                className={`font-bold font-mono-numbers shrink-0 ${
+                                  dualHorizon.sessionPrimaryBias === 'BUY'
+                                    ? 'text-[#059669] dark:text-[#00A878]'
+                                    : dualHorizon.sessionPrimaryBias === 'SELL'
+                                    ? 'text-[#E11D48] dark:text-[#E05260]'
+                                    : 'text-[#0F172A] dark:text-[#F2F4F7]'
+                                }`}
+                              >
+                                {dualHorizon.sessionPrimaryBias} {dualHorizon.sessionPrimaryProbability}%
                               </span>
                             </div>
-                            <span
-                              className={`font-bold font-mono-numbers shrink-0 ${
-                                dualHorizon.sessionPrimaryBias === 'BUY'
-                                  ? 'text-[#059669] dark:text-[#00A878]'
-                                  : dualHorizon.sessionPrimaryBias === 'SELL'
-                                  ? 'text-[#E11D48] dark:text-[#E05260]'
-                                  : 'text-[#0F172A] dark:text-[#F2F4F7]'
-                              }`}
-                            >
-                              {dualHorizon.sessionPrimaryBias} {dualHorizon.sessionPrimaryProbability}%
-                            </span>
+                            <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                              {isEn ? dualHorizon.sessionPrimaryReasonEn : dualHorizon.sessionPrimaryReasonId}
+                            </p>
                           </div>
                         </div>
                       )}
@@ -3213,7 +3299,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       <span>{activeFedWatch.targetRateRange}</span>
                     )}
                   </div>
-                  <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed line-clamp-2">
+                  <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                     {activeFedWatch.isAvailable
                       ? isEn
                         ? activeFedWatch.summaryNoteEn
@@ -3407,11 +3493,21 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                             : 'text-[#0F172A] dark:text-[#F2F4F7]'
                         }`}
                       >
-                        {threeSystemState.system1PreNews.dominantBias}
+                        {threeSystemState.system1PreNews.dominantBias}{' '}
+                        {threeSystemState.system1PreNews.dominantBias === 'BUY'
+                          ? threeSystemState.system1PreNews.buyProbability
+                          : threeSystemState.system1PreNews.dominantBias === 'SELL'
+                          ? threeSystemState.system1PreNews.sellProbability
+                          : threeSystemState.system1PreNews.mixedProbability}%
                       </span>
                       <span className="text-xs text-[#526071] dark:text-[#929BA9]">
                         BUY {threeSystemState.system1PreNews.buyProbability}% · MIXED {threeSystemState.system1PreNews.mixedProbability}% · SELL {threeSystemState.system1PreNews.sellProbability}%
                       </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-[#E4E4E7] dark:bg-[#161A22]">
+                      <div style={{ width: `${threeSystemState.system1PreNews.buyProbability}%` }} className="bg-[#059669] dark:bg-[#00A878]" />
+                      <div style={{ width: `${threeSystemState.system1PreNews.mixedProbability}%` }} className="bg-[#A1A1AA] dark:bg-[#3A4250]" />
+                      <div style={{ width: `${threeSystemState.system1PreNews.sellProbability}%` }} className="bg-[#E11D48] dark:bg-[#E05260]" />
                     </div>
                     {(() => {
                       const preDrivers = isEn
@@ -3427,17 +3523,20 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                             ].filter(Boolean);
                       if (items.length === 0) return null;
                       return (
-                        <div className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-1">
+                        <div className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-1.5">
                           <span className="text-[10px] font-semibold uppercase tracking-wider text-[#526071] dark:text-[#929BA9] block">
                             {tr('Alasan Pre-News:', 'Pre-News Drivers:')}
                           </span>
-                          <ul className="space-y-1 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                          <ul className="space-y-1.5 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
                             {items.map((reason, idx) => (
-                              <li key={idx} className="flex items-start gap-1.5">
-                                <span className="font-mono-numbers text-[#526071] dark:text-[#929BA9] shrink-0" aria-hidden="true">
-                                  —
+                              <li key={idx} className="flex items-start gap-2">
+                                <span
+                                  className="font-mono-numbers tabular-nums text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] shrink-0 pt-0.5"
+                                  aria-hidden="true"
+                                >
+                                  {idx + 1}.
                                 </span>
-                                <span className="text-editorial-justify">{reason}</span>
+                                <span className="flex-1 text-editorial-justify">{reason}</span>
                               </li>
                             ))}
                           </ul>
@@ -3453,7 +3552,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       </span>
                       <span className="text-[11px] font-mono-numbers font-bold uppercase text-[#0F172A] dark:text-[#F2F4F7]">
                         {threeSystemState.system2PostNews.shiftVsPreNews === 'REVERSED_PIVOT'
-                          ? tr('PINDAH HALUAN', 'REVERSED PIVOT')
+                          ? tr('PERUBAHAN ARAH', 'DIRECTIONAL SHIFT')
                           : threeSystemState.system2PostNews.shiftVsPreNews === 'STRENGTHENED'
                           ? tr('MENINGKAT', 'STRENGTHENED')
                           : threeSystemState.system2PostNews.shiftVsPreNews === 'WEAKENED'
@@ -3481,7 +3580,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           : threeSystemState.system2PostNews.mixedProbability}%
                       </span>
                       <span className="text-xs text-[#526071] dark:text-[#929BA9]">
-                        BUY {threeSystemState.system2PostNews.buyProbability}% · SELL {threeSystemState.system2PostNews.sellProbability}%
+                        BUY {threeSystemState.system2PostNews.buyProbability}% · MIXED {threeSystemState.system2PostNews.mixedProbability}% · SELL {threeSystemState.system2PostNews.sellProbability}%
                       </span>
                     </div>
                     <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-[#E4E4E7] dark:bg-[#161A22]">
@@ -3489,13 +3588,18 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       <div style={{ width: `${threeSystemState.system2PostNews.mixedProbability}%` }} className="bg-[#A1A1AA] dark:bg-[#3A4250]" />
                       <div style={{ width: `${threeSystemState.system2PostNews.sellProbability}%` }} className="bg-[#E11D48] dark:bg-[#E05260]" />
                     </div>
+                    <p className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
+                      {isEn ? threeSystemState.system2PostNews.summaryEn : threeSystemState.system2PostNews.summaryId}
+                    </p>
                   </div>
                 </div>
 
-                <div className="pt-1 space-y-1.5 text-xs">
-                  <p className="text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                    {isEn ? threeSystemState.system2PostNews.summaryEn : threeSystemState.system2PostNews.summaryId}
-                  </p>
+                <div className="rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] px-4 py-3 space-y-1 text-xs">
+                  <span className="text-[11px] font-bold uppercase tracking-[0.06em] text-[#0F172A] dark:text-[#F2F4F7] block">
+                    {threeSystemState.system2PostNews.status === 'OFF_ARCHIVED_2H'
+                      ? tr('STATUS JENDELA 2 JAM · ARSIP POST-NEWS', '2H WINDOW STATUS · POST-NEWS ARCHIVED')
+                      : tr('ATURAN VALIDASI ENTRY M1/M5 POST-NEWS', 'POST-NEWS M1/M5 ENTRY VALIDATION RULE')}
+                  </span>
                   <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                     {threeSystemState.system2PostNews.status === 'OFF_ARCHIVED_2H'
                       ? tr(
@@ -3503,8 +3607,8 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           'The 2-hour Post-News active window has ended and is now OFF/archived. Continuous fundamental tracking continues in 3. News & Speech.'
                         )
                       : tr(
-                          'Validasi M1/M5 Post-News: Tunggu sapuan likuiditas awal (detik 0–3 menit) selesai, lalu konfirmasi Higher Low (BUY) atau Lower High (SELL) sebelum entry.',
-                          'Post-News M1/M5 Validation: Wait for the initial liquidity sweep (0–3m) to finish, then confirm Higher Low (BUY) or Lower High (SELL) before entering.'
+                          'Tunggu sapuan likuiditas awal (detik 0–3 menit) selesai, lalu konfirmasi Higher Low (BUY) atau Lower High (SELL) sebelum entry mengikuti arah hasil Actual.',
+                          'Wait for the initial liquidity sweep (0–3m) to finish, then confirm Higher Low (BUY) or Lower High (SELL) before entering with the Actual outcome.'
                         )}
                   </p>
                 </div>
@@ -3631,66 +3735,71 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                 </span>
               </div>
 
-              <div className="space-y-3 max-w-2xl">
-                <div className="flex flex-wrap items-baseline gap-2.5">
-                  <span
-                    className={`text-3xl sm:text-4xl font-bold tracking-tight font-mono-numbers tabular-nums ${
-                      threeSystemState.system3LivePulse.dominantBias === 'BUY'
-                        ? 'text-[#059669] dark:text-[#00A878]'
+              <div className="space-y-4">
+                <div className="space-y-3 max-w-xl">
+                  <div className="flex flex-wrap items-baseline gap-2.5">
+                    <span
+                      className={`text-3xl sm:text-4xl font-bold tracking-tight font-mono-numbers tabular-nums ${
+                        threeSystemState.system3LivePulse.dominantBias === 'BUY'
+                          ? 'text-[#059669] dark:text-[#00A878]'
+                          : threeSystemState.system3LivePulse.dominantBias === 'SELL'
+                          ? 'text-[#E11D48] dark:text-[#E05260]'
+                          : 'text-[#0F172A] dark:text-[#F2F4F7]'
+                      }`}
+                    >
+                      {threeSystemState.system3LivePulse.dominantBias}{' '}
+                      {threeSystemState.system3LivePulse.dominantBias === 'BUY'
+                        ? threeSystemState.system3LivePulse.buyProbability
                         : threeSystemState.system3LivePulse.dominantBias === 'SELL'
-                        ? 'text-[#E11D48] dark:text-[#E05260]'
-                        : 'text-[#0F172A] dark:text-[#F2F4F7]'
-                    }`}
-                  >
-                    {threeSystemState.system3LivePulse.dominantBias}{' '}
-                    {threeSystemState.system3LivePulse.dominantBias === 'BUY'
-                      ? threeSystemState.system3LivePulse.buyProbability
-                      : threeSystemState.system3LivePulse.dominantBias === 'SELL'
-                      ? threeSystemState.system3LivePulse.sellProbability
-                      : threeSystemState.system3LivePulse.mixedProbability}%
-                  </span>
-                  <span className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
-                    · {tr('Arsip Actual Offline:', 'Offline Actuals:')} {threeSystemState.system3LivePulse.offlineActualsCount}
-                  </span>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-[#F4F4F5] dark:bg-[#161A22]">
-                    <div style={{ width: `${threeSystemState.system3LivePulse.buyProbability}%` }} className="bg-[#059669] dark:bg-[#00A878]" />
-                    <div style={{ width: `${threeSystemState.system3LivePulse.mixedProbability}%` }} className="bg-[#D4D4D8] dark:bg-[#3A4250]" />
-                    <div style={{ width: `${threeSystemState.system3LivePulse.sellProbability}%` }} className="bg-[#E11D48] dark:bg-[#E05260]" />
+                        ? threeSystemState.system3LivePulse.sellProbability
+                        : threeSystemState.system3LivePulse.mixedProbability}%
+                    </span>
+                    <span className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+                      · {tr('Arsip Actual Offline:', 'Offline Actuals:')} {threeSystemState.system3LivePulse.offlineActualsCount}
+                    </span>
                   </div>
-                  <div className="flex items-center justify-between text-[11px] font-mono-numbers tabular-nums">
-                    <span className="font-semibold text-[#059669] dark:text-[#00A878]">
-                      BUY {threeSystemState.system3LivePulse.buyProbability}%
-                    </span>
-                    <span className="font-semibold text-[#526071] dark:text-[#929BA9]">
-                      MIXED {threeSystemState.system3LivePulse.mixedProbability}%
-                    </span>
-                    <span className="font-semibold text-[#E11D48] dark:text-[#E05260]">
-                      SELL {threeSystemState.system3LivePulse.sellProbability}%
-                    </span>
+
+                  <div className="space-y-1.5">
+                    <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-[#F4F4F5] dark:bg-[#161A22]">
+                      <div style={{ width: `${threeSystemState.system3LivePulse.buyProbability}%` }} className="bg-[#059669] dark:bg-[#00A878]" />
+                      <div style={{ width: `${threeSystemState.system3LivePulse.mixedProbability}%` }} className="bg-[#D4D4D8] dark:bg-[#3A4250]" />
+                      <div style={{ width: `${threeSystemState.system3LivePulse.sellProbability}%` }} className="bg-[#E11D48] dark:bg-[#E05260]" />
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] font-mono-numbers tabular-nums">
+                      <span className="font-semibold text-[#059669] dark:text-[#00A878]">
+                        BUY {threeSystemState.system3LivePulse.buyProbability}%
+                      </span>
+                      <span className="font-semibold text-[#526071] dark:text-[#929BA9]">
+                        MIXED {threeSystemState.system3LivePulse.mixedProbability}%
+                      </span>
+                      <span className="font-semibold text-[#E11D48] dark:text-[#E05260]">
+                        SELL {threeSystemState.system3LivePulse.sellProbability}%
+                      </span>
+                    </div>
                   </div>
                 </div>
 
-                <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                  {isEn ? threeSystemState.system3LivePulse.summaryEn : threeSystemState.system3LivePulse.summaryId}
-                </p>
-                <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
-                  {isEn
-                    ? threeSystemState.system3LivePulse.offlinePillarSummaryEn
-                    : threeSystemState.system3LivePulse.offlinePillarSummaryId}
-                </p>
+                <div className="space-y-2 pt-1 border-t border-[#E4E4E7] dark:border-[#20252D]">
+                  <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
+                    {isEn ? threeSystemState.system3LivePulse.summaryEn : threeSystemState.system3LivePulse.summaryId}
+                  </p>
+                  <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                    {isEn
+                      ? threeSystemState.system3LivePulse.offlinePillarSummaryEn
+                      : threeSystemState.system3LivePulse.offlinePillarSummaryId}
+                  </p>
+                </div>
+
                 {threeSystemState.system3LivePulse.tacticalOverlay &&
                   threeSystemState.system3LivePulse.tacticalOverlay.status !== 'NORMAL' && (
                     <div
                       data-testid="system3-tactical-overlay-note"
-                      className={`mt-2 pl-3 border-l-2 space-y-0.5 ${
+                      className={`rounded-lg border px-3.5 py-2.5 bg-[#FAFAFA] dark:bg-[#0B0E13] space-y-1 ${
                         threeSystemState.system3LivePulse.tacticalOverlay.status === 'COUNTER_RALLY_RISK'
-                          ? 'border-[#059669] dark:border-[#00A878]'
+                          ? 'border-[#059669]/35 dark:border-[#00A878]/35'
                           : threeSystemState.system3LivePulse.tacticalOverlay.status === 'COUNTER_DROP_RISK'
-                          ? 'border-[#E11D48] dark:border-[#E05260]'
-                          : 'border-[#D97706] dark:border-[#F59E0B]'
+                          ? 'border-[#E11D48]/35 dark:border-[#E05260]/35'
+                          : 'border-[#D97706]/35 dark:border-[#F59E0B]/35'
                       }`}
                     >
                       <div className="text-[10px] font-bold uppercase tracking-[0.06em] text-[#0F172A] dark:text-[#F2F4F7]">
@@ -3698,7 +3807,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           ? threeSystemState.system3LivePulse.tacticalOverlay.badgeEn
                           : threeSystemState.system3LivePulse.tacticalOverlay.badgeId}
                       </div>
-                      <p className="text-[11px] text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                      <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                         {isEn
                           ? threeSystemState.system3LivePulse.tacticalOverlay.detailEn
                           : threeSystemState.system3LivePulse.tacticalOverlay.detailId}
@@ -4203,7 +4312,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                 <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
                   {tr('ADU ARGUMEN FUNDAMENTAL', 'FUNDAMENTAL ARGUMENTS')}
                 </h2>
-                <p className="text-xs text-[#526071] dark:text-[#929BA9]">
+                <p className="text-xs text-[#526071] dark:text-[#929BA9] text-editorial-justify">
                   {tr('Ketuk faktor argumen untuk detail pendukung', 'Tap any argument for supporting detail')}
                 </p>
               </div>
@@ -4252,7 +4361,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       >
                         <div className="min-w-0 space-y-1">
                           <span className="text-[11px] font-semibold text-[#059669] dark:text-[#00A878] block">
-                            {pillarBadgeLabel(arg.pillar)} · {arg.tag}
+                            {pillarBadgeLabel(arg.pillar)} · {isEn ? arg.tagEn || arg.tag : arg.tag}
                           </span>
                           <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
                             {isEn ? arg.textEn : arg.textId}
@@ -4286,7 +4395,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       >
                         <div className="min-w-0 space-y-1">
                           <span className="text-[11px] font-semibold text-[#E11D48] dark:text-[#E05260] block">
-                            {pillarBadgeLabel(arg.pillar)} · {arg.tag}
+                            {pillarBadgeLabel(arg.pillar)} · {isEn ? arg.tagEn || arg.tag : arg.tag}
                           </span>
                           <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
                             {isEn ? arg.textEn : arg.textId}
