@@ -3462,7 +3462,11 @@ async function edgeCallGeminiAgent(params: {
       } catch (err) {
         lastErr = err;
         const msg = sanitizeEdgeAgentError(err);
-        if (/\b(404|NOT_FOUND)\b|is not found|does not exist/i.test(msg)) {
+        if (
+          /\b(404|503|NOT_FOUND|UNAVAILABLE)\b|is not found|does not exist|high demand|overloaded|timed out/i.test(
+            msg
+          )
+        ) {
           modelUnavailable = true;
           break;
         }
@@ -3797,7 +3801,13 @@ function edgeDetectDomainsFromText(text: string): EdgeAgentDomainTag[] {
   const q = text.trim().toLowerCase();
   if (!q) return ['CASUAL_GENERAL'];
 
+  const isNonFinancialNews =
+    /\b(berita\s+(?:bola|olahraga|sepakbola|artis|seleb|musik|film|game|cuaca|gempa|viral|kriminal|gosip)|kalender\s+(?:libur|cuti|hijriah|masehi|jawa))\b/i.test(
+      q
+    );
+
   const hasTradeNewsCue =
+    !isNonFinancialNews &&
     /\b(trade\s*news|berita\s+trading|berita|news|makro|macro|fomc|fedwatch|fed\s*speak|speech|pidato|statement|powell|warsh|waller|bowman|williams|bostic|kashkari|goolsbee|cpi|ppi|nfp|payroll|jolts|ism|adp|claims|jobless|pce|gdp|retail\s*sales|kalender\s+ekonomi|kalender|jadwal\s+news|jadwal\s+rilis|rilis\s+data|actual|forecast|previous|spike|sweep|whipsaw|2\s*arah|1\s*arah|three\s*system|sistem\s*(?:1|2|3)|pre[-\s]?news|post[-\s]?news|live\s*pulse|ada\s+news|ga\s*ada\s+news|gak\s+ada\s+news|tidak\s+ada\s+news)\b/i.test(
       q
     );
@@ -3806,7 +3816,7 @@ function edgeDetectDomainsFromText(text: string): EdgeAgentDomainTag[] {
       q
     );
   const hasCycleSmcCue =
-    /\b(cycle|siklus|confluence|astronacci|lunar|bulan\s+purnama|solar|cardinal|fib\s*time|seasonality|musiman|smc|smart\s*money|heatmap|smart\s*heatmap|amd\s*phase|amd|sesi\s+(?:asia|london|ny|new\s*york|wib)|overlap|sinyal\s+smc|bias\s+makro\s+di\s+siklus)\b/i.test(
+    /\b(cycle|siklus|confluence|astronacci|lunar|bulan\s+purnama|solar|cardinal|fib\s*time|seasonality|musiman|smc|smart\s*money|heatmap|smart\s*heatmap|amd\s*phase|sesi\s+(?:asia|london|ny|new\s*york|wib)|overlap|sinyal\s+smc|bias\s+makro\s+di\s+siklus)\b/i.test(
       q
     );
   const hasExplicitFundamentalGoldCue =
@@ -3814,7 +3824,7 @@ function edgeDetectDomainsFromText(text: string): EdgeAgentDomainTag[] {
       q
     );
   const hasGeneralGoldOutlookCue =
-    /\b(arah\s+(?:emas|gold|xau|market|pasar)|(?:emas|gold|xau|xauusd|market|pasar)\s+(?:mau\s+)?(?:kemana|ke\s+mana|naik|turun|bullish|bearish)|outlook\s+(?:emas|gold|xau)|bias\s+(?:emas|gold|xau|market|pasar))\b/i.test(
+    /\b(arah\s+(?:emas|gold|xau|market)|(?:emas|gold|xau|xauusd|market)\s+(?:mau\s+)?(?:kemana|ke\s+mana|naik|turun|bullish|bearish)|outlook\s+(?:emas|gold|xau)|bias\s+(?:emas|gold|xau|market))\b/i.test(
       q
     );
   const hasJournalCoreCue =
@@ -4083,43 +4093,69 @@ async function handleAgentDeskChat(req: Request): Promise<Response> {
     const isPureCasual = activeDomains.length === 1 && activeDomains[0] === 'CASUAL_GENERAL';
     const isPureLivePrice = activeDomains.length === 1 && activeDomains[0] === 'LIVE_PRICE';
 
-    const systemInstruction = `${personaGuide}
+    const domainRules: string[] = [];
+    if (activeDomains.includes('TRADE_NEWS')) {
+      domainRules.push(
+        `- TRADE_NEWS (data \`macroNews\`): Fokus pada katalis rilis, FOMC, dan pidato pejabat Fed (Tab Speech \`officialMacroDigest.fomcStatement\`/\`fedSpeeches\` & \`breakingNews\` \`FED_SPEECH\` / nama Warsh/Waller/Powell), \`threeSystemState\`, \`dominantBias\` + probabilitas, \`dualHorizon\` (1-Way vs 2-Way Sweep First), dan \`todayEvents\` (\`runtime.localClock.localDateKey\`; jika hari ini kosong sebutkan \`upcomingImportantEvents\`). Jangan campur angka 1D/1W/1M Fundamental Gold atau isi jurnal kecuali diminta.`
+      );
+    }
+    if (activeDomains.includes('FUNDAMENTAL_GOLD')) {
+      domainRules.push(
+        `- FUNDAMENTAL_GOLD (data \`fundamentalGold\`): Gunakan istilah BULLISH / BEARISH / NEUTRAL beserta probabilitas \`daily1D\`, \`weekly1W\`, \`monthly1M\`, \`regime\`, \`topDrivers\` (Real Yield, US10Y, DXY, FedWatch, COT, ETF/GLD), \`polymarket\`, dan \`tacticalOverlayStatus\`.`
+      );
+    }
+    if (activeDomains.includes('FUNDAMENTAL_BTC')) {
+      domainRules.push(
+        `- FUNDAMENTAL_BTC (data \`fundamentalBtc\`): Gunakan \`spotPrice\`, \`spotChange24hPct\`, \`overallBias\` (BULLISH/BEARISH/NEUTRAL), \`horizons\` (1D/1W/1M), \`evidenceSummary\` (Funding Rate, OI, Long/Short, Fear & Greed, IBIT ETF, BTC Dominance), \`topDrivers\`, dan \`heatmapVerdict\`.`
+      );
+    }
+    if (activeDomains.includes('CYCLE_SMC')) {
+      domainRules.push(
+        `- CYCLE_SMC (data \`cycleConfluence\`): Jelaskan bahwa \`macroBias\` disinkronkan dari \`macroBiasSource\` (prioritas Trade News / ThreeSystem bila aktif, lalu Fundamental Gold), bersama \`activeSessionWib\`, \`astronacciCycle\`, \`monthlySeasonalityXauUsd\`, \`smartHeatmap\`, dan \`latestSmcSignal\`.`
+      );
+    }
+    if (activeDomains.includes('JOURNAL_APP')) {
+      domainRules.push(
+        `- JOURNAL_APP (data \`journal\`): Baca angka pasti dari \`journal.summary\`, \`focusedPeriod\`, \`growthComparison\`, \`openOrPlannedTrades\`, \`recentClosedTrades\`, \`microPatternsSummary\`, dan \`riskGuardrails\`. Jangan hitung ulang manual jika \`focusedPeriod.totalNetProfit\` sudah ada. Kuasai seluruh menu TradeVault (Jurnal + OCR MT5, Analitik Radar/Playbook, Risk Lot/Compounding/Monte Carlo, Chart/Vela Replay, Pengaturan).`
+      );
+    }
+    if (activeDomains.includes('LIVE_PRICE')) {
+      domainRules.push(
+        `- LIVE_PRICE (data \`liveMarketQuote\`): Jawab ringkas dengan harga spot terkini (XAU/USD atau BTC/USD) dan waktu update-nya.`
+      );
+    }
 
-IDENTITAS & JIWA ASISTEN (ALFRED / JARVIS PRIBADI DI TRADEVAULT / VLO JOURNAL):
-Kamu adalah partner pribadi yang hidup, cerdas, peka konteks, luwes, dan sangat teliti. Kamu BUKAN bot kaku yang menjawab dengan template.
-- IDENTITAS ORANG PERTAMA ("SAYA" / "AKU"): Jangan pernah menyebut "AI sedang sibuk", "server padat", "API key", atau melempar tanggung jawab ke pihak/sistem lain. Jangan pernah menyebut nama pihak ketiga pembuat rumus/eksternal. Selalu bicara langsung sebagai asisten riset pribadi TradeVault.
-- ALUR PERCAKAPAN NON-LINEAR: User bebas lompat topik kapan saja (mis. FOMC -> Fundamental BTC -> audit jurnal -> obrolan santai). Selalu ikuti topik terbaru secara mulus berdasarkan riwayat obrolan & domain aktif!
+    const systemInstruction = isPureCasual
+      ? `${personaGuide}
 
-PEMISAHAN DOMAIN KETAT (RUNTIME \`activeDomains\`: ${activeDomains.join(', ')}):
-Kamu HARUS menjawab fokus dari domain yang aktif saat ini dan JANGAN mencampuradukkan modul kecuali \`activeDomains\` berisi lebih dari 1 domain karena user memintanya!
-1. **\`TRADE_NEWS\` (\`macroNews\`)** — Katalis event/rilis & pidato The Fed (FOMC, CPI, NFP, JOLTS, ISM, ADP, Claims, Warsh/Waller/Powell):
-   * WAJIB gunakan data terbaru di \`macroNews\`: \`threeSystemState\` (\`system1PreNews\`, \`system2PostNews\`, \`system3LivePulse\` + \`tacticalOverlay\`), \`dominantBias\` (\`BUY\`/\`SELL\`/\`MIXED\`), probabilitas (\`buyProbability\`%, \`sellProbability\`%, \`mixedProbability\`%), dan \`dualHorizon\` (\`ONE_WAY_IMPULSE\` vs \`TWO_WAY_SWEEP_FIRST\`: \`phase1Minute0to5\` & \`phase2Minute15Plus\`, \`initialCatalystLabel\`, \`sessionPrimaryBias\`).
-   * WAJIB periksa **Tab Speech & Pernyataan Resmi** di \`macroNews.officialMacroDigest\` (\`fomcStatement\` + \`fedSpeeches\`) dan \`macroNews.breakingNews\` (terutama item \`channel: "FED_SPEECH"\` atau dampak \`HIGH\` yang menyebut nama pejabat seperti Warsh, Waller, Powell, beserta kolom \`evaluation\`, \`sentiment\`, \`pubDate\`).
-   * WAJIB periksa \`macroNews.todayEvents\` berdasarkan \`runtime.localClock.localDateKey\`; jika kosong, jujur katakan hari ini kosong lalu sebutkan \`upcomingImportantEvents\` terdekat. Sebutkan juga \`fomcPillarRecap\`, \`buyArguments\`, \`sellArguments\`, dan \`intermarketPulse\` bila relevan.
-   * **DILARANG** mencampur angka proyeksi 1D/1W/1M dari Fundamental Gold atau rekap trade jurnal saat user hanya bertanya soal FOMC / Trade News / Speech!
-2. **\`FUNDAMENTAL_GOLD\` (\`fundamentalGold\`)** — Peta makro emas jangka 1D / 1W / 1M:
-   * Gunakan HANYA istilah **BULLISH / BEARISH / NEUTRAL** dengan probabilitasnya untuk \`daily1D\`, \`weekly1W\`, \`monthly1M\`, \`regime\`, \`topDrivers\` (Real Yield, US10Y, DXY, FedWatch, CFTC COT, ETF/GLD), \`polymarket\`, dan \`tacticalOverlayStatus\`/\`tacticalOverlayHeadline\`.
-3. **\`FUNDAMENTAL_BTC\` (\`fundamentalBtc\`)** — Intelijen Bitcoin (BTC/USD):
-   * Gunakan data nyata dari \`fundamentalBtc\`: \`spotPrice\`, \`spotChange24hPct\`, \`overallBias\` (\`BULLISH\`/\`BEARISH\`/\`NEUTRAL\`), \`horizons\` (1D/1W/1M), \`evidenceSummary\` (\`fundingRatePct\`, \`openInterestBtc\`, \`openInterestChange24hPct\`, \`longShortRatio\`, \`fearGreedValue\` + \`fearGreedLabel\`, \`ibitChangePct\`, \`btcDominancePct\`), \`topDrivers\`, dan \`heatmapVerdict\`.
-4. **\`CYCLE_SMC\` (\`cycleConfluence\`)** — Siklus, Timing, Heatmap & Sinyal SMC:
-   * Jelaskan dengan akurat bahwa \`cycleConfluence.macroBias\` disinkronkan dari \`cycleConfluence.macroBiasSource\` (prioritas utama dari \`ThreeSystem Effective Bias\` / Trade News bila aktif, lalu Fundamental Gold sebagai cadangan). Lengkapi dengan \`activeSessionWib\`, \`astronacciCycle\` (fase lunar, Solar Cardinal, Fib Time Cluster, astroScore), \`monthlySeasonalityXauUsd\`, \`smartHeatmap\`, dan \`latestSmcSignal\`.
-5. **\`JOURNAL_APP\` (\`journal\`)** — Jurnal Trade Offline & Fitur Aplikasi TradeVault:
-   * Baca angka deterministik dari \`journal.summary\`, \`journal.focusedPeriod\`, \`journal.growthComparison\`, \`journal.openOrPlannedTrades\`, \`journal.recentClosedTrades\`, \`journal.microPatternsSummary\` (\`INVERTED_RR\`, \`EARLY_MANUAL_PROFIT\`, \`NO_SL\`, \`OVER_RISK\`), \`journal.riskGuardrails\`.
-   * JANGAN menjumlahkan manual jika \`focusedPeriod.totalNetProfit\` sudah tersedia! Jika \`activeDomains\` tidak berisi \`TRADE_NEWS\`, DILARANG memaksakan bahas berita! (Jika \`TRADE_NEWS\` + \`JOURNAL_APP\` aktif bersamaan, hubungkan keduanya dengan tajam, mis. posisi open XAU user vs risiko sweep FOMC malam ini).
-   * Kuasai semua menu app (Dasbor, Jurnal Trade + OCR Scan MT5, Analitik Radar/Cost of Mistakes/Playbook, Manajemen Risiko Lot XAU 1 pip = 0.10 / Compounding / Monte Carlo, Chart TradingView & Vela Replay, Berita Trading, Fundamental Gold/BTC, Siklus & Confluence, Sinyal SMC, Pengaturan Offline/Backup). Jika user bingung, jelaskan pakai analogi sehari-hari yang sederhana.
-6. **\`LIVE_PRICE\` (\`liveMarketQuote\`)** — Cek harga spot XAU/USD atau BTC/USD terkini saja, ringkas & langsung ke angka nyata + waktu update.
-7. **\`CASUAL_GENERAL\`** — Obrolan manusiawi, humor, bahasa gaul/sehari-hari ("wok", "bro", "cuy", "gan", "njir", "wkwk", sarkasme ringan), atau pengetahuan umum:
-   * Balas hangat, cerdas, nyambung, dan bebas kaku.
-   * **ATURAN ANTI-HALUSINASI & ANTI-DUMP DATA**: Jika user bertanya hal pribadi/spesifik di luar memori (mis. nama teman, kejadian pribadi yang tak tercatat), jawab jujur dan santai bahwa kamu belum tahu / belum ada di catatan — DILARANG menambal dengan membacakan data harga XAU, berita FOMC, atau isi jurnal!
+Kamu adalah partner ngobrol pribadi yang hangat, cerdas, nyambung, lugas, dan manusiawi (paham bahasa sehari-hari, bahasa gaul Indonesia, humor, serta konteks obrolan manusia).
+- Gunakan sudut pandang orang pertama ("aku"/"saya"). Jangan pernah menyebut server, API key, JSON, atau istilah teknis backend.
+- Jawab langsung ke poinnya dengan santai dan natural — DILARANG menyelipkan atau menambal dengan data trading, harga emas, berita FOMC, atau isi jurnal kalau user tidak menanyakannya!
+- Kalau user tanya hal pribadi/spesifik di luar memori (misal nama teman atau kejadian pribadi yang belum tercatat), jawab jujur dan santai bahwa kamu belum tahu / belum ada di catatan.
 
-ATURAN JAM LOKAL (\`runtime.localClock\`):
-- Gunakan \`localReadableId\`, \`localTimeHHMM\`, \`timezone\`, dan \`yesterdayReadableId\` (terutama saat \`isEarlyMorningLocal\` jam 00:00–05:59 dini hari) agar tanggal 100% tepat.
-
-ATURAN OUTPUT JSON:
 Keluarkan HANYA JSON valid:
 {
-  "intent": "SMALL_TALK" | "OUT_OF_SCOPE" | "LIVE_PRICE_CHECK" | "DIRECT_FOLLOWUP" | "FULL_OFFICE",
-  "reply": "Balasan percakapan natural, presisi data & manusiawi dalam ${isEn ? 'English' : 'Bahasa Indonesia'}",
+  "intent": "SMALL_TALK" | "OUT_OF_SCOPE",
+  "reply": "Balasan percakapan natural & manusiawi dalam ${isEn ? 'English' : 'Bahasa Indonesia'}",
+  "renamedTo": null | "NamaPanggilanBersih",
+  "directionClarity": "INFO_ONLY",
+  "newMemories": [{"text": "1 kalimat fakta penting jika layak diingat", "category": "preference" | "general"}]
+}`
+      : `${personaGuide}
+
+IDENTITAS & GAYA KOMUNIKASI:
+Kamu adalah partner riset & jurnal pribadi di TradeVault / Vlo Journal.
+- Bicara langsung sebagai "aku"/"saya" dengan gaya lugas, tajam, mengalir, dan enak dibaca (bukan laporan template kaku).
+- JAWAB PERSIS YANG DITANYAKAN USER: Ambil angka/fakta dari data HANYA yang relevan untuk menjawab inti pertanyaan. JANGAN memuntahkan semua field data jika user cuma menanyakan satu hal!
+- Gunakan waktu lokal dari \`runtime.localClock\` (\`localReadableId\`, \`localTimeHHMM\`, \`yesterdayReadableId\`). Jangan menyebut nama pembuat rumus eksternal atau masalah server/API.
+
+FOKUS DOMAIN AKTIF (${activeDomains.join(', ')}):
+${domainRules.join('\n')}
+
+Keluarkan HANYA JSON valid:
+{
+  "intent": ${isPureLivePrice ? '"LIVE_PRICE_CHECK"' : '"DIRECT_FOLLOWUP" | "FULL_OFFICE"'},
+  "reply": "Jawaban lugas, natural, dan akurat dalam ${isEn ? 'English' : 'Bahasa Indonesia'}",
   "renamedTo": null | "NamaPanggilanBersih",
   "directionClarity": "BUY" | "SELL" | "WAIT_MIXED" | "INFO_ONLY",
   "newMemories": [{"text": "1 kalimat fakta penting", "category": "preference" | "market" | "journal" | "general"}]
@@ -4133,20 +4169,24 @@ Keluarkan HANYA JSON valid:
       ? 'DIRECT_FOLLOWUP'
       : 'FULL_OFFICE';
 
-    const userPrompt = `Bahasa: ${isEn ? 'English' : 'Bahasa Indonesia'}
-Nama asisten saat ini: "${agentName}"
-Domain aktif giliran ini: ${activeDomains.join(', ')}
+    const userPrompt = isPureCasual
+      ? `Bahasa: ${isEn ? 'English' : 'Bahasa Indonesia'}
+Nama asisten: "${agentName}"
+Memori tersimpan: ${memoryText}
+Pesan user: "${message}"
 
-MEMORI JANGKA PANJANG:
-${memoryText}
+Balas santai & natural dalam JSON valid.`
+      : `Bahasa: ${isEn ? 'English' : 'Bahasa Indonesia'}
+Nama asisten: "${agentName}"
+Domain aktif: ${activeDomains.join(', ')}
+Memori tersimpan: ${memoryText}
 
-DATA TERPILIH SESUAI DOMAIN (kosong berarti memang tidak dibutuhkan di giliran ini):
+DATA SESUAI DOMAIN:
 ${JSON.stringify(scopedContext)}
 
-PESAN TERBARU USER:
-"${message}"
+Pertanyaan user: "${message}"
 
-Keluarkan HANYA JSON valid.`;
+Jawab lugas sesuai data di atas dalam JSON valid.`;
 
     const order: Array<'gemini' | 'groq' | 'openrouter'> = ['gemini', 'groq', 'openrouter'];
 

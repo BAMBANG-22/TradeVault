@@ -2806,7 +2806,13 @@ function detectDomainsSingleText(text: string): {
 
   const domains: AgentDomainTag[] = [];
 
+  const isNonFinancialNews =
+    /\b(berita\s+(?:bola|olahraga|sepakbola|artis|seleb|musik|film|game|cuaca|gempa|viral|kriminal|gosip)|kalender\s+(?:libur|cuti|hijriah|masehi|jawa))\b/i.test(
+      q
+    );
+
   const hasTradeNewsCue =
+    !isNonFinancialNews &&
     /\b(news|berita|kalender|jadwal\s+(?:news|rilis|ekonomi)|rilis\s+(?:data|news|malem|malam|hari\s+ini)|fomc|fed\s*(?:rate|speech|statement|speaker|powell|warsh|waller|jefferson|bowman|williams|cook|barkin|bostic|kashkari|goolsbee|daly|hammack|schmid)|powell|warsh|waller|pidato|speech|tab\s+speech|cpi|core\s+cpi|ppi|nfp|nonfarm|non-farm|payroll|pmi|ism|jolts|adp|jobless|claims|pce|gdp|retail\s+sales|durable\s+goods|michigan|consumer\s+confidence|spike|sweep|whipsaw|2[\s-]?arah|1[\s-]?arah|pra[\s-]?rilis|pre[\s-]?news|post[\s-]?news|live\s+pulse|probabilitas|fedwatch|cme|dxy|us02y|us10y|usoil|oil|ada\s+news|ga\s*ada\s+news|gak\s+ada\s+news)\b/i.test(
       q
     );
@@ -2818,7 +2824,7 @@ function detectDomainsSingleText(text: string): {
 
   const hasGeneralGoldDirectionWithoutNews =
     !hasTradeNewsCue &&
-    /\b(bias\s+(?:gold|emas|xau)|(?:gold|emas|xau|xauusd)\s+(?:mau\s+)?(?:kemana|ke\s+mana|naik|turun|hari\s+ini|minggu\s+ini|bulan\s+ini|bullish|bearish)|arah\s+(?:emas|gold|xau|market|pasar)|outlook\s+(?:emas|gold|xau)|sentimen\s+(?:emas|gold|xau))\b/i.test(
+    /\b(bias\s+(?:gold|emas|xau)|(?:gold|emas|xau|xauusd)\s+(?:mau\s+)?(?:kemana|ke\s+mana|naik|turun|hari\s+ini|minggu\s+ini|bulan\s+ini|bullish|bearish)|arah\s+(?:emas|gold|xau|market)|outlook\s+(?:emas|gold|xau)|sentimen\s+(?:emas|gold|xau))\b/i.test(
       q
     );
 
@@ -2862,8 +2868,8 @@ function detectDomainsSingleText(text: string): {
   // Soft catch: user mentions "gold/xau buy atau sell" with no news/fundamental/cycle/journal anchor -> route to Trade News + Fundamental Gold
   if (
     domains.length === 0 &&
-    /\b(xau|xauusd|gold|emas|market|pasar)\b/i.test(q) &&
-    /\b(buy|sell|long|short|bullish|bearish|bagusnya|ambil|entry|arah|prediksi|gimana)\b/i.test(q)
+    /\b(xau|xauusd|gold|emas|market)\b/i.test(q) &&
+    /\b(buy|sell|long|short|bullish|bearish|bagusnya|ambil|entry|arah|prediksi)\b/i.test(q)
   ) {
     domains.push('TRADE_NEWS', 'FUNDAMENTAL_GOLD');
   }
@@ -3012,11 +3018,11 @@ function buildFirstPersonUnavailableReply(params: {
   const isEn = params.language === 'en';
   const content = isEn
     ? params.persona === 'concise'
-      ? `Sorry, I'm unable to answer that right now because live cloud chat didn't respond in time. Try resending in a moment.`
-      : `Sorry, live chat didn't respond in time for that question. Try sending it again in a moment, or ask me about your offline journal, Trade News, Fundamental Gold/BTC, or Cycle.`
+      ? `Sorry, I couldn't connect to live AI right now. Please try sending again in a moment.`
+      : `Sorry, I couldn't reach live AI for that message right now — please resend in a moment.`
     : params.persona === 'concise'
-    ? `Maaf, obrolan cloud belum sempat merespons pertanyaan itu. Coba kirim ulang sebentar lagi.`
-    : `Maaf, obrolan umum barusan belum sempat terhubung ke server AI. Coba kirim ulang sebentar lagi ya — atau kalau mau cek Trade News, Tab Speech, Fundamental Gold/BTC, Siklus, atau Jurnal offline, saya bisa jawab langsung dari data perangkat!`;
+    ? `Maaf, koneksi AI sedang terputus sebentar. Coba kirim ulang lagi ya.`
+    : `Maaf, barusan belum sempat tersambung ke server AI untuk membalas obrolan itu. Coba kirim ulang sebentar lagi ya!`;
 
   return {
     content,
@@ -3451,6 +3457,25 @@ export function buildOfflineAgentDeskReply(params: {
       agentName: effectiveName,
       startedAt,
     });
+  }
+
+  const hasCloudMarketDomain = wantsNews || wantsGoldFund || wantsBtcFund || wantsCycle;
+  const isOpenEndedReasoning =
+    /\b(kenapa|mengapa|apa\s+pengaruh|ngaruh|efeknya|menurutmu|pendapatmu|jelasin|jelaskan|maksudnya|kok\s+bisa|bingung|diskusi)\b/i.test(
+      q
+    );
+
+  // When cloud AI failed (HTTP 502/timeout) while user IS online, never silently impersonate an AI by dumping
+  // raw market template blocks. Either admit clearly or clearly label it as a brief saved snapshot peek!
+  if (params.isCloudFallback && hasCloudMarketDomain) {
+    const notice = isEn
+      ? isOpenEndedReasoning
+        ? `Live AI analysis didn't respond in time, so I can't reason through that deeply right now — here is the latest snapshot saved on your device:`
+        : `Live AI server didn't respond in time; here is the latest saved snapshot from your device:`
+      : isOpenEndedReasoning
+      ? `Server AI barusan belum merespons jadi saya belum bisa membahas analisis mendalamnya — tapi ini rangkuman singkat dari data terakhir di perangkatmu:`
+      : `Server AI barusan belum merespons, jadi sementara ini rangkuman dari data terakhir yang tersimpan di perangkatmu:`;
+    paragraphs.unshift(notice);
   }
 
   return {
