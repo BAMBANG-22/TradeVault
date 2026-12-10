@@ -30,6 +30,7 @@ import {
   getUpcomingFomcMeetingInfo,
   computeDeterministicMacroSnapshot,
   computeDualHorizonAnalysis,
+  buildSynchronizedExecutionTactic,
   isSnapshotFresh,
   mapRawTradingViewEventsToCalendarEvents,
   ExtendedMarketAssetPulse,
@@ -5137,14 +5138,6 @@ app.post('/api/macro-news/analyze', async (req, res) => {
         }
       : null;
 
-    const isStrongOneWayBias = buyProb >= 60 || sellProb >= 60;
-    const t5ExecutionTacticId = isStrongOneWayBias
-      ? 'BIAS 1 ARAH KUAT (FINAL T-5M) — Siapkan setup dan kalkulasi lot di area struktur M1/M5 sebelum detik rilis, gunakan SL ketat.'
-      : 'POTENSI SPIKE 2 ARAH / WHIPSAW (FINAL T-5M) — Tahan entry sebelum rilis; biarkan likuiditas 1–2 menit pertama tersapu terlebih dahulu.';
-    const t5ExecutionTacticEn = isStrongOneWayBias
-      ? 'STRONG 1-WAY BIAS (FINAL T-5M) — Prepare setup and lot calculation at M1/M5 structure zones before release second, use tight SL.'
-      : 'TWO-WAY SPIKE / WHIPSAW RISK (FINAL T-5M) — Hold entry before release; let the first 1–2 minutes of liquidity sweep settle first.';
-
     const baseDualHorizon = computeDualHorizonAnalysis({
       breakingNews: feeds.breakingNews,
       goldPositioning:
@@ -5162,6 +5155,15 @@ app.post('/api/macro-news/analyze', async (req, res) => {
       simultaneousAlignment: baseMatrix.simultaneousAlignment,
       calendarEvents: feeds.calendarEvents,
     });
+
+    const syncedTactic = buildSynchronizedExecutionTactic({
+      dominantBias,
+      buyProbability: buyProb,
+      sellProbability: sellProb,
+      movementType: baseDualHorizon.movementType,
+      simultaneousAlignment: baseMatrix.simultaneousAlignment,
+    });
+    const { isStrongOneWayBias, t5ExecutionTacticId, t5ExecutionTacticEn } = syncedTactic;
 
     const updatedDualHorizon = {
       ...baseDualHorizon,

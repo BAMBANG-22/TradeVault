@@ -38,6 +38,7 @@ import {
   isSnapshotFresh,
   analyzeMacroEvent,
   computeDualHorizonAnalysis,
+  buildSynchronizedExecutionTactic,
   groupCalendarEventsBySlot,
   isPrimaryHighImpactEvent,
   isRelevantUsdMacroEvent,
@@ -1669,22 +1670,6 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
   const simultaneousCount = clusterEvents.length;
   const activeClusterTitles = clusterEvents.map((e) => e.title).join(' & ');
 
-  const isStrongOneWay =
-    activeMatrix.isStrongOneWayBias ??
-    (activeMatrix.buyProbability >= 60 || activeMatrix.sellProbability >= 60);
-
-  const t5TacticId =
-    activeMatrix.t5ExecutionTacticId ||
-    (isStrongOneWay
-      ? 'BIAS 1 ARAH KUAT (FINAL T-5M) — Siapkan setup dan kalkulasi lot di area struktur M1/M5 sebelum detik rilis, gunakan SL ketat.'
-      : 'POTENSI SPIKE 2 ARAH / WHIPSAW (FINAL T-5M) — Tahan entry sebelum rilis; biarkan likuiditas 1–2 menit pertama tersapu terlebih dahulu.');
-
-  const t5TacticEn =
-    activeMatrix.t5ExecutionTacticEn ||
-    (isStrongOneWay
-      ? 'STRONG 1-WAY BIAS (FINAL T-5M) — Prepare setup and lot calculation at M1/M5 structure before release second, use tight SL.'
-      : '2-WAY SPIKE / WHIPSAW RISK (FINAL T-5M) — Hold entry before release; let the first 1–2 minutes liquidity sweep complete first.');
-
   const lockInfo = computePreNewsLockState(snapshot.calendarEvents, nowMs, primaryEv.id);
   const primaryTimeMs = new Date(primaryEv.date).getTime();
   const isSelectedPrimaryReleased = Number.isFinite(primaryTimeMs) && primaryTimeMs <= nowMs;
@@ -1948,6 +1933,57 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
       .trim();
   };
 
+  // Live synchronized T-5M tactic combining probability, Dual-Horizon (incl. live AMD/Confluence),
+  // simultaneous release conflict, and anti-sweep triggers so Points 1, 2, and 3 never contradict.
+  const syncedExecutionTactic = buildSynchronizedExecutionTactic({
+    dominantBias: activeMatrix.dominantBias,
+    buyProbability: activeMatrix.buyProbability,
+    sellProbability: activeMatrix.sellProbability,
+    movementType: dualHorizon.movementType,
+    simultaneousAlignment: activeMatrix.simultaneousAlignment,
+    hasAntiSweepReasons: antiSweepReasons.length > 0,
+  });
+
+  const isTwoWayWarningActive = syncedExecutionTactic.isTwoWaySweepRisk;
+
+  const executionPoint2Body =
+    activeMatrix.simultaneousAlignment === 'CONFLICTING_WHIPSAW'
+      ? stripBiasRepetition(
+          (isEn ? activeMatrix.whipsawWarningEn : activeMatrix.whipsawWarningId) ||
+            (isEn ? dualHorizon.movementSummaryEn : dualHorizon.movementSummaryId)
+        )
+      : dualHorizon.movementType === 'TWO_WAY_SWEEP_FIRST'
+      ? stripBiasRepetition(isEn ? dualHorizon.movementSummaryEn : dualHorizon.movementSummaryId)
+      : antiSweepReasons.length > 0
+      ? stripBiasRepetition(antiSweepReasons[0])
+      : !syncedExecutionTactic.hasStrongDirectionalProb
+      ? tr(
+          'Probabilitas arah masih berimbang (belum mencapai ambang dominan ≥60%). Rilis berita rawan memicu spike 2 arah / whipsaw; tahan entry di detik 00:00 dan tunggu penutupan struktur M5/M15.',
+          'Directional probability remains balanced (below the ≥60% conviction threshold). Release carries 2-way spike / whipsaw risk; hold entries at 00:00 and wait for M5/M15 structure confirmation.'
+        )
+      : tr(
+          'Risiko whipsaw rendah (pola ekspansi 1 arah bersih). Tetap hindari market order di detik 00:00 saat spread melebar; gunakan order terukur setelah struktur M1/M5 tervalidasi.',
+          'Low whipsaw risk (clean 1-way expansion regime). Still avoid market orders right at 00:00 when spreads widen; use measured orders after M1/M5 structure validates.'
+        );
+
+  const executionPoint3Steps = actionPlanLines
+    .map((l) => l.replace(/^\d+[\).\s-]*/, '').trim())
+    .filter(
+      (l) =>
+        Boolean(l) &&
+        !/\b(FINAL\s*T-5M|BIAS\s+1\s+ARAH\s+KUAT|STRONG\s+1-WAY\s+BIAS|POTENSI\s+SPIKE\s+2\s+ARAH|TWO-WAY\s+SPIKE\s*\/\s*WHIPSAW|BIAS\s+UTAMA\s+(?:BUY|SELL)\s+KUAT)\b/i.test(
+          l
+        )
+    )
+    .slice(0, 2)
+    .map((l) => {
+      const cleaned = stripBiasRepetition(l);
+      if (!isTwoWayWarningActive) return cleaned;
+      return cleaned
+        .replace(/\b(SELL|BUY)\s+1\s+Arah\b/gi, '$1 pasca-sweep')
+        .replace(/\b1-Way\s+(SELL|BUY)\b/gi, 'post-sweep $1');
+    });
+
   const conciseExecutionPoints: Array<{ title: string; body: string; tone?: 'normal' | 'warning' }> = [
     {
       title: isSelectedPrimaryReleased
@@ -1963,34 +1999,22 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               'Jadwal rilis telah lewat namun angka Actual sedang disinkronkan. Tahan entry hingga selisih Actual vs Forecast terkonfirmasi.',
               'Release time has passed while Actual figures are syncing. Hold entry until Actual vs Forecast deviation is confirmed.'
             )
-        : stripBiasRepetition(isEn ? t5TacticEn : t5TacticId),
+        : stripBiasRepetition(
+            isEn
+              ? syncedExecutionTactic.t5ExecutionTacticEn
+              : syncedExecutionTactic.t5ExecutionTacticId
+          ),
       tone: 'normal',
     },
     {
       title: tr('2. Mitigasi Whipsaw & Likuiditas', '2. Whipsaw & Liquidity Mitigation'),
-      body: stripBiasRepetition(
-        (isEn ? activeMatrix.whipsawWarningEn : activeMatrix.whipsawWarningId) ||
-          (dualHorizon.movementType === 'TWO_WAY_SWEEP_FIRST'
-            ? isEn
-              ? dualHorizon.movementSummaryEn
-              : dualHorizon.movementSummaryId
-            : tr(
-                'Hindari market order di detik 00:00 saat spread melebar; gunakan limit/stop terukur setelah struktur M5 tervalidasi.',
-                'Avoid market orders at 00:00 when spreads widen; use measured orders after M5 structure validates.'
-              ))
-      ),
-      tone:
-        dualHorizon.movementType === 'TWO_WAY_SWEEP_FIRST' || Boolean(activeMatrix.whipsawWarningId)
-          ? 'warning'
-          : 'normal',
+      body: executionPoint2Body,
+      tone: isTwoWayWarningActive ? 'warning' : 'normal',
     },
     {
       title: tr('3. Eksekusi & Manajemen Risiko', '3. Execution & Risk Management'),
       body:
-        actionPlanLines
-          .slice(0, 2)
-          .map((l) => stripBiasRepetition(l.replace(/^\d+[\).\s-]*/, '')))
-          .join(' ') ||
+        executionPoint3Steps.join(' ') ||
         tr(
           'Batasi risiko maksimal 0.5%–1.0% ekuitas per transaksi dan tempatkan Stop Loss di luar ekor spike M5.',
           'Cap risk at 0.5%–1.0% equity per trade and place Stop Loss beyond the M5 spike wick.'

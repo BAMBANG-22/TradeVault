@@ -2725,15 +2725,22 @@ async function handleMacroNewsAnalyze(req: Request): Promise<Response> {
         }
       : null;
 
-    const isStrongOneWayBias = buyProb >= 60 || sellProb >= 60;
+    const baseDualHorizon = baselineSnapshot.scenarioMatrix.dualHorizon || {};
+    const hasStrongDirectionalProb = (buyProb >= 60 || sellProb >= 60) && dominantBias !== 'MIXED';
+    const isTwoWaySweepRisk =
+      baseDualHorizon.movementType === 'TWO_WAY_SWEEP_FIRST' ||
+      baselineSnapshot.scenarioMatrix.simultaneousAlignment === 'CONFLICTING_WHIPSAW';
+    const isStrongOneWayBias = hasStrongDirectionalProb && !isTwoWaySweepRisk;
     const t5ExecutionTacticId = isStrongOneWayBias
-      ? 'BIAS 1 ARAH KUAT (FINAL T-5M) — Siapkan setup dan kalkulasi lot di area struktur M1/M5 sebelum detik rilis, gunakan SL ketat.'
+      ? 'BIAS 1 ARAH KUAT (FINAL T-5M) — Arah utama dan intermarket selaras tanpa pemicu sapuan 2 arah; siapkan setup dan kalkulasi lot di area struktur M1/M5 sebelum detik rilis dengan SL ketat.'
+      : hasStrongDirectionalProb && isTwoWaySweepRisk
+      ? `BIAS UTAMA ${dominantBias} KUAT, RAWAN SAPUAN 2 ARAH (FINAL T-5M) — Arah utama condong ${dominantBias}, namun pemicu sweep awal aktif. Tahan entry sebelum detik rilis; biarkan likuiditas 1–3 menit pertama tersapu lalu cari konfirmasi searah ${dominantBias}.`
       : 'POTENSI SPIKE 2 ARAH / WHIPSAW (FINAL T-5M) — Tahan entry sebelum rilis; biarkan likuiditas 1–2 menit pertama tersapu terlebih dahulu.';
     const t5ExecutionTacticEn = isStrongOneWayBias
-      ? 'STRONG 1-WAY BIAS (FINAL T-5M) — Prepare setup and lot calculation at M1/M5 structure zones before release second, use tight SL.'
+      ? 'STRONG 1-WAY BIAS (FINAL T-5M) — Main bias and intermarket flows align with no 2-way sweep triggers; prepare setup and lot sizing at M1/M5 structure zones before release with tight SL.'
+      : hasStrongDirectionalProb && isTwoWaySweepRisk
+      ? `STRONG ${dominantBias} MAIN BIAS, 2-WAY SWEEP RISK (FINAL T-5M) — Main direction leans ${dominantBias}, but initial sweep triggers are active. Hold pre-release entries; let the first 1–3 minutes of liquidity sweep settle, then look for ${dominantBias} confirmation.`
       : 'TWO-WAY SPIKE / WHIPSAW RISK (FINAL T-5M) — Hold entry before release; let the first 1–2 minutes of liquidity sweep settle first.';
-
-    const baseDualHorizon = baselineSnapshot.scenarioMatrix.dualHorizon || {};
     const updatedDualHorizon = {
       ...baseDualHorizon,
       phase1Minute0to5Id:

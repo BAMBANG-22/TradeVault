@@ -5827,14 +5827,34 @@ export function computeDeterministicMacroSnapshot(params: {
       ? 'MEDIUM'
       : 'LOW';
 
-  // T-5M First-Second Execution Tactics (100% Automatic from Probability Distribution)
-  const isStrongOneWayBias = buyProbability >= 60 || sellProbability >= 60;
-  const t5ExecutionTacticId = isStrongOneWayBias
-    ? 'BIAS 1 ARAH KUAT (FINAL T-5M) — Siapkan setup dan kalkulasi lot di area struktur M1/M5 sebelum detik rilis, gunakan SL ketat.'
-    : 'POTENSI SPIKE 2 ARAH / WHIPSAW (FINAL T-5M) — Tahan entry sebelum rilis; biarkan likuiditas 1–2 menit pertama tersapu terlebih dahulu.';
-  const t5ExecutionTacticEn = isStrongOneWayBias
-    ? 'STRONG 1-WAY BIAS (FINAL T-5M) — Prepare setup and lot calculation at M1/M5 structure zones before release second, use tight SL.'
-    : 'TWO-WAY SPIKE / WHIPSAW RISK (FINAL T-5M) — Hold entry before release; let the first 1–2 minutes of liquidity sweep settle first.';
+  // Compute Dual-Horizon 1-Way vs 2-Way Sweep First BEFORE T-5M tactic & action plan
+  // so Execution Plan points 1, 2, and 3 are strictly synchronized (zero contradiction).
+  const dualHorizon = computeDualHorizonAnalysis({
+    breakingNews: workingBreakingNews,
+    goldPositioning: goldPos?.isAvailable ? goldPos : undefined,
+    dominantBias,
+    buyProbability,
+    sellProbability,
+    mixedProbability,
+    cmeFedWatch,
+    dxy,
+    us02y,
+    us10y,
+    primaryEvent,
+    isSimultaneousRelease,
+    simultaneousAlignment,
+    calendarEvents: workingCalendarEvents,
+  });
+
+  // T-5M First-Second Execution Tactics (Synchronized with Probability + Dual-Horizon + Simultaneous Conflict)
+  const syncedTactic = buildSynchronizedExecutionTactic({
+    dominantBias,
+    buyProbability,
+    sellProbability,
+    movementType: dualHorizon.movementType,
+    simultaneousAlignment,
+  });
+  const { isStrongOneWayBias, isTwoWaySweepRisk, t5ExecutionTacticId, t5ExecutionTacticEn } = syncedTactic;
 
   // Final Take, Action Plan, and Whipsaw Warning (including Market Pricing Saturation note when >= 80%)
   const saturationActionNoteId =
@@ -5867,17 +5887,33 @@ export function computeDeterministicMacroSnapshot(params: {
 
   const actionPlanId =
     (dominantBias === 'SELL'
-      ? `1. ${t5ExecutionTacticId}\n2. Konfirmasi SELL 1 Arah jika pergerakan harga selaras dengan kenaikan US10Y Yield & DXY.\n3. Jika FedWatch ≥ 80%, fokuskan eksekusi pada nada Forward Guidance & kejutan repricing data aktual.`
+      ? `1. ${t5ExecutionTacticId}\n2. ${
+          isTwoWaySweepRisk
+            ? 'Konfirmasi SELL pasca-sweep setelah ekor likuiditas awal selesai dan pergerakan harga selaras dengan kenaikan US10Y Yield & DXY.'
+            : 'Konfirmasi SELL 1 Arah jika pergerakan harga selaras dengan kenaikan US10Y Yield & DXY.'
+        }\n3. Jika FedWatch ≥ 80%, fokuskan eksekusi pada nada Forward Guidance & kejutan repricing data aktual.`
       : dominantBias === 'BUY'
-      ? `1. ${t5ExecutionTacticId}\n2. Eksekusi BUY terukur di area struktur M1/M5 apabila DXY & US10Y Yield tertahan turun.\n3. Amankan parsial pada rasio 1:2 R:R.`
+      ? `1. ${t5ExecutionTacticId}\n2. ${
+          isTwoWaySweepRisk
+            ? 'Eksekusi BUY terukur pasca-sweep di area struktur M1/M5 apabila DXY & US10Y Yield tertahan turun.'
+            : 'Eksekusi BUY terukur di area struktur M1/M5 apabila DXY & US10Y Yield tertahan turun.'
+        }\n3. Amankan parsial pada rasio 1:2 R:R.`
       : `1. ${t5ExecutionTacticId}\n2. Tunggu sweep likuiditas atas & bawah pasca-rilis ${primaryEvent.title}.\n3. Hanya eksekusi searah breakout struktur M5/M15 yang dikonfirmasi oleh arah DXY & US10Y.`) +
     saturationActionNoteId;
 
   const actionPlanEn =
     (dominantBias === 'SELL'
-      ? `1. ${t5ExecutionTacticEn}\n2. Confirm 1-Way SELL if price action aligns with rising US10Y Yields & DXY.\n3. If FedWatch pricing ≥ 80%, anchor execution on Forward Guidance & actual data repricing surprises.`
+      ? `1. ${t5ExecutionTacticEn}\n2. ${
+          isTwoWaySweepRisk
+            ? 'Confirm post-sweep SELL once the initial liquidity wick settles and price action aligns with rising US10Y Yields & DXY.'
+            : 'Confirm 1-Way SELL if price action aligns with rising US10Y Yields & DXY.'
+        }\n3. If FedWatch pricing ≥ 80%, anchor execution on Forward Guidance & actual data repricing surprises.`
       : dominantBias === 'BUY'
-      ? `1. ${t5ExecutionTacticEn}\n2. Scale into BUY setups at M1/M5 structure zones as DXY & US10Y Yields roll over.\n3. Lock partial profit at 1:2 R:R.`
+      ? `1. ${t5ExecutionTacticEn}\n2. ${
+          isTwoWaySweepRisk
+            ? 'Scale into post-sweep BUY setups at M1/M5 structure zones once DXY & US10Y Yields roll over.'
+            : 'Scale into BUY setups at M1/M5 structure zones as DXY & US10Y Yields roll over.'
+        }\n3. Lock partial profit at 1:2 R:R.`
       : `1. ${t5ExecutionTacticEn}\n2. Wait for the two-way liquidity sweep after the ${primaryEvent.title} release.\n3. Only execute in the direction of the M5/M15 structure break confirmed by DXY & US10Y.`) +
     saturationActionNoteEn;
 
@@ -5903,17 +5939,33 @@ export function computeDeterministicMacroSnapshot(params: {
   const whipsawWarningId =
     (simultaneousAlignment === 'CONFLICTING_WHIPSAW'
       ? `RISIKO WHIPSAW SAAT RILIS: ${allClusterEvents.length} data rilis bersamaan (${allClusterEvents.map((e) => e.title).join(' + ')}) memiliki sinyal berlawanan! Potensi spike 2 arah sangat tinggi pada menit pertama.`
+      : dualHorizon.movementType === 'TWO_WAY_SWEEP_FIRST'
+      ? isSimultaneousRelease
+        ? `Rilis Simultan (${allClusterEvents.length} Event Bersamaan) & Pemicu Sapuan 2 Arah Aktif: ${dualHorizon.movementSummaryId}`
+        : dualHorizon.movementSummaryId
+      : !syncedTactic.hasStrongDirectionalProb
+      ? isSimultaneousRelease
+        ? `Rilis Simultan (${allClusterEvents.length} Event Bersamaan) dengan Probabilitas Berimbang (<60%): Rilis berita rawan memicu spike 2 arah / whipsaw; tahan entry di detik 00:00 dan tunggu penutupan struktur M5/M15.`
+        : `Probabilitas arah masih berimbang (belum mencapai ambang dominan ≥60%). Rilis berita rawan memicu spike 2 arah / whipsaw; tahan entry di detik 00:00 dan tunggu penutupan struktur M5/M15.`
       : isSimultaneousRelease
-      ? `Rilis Simultan (${allClusterEvents.length} Event Bersamaan): Pastikan seluruh komponen searah saat rilis. Jika salah satu komponen berlawanan arah, waspadai RISIKO WHIPSAW SAAT RILIS.`
-      : `Waspadai spike likuiditas awal pada detik rilis jika angka konsensus tipis atau terdapat divergensi intermarket.`) +
+      ? `Rilis Simultan (${allClusterEvents.length} Event Bersamaan): Seluruh komponen saat ini searah (risiko whipsaw rendah); tetap pastikan tidak ada komponen berlawanan saat angka aktual keluar dan hindari market order tepat di detik 00:00.`
+      : `Risiko whipsaw rendah (pola ekspansi 1 arah bersih). Tetap hindari market order di detik 00:00 saat spread melebar; gunakan order terukur di area struktur M1/M5.`) +
     forensicsWarnId;
 
   const whipsawWarningEn =
     (simultaneousAlignment === 'CONFLICTING_WHIPSAW'
       ? `RELEASE WHIPSAW RISK: ${allClusterEvents.length} simultaneous releases (${allClusterEvents.map((e) => e.title).join(' + ')}) show conflicting signals! High risk of a two-way Fake Move in the first minute.`
+      : dualHorizon.movementType === 'TWO_WAY_SWEEP_FIRST'
+      ? isSimultaneousRelease
+        ? `Simultaneous Release (${allClusterEvents.length} Concurrent Events) & 2-Way Sweep Triggers Active: ${dualHorizon.movementSummaryEn}`
+        : dualHorizon.movementSummaryEn
+      : !syncedTactic.hasStrongDirectionalProb
+      ? isSimultaneousRelease
+        ? `Simultaneous Release (${allClusterEvents.length} Concurrent Events) with Balanced Probability (<60%): Release carries 2-way spike / whipsaw risk; hold entries at 00:00 and wait for M5/M15 structure confirmation.`
+        : `Directional probability remains balanced (below the ≥60% conviction threshold). Release carries 2-way spike / whipsaw risk; hold entries at 00:00 and wait for M5/M15 structure confirmation.`
       : isSimultaneousRelease
-      ? `Simultaneous Release (${allClusterEvents.length} Concurrent Events): Verify all sub-components align at release. If one component diverges, guard against a Fake Move.`
-      : `Watch for initial liquidity spikes at the release second if consensus figures are tight or intermarket diverges.`) +
+      ? `Simultaneous Release (${allClusterEvents.length} Concurrent Events): Components are currently aligned (low whipsaw risk); still verify alignment on actual print and avoid market orders right at 00:00.`
+      : `Low whipsaw risk (clean 1-way expansion regime). Still avoid market orders right at 00:00 when spreads widen; use measured orders at M1/M5 structure zones.`) +
     forensicsWarnEn;
 
   const topBreakingAlert =
@@ -6046,23 +6098,71 @@ export function computeDeterministicMacroSnapshot(params: {
         previousRevisions: revisionSummary.previousRevisions,
         inflationForensics,
       },
-      dualHorizon: computeDualHorizonAnalysis({
-        breakingNews: workingBreakingNews,
-        goldPositioning: goldPos?.isAvailable ? goldPos : undefined,
-        dominantBias,
-        buyProbability,
-        sellProbability,
-        mixedProbability,
-        cmeFedWatch,
-        dxy,
-        us02y,
-        us10y,
-        primaryEvent,
-        isSimultaneousRelease,
-        simultaneousAlignment,
-        calendarEvents: workingCalendarEvents,
-      }),
+      dualHorizon,
     },
+  };
+}
+
+/**
+ * Synchronized T-5M Execution Tactic builder (Anti-Contradiction Guard).
+ * Ensures Point 1 (Timing & Protocol) and Point 2 (Whipsaw / Sweep Risk) never contradict:
+ * - Pure 1-Way Strong Bias ONLY when probability >= 60% AND no 2-way sweep/conflict triggers are active.
+ * - Strong Main Bias + 2-Way Sweep Risk when probability >= 60% BUT sweep/whipsaw triggers are active.
+ * - 2-Way Spike / Whipsaw Risk when directional probability < 60% or bias is MIXED.
+ */
+export function buildSynchronizedExecutionTactic(params: {
+  dominantBias: MacroBiasDirection;
+  buyProbability: number;
+  sellProbability: number;
+  movementType?: DualHorizonAnalysis['movementType'];
+  simultaneousAlignment?: 'SINGLE' | 'ALIGNED_BUY' | 'ALIGNED_SELL' | 'CONFLICTING_WHIPSAW';
+  hasAntiSweepReasons?: boolean;
+}): {
+  isStrongOneWayBias: boolean;
+  isTwoWaySweepRisk: boolean;
+  hasStrongDirectionalProb: boolean;
+  t5ExecutionTacticId: string;
+  t5ExecutionTacticEn: string;
+} {
+  const hasStrongDirectionalProb =
+    (params.buyProbability >= 60 || params.sellProbability >= 60) && params.dominantBias !== 'MIXED';
+  const isTwoWaySweepRisk =
+    params.movementType === 'TWO_WAY_SWEEP_FIRST' ||
+    params.simultaneousAlignment === 'CONFLICTING_WHIPSAW' ||
+    Boolean(params.hasAntiSweepReasons);
+  const isStrongOneWayBias = hasStrongDirectionalProb && !isTwoWaySweepRisk;
+
+  if (isStrongOneWayBias) {
+    return {
+      isStrongOneWayBias: true,
+      isTwoWaySweepRisk: false,
+      hasStrongDirectionalProb: true,
+      t5ExecutionTacticId:
+        'BIAS 1 ARAH KUAT (FINAL T-5M) — Arah utama dan intermarket selaras tanpa pemicu sapuan 2 arah; siapkan setup dan kalkulasi lot di area struktur M1/M5 sebelum detik rilis dengan SL ketat.',
+      t5ExecutionTacticEn:
+        'STRONG 1-WAY BIAS (FINAL T-5M) — Main bias and intermarket flows align with no 2-way sweep triggers; prepare setup and lot sizing at M1/M5 structure zones before release with tight SL.',
+    };
+  }
+
+  if (hasStrongDirectionalProb && isTwoWaySweepRisk) {
+    const dir = params.dominantBias;
+    return {
+      isStrongOneWayBias: false,
+      isTwoWaySweepRisk: true,
+      hasStrongDirectionalProb: true,
+      t5ExecutionTacticId: `BIAS UTAMA ${dir} KUAT, RAWAN SAPUAN 2 ARAH (FINAL T-5M) — Arah utama condong ${dir}, namun pemicu sweep awal aktif. Tahan entry sebelum detik rilis; biarkan likuiditas 1–3 menit pertama tersapu lalu cari konfirmasi searah ${dir}.`,
+      t5ExecutionTacticEn: `STRONG ${dir} MAIN BIAS, 2-WAY SWEEP RISK (FINAL T-5M) — Main direction leans ${dir}, but initial sweep triggers are active. Hold pre-release entries; let the first 1–3 minutes of liquidity sweep settle, then look for ${dir} confirmation.`,
+    };
+  }
+
+  return {
+    isStrongOneWayBias: false,
+    isTwoWaySweepRisk: true,
+    hasStrongDirectionalProb: false,
+    t5ExecutionTacticId:
+      'POTENSI SPIKE 2 ARAH / WHIPSAW (FINAL T-5M) — Tahan entry sebelum rilis; biarkan likuiditas 1–2 menit pertama tersapu terlebih dahulu.',
+    t5ExecutionTacticEn:
+      'TWO-WAY SPIKE / WHIPSAW RISK (FINAL T-5M) — Hold entry before release; let the first 1–2 minutes of liquidity sweep settle first.',
   };
 }
 
