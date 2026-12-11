@@ -3612,9 +3612,77 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       <div style={{ width: `${threeSystemState.system2PostNews.mixedProbability}%` }} className="bg-[#A1A1AA] dark:bg-[#3A4250]" />
                       <div style={{ width: `${threeSystemState.system2PostNews.sellProbability}%` }} className="bg-[#E11D48] dark:bg-[#E05260]" />
                     </div>
-                    <p className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                      {isEn ? threeSystemState.system2PostNews.summaryEn : threeSystemState.system2PostNews.summaryId}
-                    </p>
+                    {(() => {
+                      const postSys = threeSystemState.system2PostNews;
+                      const postHeadline = isEn
+                        ? postSys.narrativeHeadlineEn
+                        : postSys.narrativeHeadlineId;
+                      const postPoints = isEn
+                        ? postSys.narrativePointsEn
+                        : postSys.narrativePointsId;
+                      const hasNarrative = Boolean(
+                        postSys.hasVerifiedActual && (postHeadline || (postPoints && postPoints.length > 0))
+                      );
+
+                      if (!hasNarrative) {
+                        return (
+                          <p className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
+                            {isEn ? postSys.summaryEn : postSys.summaryId}
+                          </p>
+                        );
+                      }
+
+                      return (
+                        <div
+                          data-testid="macro-post-news-causal-narrative"
+                          className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-2"
+                        >
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#526071] dark:text-[#929BA9] block">
+                            {tr('Narasi Evaluasi Post-News:', 'Post-News Causal Narrative:')}
+                          </span>
+                          {postHeadline && (
+                            <p className="text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] leading-snug">
+                              {postHeadline}
+                            </p>
+                          )}
+                          {postPoints && postPoints.length > 0 && (
+                            <ul className="space-y-1.5 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                              {postPoints.map((point, idx) => {
+                                const colonIdx = point.indexOf(':');
+                                const hasLead = colonIdx > 0 && colonIdx <= 44;
+                                const lead = hasLead ? point.slice(0, colonIdx + 1) : '';
+                                const rest = hasLead ? point.slice(colonIdx + 1) : point;
+                                return (
+                                  <li key={idx} className="flex items-start gap-2">
+                                    <span
+                                      className="font-mono-numbers tabular-nums text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] shrink-0 pt-0.5"
+                                      aria-hidden="true"
+                                    >
+                                      {idx + 1}.
+                                    </span>
+                                    <span className="flex-1 text-editorial-justify">
+                                      {hasLead ? (
+                                        <>
+                                          <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                                            {lead}
+                                          </strong>
+                                          {rest}
+                                        </>
+                                      ) : (
+                                        point
+                                      )}
+                                    </span>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+                          <p className="pt-1 text-[11px] text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                            {isEn ? postSys.summaryEn : postSys.summaryId}
+                          </p>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -3686,6 +3754,11 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                             </React.Fragment>
                           ))}
                       </div>
+                      {(isEn ? item.narrativeHeadlineEn : item.narrativeHeadlineId) && (
+                        <p className="text-[11px] text-[#526071] dark:text-[#929BA9] leading-snug">
+                          {isEn ? item.narrativeHeadlineEn : item.narrativeHeadlineId}
+                        </p>
+                      )}
                     </div>
                     <div className="flex items-center gap-3 font-mono-numbers tabular-nums shrink-0">
                       <span

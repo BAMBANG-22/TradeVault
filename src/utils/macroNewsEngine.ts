@@ -97,6 +97,10 @@ export interface PostNewsSystemState {
   sellDeltaVsPreNews: number;
   summaryId: string;
   summaryEn: string;
+  narrativeHeadlineId?: string;
+  narrativeHeadlineEn?: string;
+  narrativePointsId?: string[];
+  narrativePointsEn?: string[];
 }
 
 export interface MediumImpactSurpriseItem {
@@ -9095,7 +9099,9 @@ function isPostNewsStateSemanticallyEqual(
     a.dominantBias === b.dominantBias &&
     a.shiftVsPreNews === b.shiftVsPreNews &&
     a.buyDeltaVsPreNews === b.buyDeltaVsPreNews &&
-    a.sellDeltaVsPreNews === b.sellDeltaVsPreNews
+    a.sellDeltaVsPreNews === b.sellDeltaVsPreNews &&
+    (a.narrativeHeadlineId || '') === (b.narrativeHeadlineId || '') &&
+    (a.narrativePointsId?.length || 0) === (b.narrativePointsId?.length || 0)
   );
 }
 
@@ -9262,6 +9268,374 @@ export function resolveSystem1PreNewsState(params: {
   return active;
 }
 
+/**
+ * Builds deterministic, bilingual Post-News causal narrative explaining WHY the market
+ * shifted, reversed, or continued after Actual numbers printed (0 Gemini tokens):
+ * 1) Actual vs Consensus Surprise / Zero-Surprise (In-Line Exhaustion) check
+ * 2) Core vs Headline split (e.g., RBOB energy-driven headline dip vs sticky Core) or Simultaneous conflict
+ * 3) Intermarket & Macro Overhang confirmation (DXY, US10Y, Real Yield DFII10, FOMC / FedWatch)
+ * 4) Initial Spike vs Follow-Through dynamics (e.g., why initial BUY spike faded & reversed to SELL)
+ */
+export function buildPostNewsCausalNarrative(params: {
+  clusterEvents: MacroCalendarEvent[];
+  preNewsState: PreNewsSystemState;
+  postMatrix: PreNewsScenarioMatrix;
+  intermarketPulse: MacroNewsSnapshot['intermarketPulse'];
+  cmeFedWatch?: CmeFedWatchState;
+  officialMacroDigest?: MacroNewsSnapshot['officialMacroDigest'];
+  initialCatalystBias?: 'BUY' | 'SELL' | 'NEUTRAL';
+  shiftVsPreNews: PostNewsSystemState['shiftVsPreNews'];
+}): {
+  narrativeHeadlineId: string;
+  narrativeHeadlineEn: string;
+  narrativePointsId: string[];
+  narrativePointsEn: string[];
+} {
+  const {
+    clusterEvents,
+    preNewsState,
+    postMatrix,
+    intermarketPulse,
+    cmeFedWatch,
+    officialMacroDigest,
+    initialCatalystBias,
+    shiftVsPreNews,
+  } = params;
+
+  const pointsId: string[] = [];
+  const pointsEn: string[] = [];
+
+  const isCoreEventTitle = (t: string) => /\bcore\b/i.test(t);
+  const isInflationEventTitle = (t: string) => /\b(cpi|pce|ppi)\b/i.test(t);
+
+  const releasedEvents = clusterEvents.filter(
+    (e) => !isPlaceholderMacroValue(e.actual) && e.actualNum !== null
+  );
+  const hasHighImpactReleased = releasedEvents.some((e) => e.impact === 'High');
+  const isHighTierEvent = (e: MacroCalendarEvent) =>
+    hasHighImpactReleased ? e.impact === 'High' : isPrimaryHighImpactEvent(e);
+
+  const inLineEvents: MacroCalendarEvent[] = [];
+  const primaryBullSurprises: MacroCalendarEvent[] = [];
+  const primaryBearSurprises: MacroCalendarEvent[] = [];
+  const minorBullSurprises: MacroCalendarEvent[] = [];
+  const minorBearSurprises: MacroCalendarEvent[] = [];
+
+  for (const ev of releasedEvents) {
+    const evalRes = evaluateSingleEventForGold(
+      ev.title,
+      ev.actualNum,
+      ev.forecastNum,
+      ev.previousNum
+    );
+    const hasFcst = ev.forecastNum !== null && !isPlaceholderMacroValue(ev.forecast);
+    const isInLine =
+      hasFcst &&
+      ev.actualNum !== null &&
+      ev.forecastNum !== null &&
+      Math.abs(ev.actualNum - ev.forecastNum) <= 1e-6;
+
+    if (isInLine) {
+      inLineEvents.push(ev);
+    } else if (evalRes.bias === 'BUY') {
+      if (isHighTierEvent(ev)) primaryBullSurprises.push(ev);
+      else minorBullSurprises.push(ev);
+    } else if (evalRes.bias === 'SELL') {
+      if (isHighTierEvent(ev)) primaryBearSurprises.push(ev);
+      else minorBearSurprises.push(ev);
+    }
+  }
+
+  const fmtEv = (e: MacroCalendarEvent) =>
+    `${e.title} ${e.actual}${!isPlaceholderMacroValue(e.forecast) ? ` vs Fcst ${e.forecast}` : ''}`;
+
+  const zeroPrimarySurprise =
+    inLineEvents.length > 0 &&
+    primaryBullSurprises.length === 0 &&
+    primaryBearSurprises.length === 0;
+
+  // 1. Surprise vs Zero-Surprise (In-Line Exhaustion)
+  if (zeroPrimarySurprise) {
+    const inLineList = inLineEvents.slice(0, 3).map((e) => `${e.title} (${e.actual})`).join(', ');
+    const minorNotes: string[] = [];
+    if (minorBullSurprises.length > 0) {
+      minorNotes.push(minorBullSurprises.slice(0, 2).map(fmtEv).join(', '));
+    }
+    if (minorBearSurprises.length > 0) {
+      minorNotes.push(minorBearSurprises.slice(0, 2).map(fmtEv).join(', '));
+    }
+    const minorId =
+      minorNotes.length > 0
+        ? ` (hanya deviasi minor pada ${minorNotes.join(' · ')})`
+        : '';
+    const minorEn =
+      minorNotes.length > 0
+        ? ` (only minor deviation on ${minorNotes.join(' · ')})`
+        : '';
+
+    pointsId.push(
+      `0 Kejutan Utama (Data In-Line): ${inLineList} keluar persis sesuai konsensus${minorId} — tidak ada kejutan baru yang cukup kuat untuk memperpanjang lonjakan spontan setelah sapuan likuiditas awal selesai.`
+    );
+    pointsEn.push(
+      `Zero Primary Surprise (In-Line Print): ${inLineList} printed exactly in line with consensus${minorEn} — leaving no fresh surprise catalyst to sustain the initial spike once opening liquidity clears.`
+    );
+  } else if (primaryBullSurprises.length > 0 && primaryBearSurprises.length > 0) {
+    pointsId.push(
+      `Kejutan Simultan Saling Bertabrakan: ${primaryBullSurprises.slice(0, 2).map(fmtEv).join(', ')} mendukung BUY, sementara ${primaryBearSurprises.slice(0, 2).map(fmtEv).join(', ')} menekan SELL — memicu sapuan 2 arah sebelum pasar memilih pilar paling dominan.`
+    );
+    pointsEn.push(
+      `Conflicting Primary Surprises: ${primaryBullSurprises.slice(0, 2).map(fmtEv).join(', ')} favored BUY while ${primaryBearSurprises.slice(0, 2).map(fmtEv).join(', ')} pressured SELL — driving two-way whipsaw before the dominant pillar took over.`
+    );
+  } else if (primaryBearSurprises.length > 0) {
+    pointsId.push(
+      `Kejutan Hawkish / Pro-SELL: ${primaryBearSurprises.slice(0, 2).map(fmtEv).join(', ')} rilis lebih kuat/panas dari konsensus — memicu repricing imbal hasil USD ke atas dan menekan XAU/USD.`
+    );
+    pointsEn.push(
+      `Hawkish / Pro-SELL Surprise: ${primaryBearSurprises.slice(0, 2).map(fmtEv).join(', ')} beat consensus — triggering higher USD yield repricing and downward pressure on XAU/USD.`
+    );
+  } else if (primaryBullSurprises.length > 0) {
+    pointsId.push(
+      `Kejutan Dovish / Pro-BUY: ${primaryBullSurprises.slice(0, 2).map(fmtEv).join(', ')} rilis lebih lemah/dingin dari konsensus — menekan ekspektasi suku bunga USD dan membuka dorongan BUY XAU/USD.`
+    );
+    pointsEn.push(
+      `Dovish / Pro-BUY Surprise: ${primaryBullSurprises.slice(0, 2).map(fmtEv).join(', ')} missed/cooled vs consensus — easing USD rate pressure and supporting BUY momentum on XAU/USD.`
+    );
+  }
+
+  // 2. Core vs Headline Split or Simultaneous Conflict
+  const inflationEvents = clusterEvents.filter((e) => isInflationEventTitle(e.title));
+  const headlineCoolEv = inflationEvents.find((e) => {
+    if (isCoreEventTitle(e.title)) return false;
+    const refVal = e.actualNum !== null ? e.actualNum : e.forecastNum;
+    return (
+      refVal !== null &&
+      (refVal < 0 || (e.previousNum !== null && refVal < e.previousNum))
+    );
+  });
+  const stickyCoreEv = inflationEvents.find((e) => {
+    if (!isCoreEventTitle(e.title)) return false;
+    const refVal = e.actualNum !== null ? e.actualNum : e.forecastNum;
+    const hotVsPrev = refVal !== null && e.previousNum !== null && refVal > e.previousNum;
+    const hotBias = e.eventBiasForGold === 'SELL';
+    return hotVsPrev || hotBias;
+  });
+  const rbob = intermarketPulse.rbobGasoline;
+  const rbobDisinflation = Boolean(rbob?.isAvailable && rbob.headlineCpiPressure === 'DISINFLATION');
+
+  if (headlineCoolEv && (stickyCoreEv || rbobDisinflation)) {
+    const hVal = !isPlaceholderMacroValue(headlineCoolEv.actual)
+      ? `${headlineCoolEv.title} ${headlineCoolEv.actual}`
+      : `${headlineCoolEv.title} Fcst ${headlineCoolEv.forecast}`;
+    const cVal = stickyCoreEv
+      ? !isPlaceholderMacroValue(stickyCoreEv.actual)
+        ? `${stickyCoreEv.title} ${stickyCoreEv.actual} (Prev ${stickyCoreEv.previous || '—'})`
+        : `${stickyCoreEv.title} ${stickyCoreEv.forecast} (Prev ${stickyCoreEv.previous || '—'})`
+      : 'Core CPI/PCE';
+    const rbobId = rbobDisinflation && rbob
+      ? ` (RBOB Bensin 20D turun ${Math.abs(rbob.change20dAvgPct).toFixed(1)}%)`
+      : '';
+    const rbobEn = rbobDisinflation && rbob
+      ? ` (RBOB Gasoline 20D down ${Math.abs(rbob.change20dAvgPct).toFixed(1)}%)`
+      : '';
+
+    pointsId.push(
+      `Pemisahan Core vs Headline: Penurunan ${hVal} utamanya berasal dari komponen energi/bensin${rbobId}, bukan pendinginan inflasi inti — sementara ${cVal} tetap lengket/naik sehingga membatasi penguatan Emas.`
+    );
+    pointsEn.push(
+      `Core vs Headline Split: Softer ${hVal} reflects energy/gasoline relief${rbobEn} rather than core disinflation — while ${cVal} remained sticky/higher, capping Gold upside.`
+    );
+  } else if (
+    postMatrix.simultaneousAlignment === 'CONFLICTING_WHIPSAW' &&
+    clusterEvents.length >= 2 &&
+    !(primaryBullSurprises.length > 0 && primaryBearSurprises.length > 0)
+  ) {
+    const buyEvs = clusterEvents.filter((e) => e.eventBiasForGold === 'BUY').map((e) => e.title);
+    const sellEvs = clusterEvents.filter((e) => e.eventBiasForGold === 'SELL').map((e) => e.title);
+    if (buyEvs.length > 0 && sellEvs.length > 0) {
+      pointsId.push(
+        `Konflik Rilis Simultan: ${buyEvs.slice(0, 2).join(', ')} memberi bantalan BUY, namun ${sellEvs.slice(0, 2).join(', ')} menekan SELL pada menit yang sama sehingga pasar cenderung menyapu likuiditas dua arah dulu.`
+      );
+      pointsEn.push(
+        `Simultaneous Release Conflict: ${buyEvs.slice(0, 2).join(', ')} leaned BUY while ${sellEvs.slice(0, 2).join(', ')} leaned SELL in the same slot, favoring an initial two-way liquidity sweep.`
+      );
+    }
+  }
+
+  // 3. Intermarket & Macro Overhang Confirmation (DXY, US10Y, Real Yield, FOMC / FedWatch)
+  const dxy = intermarketPulse.dxy;
+  const us10y = intermarketPulse.us10y;
+  const macroPartsId: string[] = [];
+  const macroPartsEn: string[] = [];
+
+  if (dxy?.isAvailable && dxy.price > 0) {
+    if (dxy.intradayReversalState === 'BULLISH_REVERSAL_FROM_TROUGH' && dxy.intradayWindowLabelId) {
+      macroPartsId.push(`${dxy.intradayWindowLabelId} (kini ${dxy.price.toFixed(2)})`);
+      macroPartsEn.push(`${dxy.intradayWindowLabelEn || `DXY bounced to ${dxy.price.toFixed(2)}`}`);
+    } else if (dxy.intradayReversalState === 'BEARISH_REVERSAL_FROM_SPIKE' && dxy.intradayWindowLabelId) {
+      macroPartsId.push(`${dxy.intradayWindowLabelId} (kini ${dxy.price.toFixed(2)})`);
+      macroPartsEn.push(`${dxy.intradayWindowLabelEn || `DXY faded to ${dxy.price.toFixed(2)}`}`);
+    } else {
+      const sign = dxy.changePercent >= 0 ? '+' : '';
+      macroPartsId.push(`DXY ${dxy.price.toFixed(2)} (${sign}${dxy.changePercent.toFixed(2)}%)`);
+      macroPartsEn.push(`DXY ${dxy.price.toFixed(2)} (${sign}${dxy.changePercent.toFixed(2)}%)`);
+    }
+  }
+  if (us10y?.isAvailable && us10y.price > 0) {
+    const sign = us10y.changePercent >= 0 ? '+' : '';
+    macroPartsId.push(`US10Y ${us10y.price.toFixed(2)}% (${sign}${us10y.changePercent.toFixed(2)}%)`);
+    macroPartsEn.push(`US10Y ${us10y.price.toFixed(2)}% (${sign}${us10y.changePercent.toFixed(2)}%)`);
+  }
+  const realYieldVal = intermarketPulse.fredMacro?.realYield10y?.isAvailable
+    ? intermarketPulse.fredMacro.realYield10y.realYieldPercent
+    : undefined;
+  if (typeof realYieldVal === 'number' && Number.isFinite(realYieldVal)) {
+    macroPartsId.push(`Real Yield 10Y TIPS ${realYieldVal.toFixed(2)}%`);
+    macroPartsEn.push(`10Y TIPS Real Yield ${realYieldVal.toFixed(2)}%`);
+  }
+  const fomcTone = officialMacroDigest?.fomcStatement?.policyStance;
+  if (fomcTone === 'HAWKISH') {
+    macroPartsId.push('overhang pernyataan FOMC Hawkish');
+    macroPartsEn.push('Hawkish FOMC statement overhang');
+  } else if (fomcTone === 'DOVISH') {
+    macroPartsId.push('dukungan pernyataan FOMC Dovish');
+    macroPartsEn.push('Dovish FOMC statement support');
+  } else if (cmeFedWatch?.isAvailable) {
+    macroPartsId.push(`FedWatch ${cmeFedWatch.dominantOutcome} ${cmeFedWatch.dominantOutcome === 'HOLD' ? cmeFedWatch.holdProbability : cmeFedWatch.dominantOutcome === 'CUT' ? cmeFedWatch.cutProbability : cmeFedWatch.hikeProbability}%`);
+    macroPartsEn.push(`FedWatch ${cmeFedWatch.dominantOutcome} ${cmeFedWatch.dominantOutcome === 'HOLD' ? cmeFedWatch.holdProbability : cmeFedWatch.dominantOutcome === 'CUT' ? cmeFedWatch.cutProbability : cmeFedWatch.hikeProbability}%`);
+  }
+
+  const dxyStrong = Boolean(
+    dxy?.isAvailable &&
+      (dxy.direction === 'UP' || dxy.intradayReversalState === 'BULLISH_REVERSAL_FROM_TROUGH')
+  );
+  const dxyWeak = Boolean(
+    dxy?.isAvailable &&
+      (dxy.direction === 'DOWN' || dxy.intradayReversalState === 'BEARISH_REVERSAL_FROM_SPIKE')
+  );
+  const yieldStrong = Boolean(us10y?.isAvailable && us10y.direction === 'UP');
+  const yieldWeak = Boolean(us10y?.isAvailable && us10y.direction === 'DOWN');
+
+  if (macroPartsId.length > 0) {
+    const toneConclusionId =
+      (dxyStrong && (yieldStrong || fomcTone === 'HAWKISH' || (realYieldVal ?? 0) >= 2.0))
+        ? 'memperkuat tekanan turun (SELL) pasca-rilis pada XAU/USD.'
+        : (dxyWeak && (yieldWeak || fomcTone === 'DOVISH'))
+        ? 'memperkuat dorongan naik (BUY) pasca-rilis pada XAU/USD.'
+        : 'menjaga arus lintas aset tetap berimbang sehingga konfirmasi struktur M5/M15 menjadi kunci.';
+    const toneConclusionEn =
+      (dxyStrong && (yieldStrong || fomcTone === 'HAWKISH' || (realYieldVal ?? 0) >= 2.0))
+        ? 'reinforcing post-release SELL pressure on XAU/USD.'
+        : (dxyWeak && (yieldWeak || fomcTone === 'DOVISH'))
+        ? 'reinforcing post-release BUY support on XAU/USD.'
+        : 'keeping cross-asset flows mixed, making M5/M15 structure confirmation essential.';
+
+    pointsId.push(`Konfirmasi Intermarket & Makro: ${macroPartsId.join(' · ')} — ${toneConclusionId}`);
+    pointsEn.push(`Intermarket & Macro Confirmation: ${macroPartsEn.join(' · ')} — ${toneConclusionEn}`);
+  }
+
+  // 4. Initial Spike vs Post-Release Follow-Through / Reversal Dynamics
+  const postLean: 'BUY' | 'SELL' | 'MIXED' =
+    postMatrix.dominantBias === 'SELL'
+      ? 'SELL'
+      : postMatrix.dominantBias === 'BUY'
+      ? 'BUY'
+      : postMatrix.sellProbability > postMatrix.buyProbability || (dxyStrong && (yieldStrong || fomcTone === 'HAWKISH'))
+      ? 'SELL'
+      : postMatrix.buyProbability > postMatrix.sellProbability || (dxyWeak && (yieldWeak || fomcTone === 'DOVISH'))
+      ? 'BUY'
+      : 'MIXED';
+
+  const buySpikeReversedToSell =
+    initialCatalystBias === 'BUY' &&
+    (postLean === 'SELL' || shiftVsPreNews === 'REVERSED_PIVOT' && postMatrix.dominantBias === 'SELL');
+  const sellSpikeReversedToBuy =
+    initialCatalystBias === 'SELL' &&
+    (postLean === 'BUY' || shiftVsPreNews === 'REVERSED_PIVOT' && postMatrix.dominantBias === 'BUY');
+
+  if (buySpikeReversedToSell) {
+    pointsId.push(
+      `Pola Sapuan & Pembalikan: Dorongan awal BUY (menit 0–5) hanya bersifat reaksi refleks/sapuan likuiditas jangka pendek; karena ${zeroPrimarySurprise ? 'tidak ada kejutan dovish lanjutan' : 'data inti dan arus dolar lebih kuat'}, momentum beli cepat habis dan pasar berbalik mengikuti tekanan SELL.`
+    );
+    pointsEn.push(
+      `Sweep & Reversal Pattern: The initial BUY push (0–5m) acted only as a short-lived knee-jerk liquidity sweep; because ${zeroPrimarySurprise ? 'no dovish surprise followed' : 'core data and USD flows dominated'}, buying momentum faded and price reversed lower.`
+    );
+  } else if (sellSpikeReversedToBuy) {
+    pointsId.push(
+      `Pola Sapuan & Pembalikan: Tekanan awal SELL (menit 0–5) hanya menjadi sapuan likuiditas awal; karena ${zeroPrimarySurprise ? 'tidak ada kejutan hawkish lanjutan' : 'data inti lebih dingin dan yield melemah'}, tekanan jual cepat mereda dan harga berbalik naik (BUY).`
+    );
+    pointsEn.push(
+      `Sweep & Reversal Pattern: The initial SELL drop (0–5m) acted only as an opening liquidity sweep; because ${zeroPrimarySurprise ? 'no hawkish surprise followed' : 'core data cooled and yields softened'}, selling faded and price reversed higher (BUY).`
+    );
+  } else if (initialCatalystBias && initialCatalystBias !== 'NEUTRAL' && initialCatalystBias === postLean) {
+    pointsId.push(
+      `Kelanjutan Searah: Reaksi awal ${initialCatalystBias} terkonfirmasi oleh hasil aktual dan arah intermarket pasca-rilis; fokuskan validasi pullback di struktur M5/M15 searah ${initialCatalystBias}.`
+    );
+    pointsEn.push(
+      `Directional Continuation: The initial ${initialCatalystBias} push was validated by actual prints and post-release intermarket flows; focus on M5/M15 pullback confirmation with ${initialCatalystBias}.`
+    );
+  } else if (shiftVsPreNews === 'REVERSED_PIVOT') {
+    pointsId.push(
+      `Pergeseran Arah Pasca-Rilis: Data aktual membalik acuan Pre-News (${preNewsState.dominantBias} → ${postMatrix.dominantBias}); hindari bertahan pada posisi pra-rilis dan tunggu struktur M5/M15 searah ${postMatrix.dominantBias}.`
+    );
+    pointsEn.push(
+      `Post-Release Reversal: Actual prints flipped the Pre-News bias (${preNewsState.dominantBias} → ${postMatrix.dominantBias}); invalidate pre-release setups and wait for M5/M15 structure aligned with ${postMatrix.dominantBias}.`
+    );
+  }
+
+  // Build concise 1-line narrative headline
+  let narrativeHeadlineId: string;
+  let narrativeHeadlineEn: string;
+
+  if (zeroPrimarySurprise && buySpikeReversedToSell) {
+    narrativeHeadlineId = 'Data In-Line (0 Kejutan Dovish) — Spike Awal BUY Habis Tenaga & Berbalik Tertekan SELL';
+    narrativeHeadlineEn = 'In-Line Print (Zero Dovish Surprise) — Initial BUY Spike Exhausted & Reversed Lower';
+  } else if (zeroPrimarySurprise && sellSpikeReversedToBuy) {
+    narrativeHeadlineId = 'Data In-Line (0 Kejutan Hawkish) — Tekanan Awal SELL Mereda & Berbalik Naik BUY';
+    narrativeHeadlineEn = 'In-Line Print (Zero Hawkish Surprise) — Initial SELL Drop Faded & Reversed Higher';
+  } else if (zeroPrimarySurprise) {
+    narrativeHeadlineId =
+      postLean === 'SELL'
+        ? 'Data Utama In-Line (0 Kejutan Baru) — Overhang Makro Menahan Reli & Condong SELL'
+        : postLean === 'BUY'
+        ? 'Data Utama In-Line (0 Kejutan Baru) — Pelemahan Yield/DXY Menjaga Ruang BUY Terbatas'
+        : 'Data Utama In-Line (0 Kejutan Baru) — Rawan Whipsaw 2 Arah, Tunggu Struktur M15';
+    narrativeHeadlineEn =
+      postLean === 'SELL'
+        ? 'Primary Data In-Line (Zero Fresh Surprise) — Macro Overhang Caps Rallies & Leans SELL'
+        : postLean === 'BUY'
+        ? 'Primary Data In-Line (Zero Fresh Surprise) — Softer Yields/DXY Support Measured BUY'
+        : 'Primary Data In-Line (Zero Fresh Surprise) — 2-Way Whipsaw Risk, Wait for M15 Structure';
+  } else if (buySpikeReversedToSell) {
+    narrativeHeadlineId = 'Sapuan Awal BUY Berbalik Arah — Tekanan Inti & Intermarket Mengambil Alih SELL';
+    narrativeHeadlineEn = 'Initial BUY Sweep Reversed — Core Data & Intermarket Flows Took Over SELL';
+  } else if (sellSpikeReversedToBuy) {
+    narrativeHeadlineId = 'Sapuan Awal SELL Berbalik Arah — Data Aktual & Intermarket Mendorong Rebound BUY';
+    narrativeHeadlineEn = 'Initial SELL Sweep Reversed — Actual Data & Intermarket Flows Drove BUY Rebound';
+  } else if (primaryBearSurprises.length > 0 && primaryBullSurprises.length === 0) {
+    narrativeHeadlineId = 'Kejutan Data Panas / Hawkish — Tekanan SELL XAU/USD Terkonfirmasi';
+    narrativeHeadlineEn = 'Hot / Hawkish Data Surprise — XAU/USD SELL Pressure Confirmed';
+  } else if (primaryBullSurprises.length > 0 && primaryBearSurprises.length === 0) {
+    narrativeHeadlineId = 'Kejutan Data Dingin / Dovish — Dorongan BUY XAU/USD Terkonfirmasi';
+    narrativeHeadlineEn = 'Cooling / Dovish Data Surprise — XAU/USD BUY Momentum Confirmed';
+  } else {
+    narrativeHeadlineId =
+      postMatrix.dominantBias === 'MIXED'
+        ? 'Rilis Simultan Saling Menarik — Arah Terbelah (MIXED), Wajib Tunggu Konfirmasi M15'
+        : `Evaluasi Pasca-Rilis Mengonfirmasi Condong ${postMatrix.dominantBias} (${postMatrix.dominantBias === 'BUY' ? postMatrix.buyProbability : postMatrix.sellProbability}%)`;
+    narrativeHeadlineEn =
+      postMatrix.dominantBias === 'MIXED'
+        ? 'Conflicting Simultaneous Prints — Split Direction (MIXED), Wait for M15 Confirmation'
+        : `Post-Release Evaluation Confirms ${postMatrix.dominantBias} Tilt (${postMatrix.dominantBias === 'BUY' ? postMatrix.buyProbability : postMatrix.sellProbability}%)`;
+  }
+
+  return {
+    narrativeHeadlineId,
+    narrativeHeadlineEn,
+    narrativePointsId: pointsId.slice(0, 4),
+    narrativePointsEn: pointsEn.slice(0, 4),
+  };
+}
+
 export function resolveSystem2PostNewsState(params: {
   primaryEvent: MacroCalendarEvent;
   simultaneousEvents: MacroCalendarEvent[];
@@ -9269,6 +9643,8 @@ export function resolveSystem2PostNewsState(params: {
   intermarketPulse: MacroNewsSnapshot['intermarketPulse'];
   breakingNews: BreakingNewsHeadline[];
   cmeFedWatch?: CmeFedWatchState;
+  officialMacroDigest?: MacroNewsSnapshot['officialMacroDigest'];
+  initialCatalystBias?: 'BUY' | 'SELL' | 'NEUTRAL';
   preNewsState: PreNewsSystemState;
   nowMs?: number;
   archiveOverride?: Record<string, PostNewsSystemState>;
@@ -9280,6 +9656,8 @@ export function resolveSystem2PostNewsState(params: {
     intermarketPulse,
     breakingNews,
     cmeFedWatch,
+    officialMacroDigest,
+    initialCatalystBias,
     preNewsState,
     nowMs = Date.now(),
     archiveOverride,
@@ -9310,12 +9688,14 @@ export function resolveSystem2PostNewsState(params: {
   const archive = archiveOverride ?? { ...loadPostNewsArchive() };
   const existingArchived = archive[clusterKey];
 
-  // If already archived (>2h) with verified actuals, freeze forever as OFF
+  // If already archived (>2h) with verified actuals AND already has causal narrative, freeze forever as OFF
   if (
     isWindowExpired &&
     existingArchived &&
     existingArchived.status === 'OFF_ARCHIVED_2H' &&
-    existingArchived.hasVerifiedActual
+    existingArchived.hasVerifiedActual &&
+    existingArchived.narrativePointsId &&
+    existingArchived.narrativePointsId.length > 0
   ) {
     return existingArchived;
   }
@@ -9381,11 +9761,50 @@ export function resolveSystem2PostNewsState(params: {
     intermarketPulse,
     breakingNews,
     cmeFedWatch,
+    officialMacroDigest,
     selectedEventId: primaryEvent.id,
     sourceMode: 'RULE_BASED_FALLBACK',
     modelUsed: 'system2-postnews-2h',
   });
   const pm = postSnap.scenarioMatrix;
+  const resolvedInitialCatalystBias =
+    initialCatalystBias ?? pm.dualHorizon?.initialCatalystBias;
+
+  // If upgrading a pre-existing archived >2h record that lacked causal narrative,
+  // preserve its frozen probabilities/bias while backfilling the causal narrative.
+  if (
+    isWindowExpired &&
+    existingArchived &&
+    existingArchived.status === 'OFF_ARCHIVED_2H' &&
+    existingArchived.hasVerifiedActual
+  ) {
+    const narrative = buildPostNewsCausalNarrative({
+      clusterEvents,
+      preNewsState,
+      postMatrix: {
+        ...pm,
+        dominantBias: existingArchived.dominantBias,
+        buyProbability: existingArchived.buyProbability,
+        sellProbability: existingArchived.sellProbability,
+        mixedProbability: existingArchived.mixedProbability,
+      },
+      intermarketPulse,
+      cmeFedWatch,
+      officialMacroDigest,
+      initialCatalystBias: resolvedInitialCatalystBias,
+      shiftVsPreNews: existingArchived.shiftVsPreNews,
+    });
+    const upgraded: PostNewsSystemState = {
+      ...existingArchived,
+      ...narrative,
+    };
+    archive[clusterKey] = upgraded;
+    if (!archiveOverride && !isPostNewsStateSemanticallyEqual(existingArchived, upgraded)) {
+      savePostNewsArchive(archive);
+    }
+    return upgraded;
+  }
+
   const buyDelta = pm.buyProbability - preNewsState.buyProbability;
   const sellDelta = pm.sellProbability - preNewsState.sellProbability;
 
@@ -9423,6 +9842,17 @@ export function resolveSystem2PostNewsState(params: {
       ? `CONVICTION WEAKENED vs Pre-News`
       : `ALIGNED WITH PRE-NEWS (${pm.dominantBias})`;
 
+  const narrative = buildPostNewsCausalNarrative({
+    clusterEvents,
+    preNewsState,
+    postMatrix: pm,
+    intermarketPulse,
+    cmeFedWatch,
+    officialMacroDigest,
+    initialCatalystBias: resolvedInitialCatalystBias,
+    shiftVsPreNews,
+  });
+
   const status: PostNewsSystemState['status'] = isWindowExpired ? 'OFF_ARCHIVED_2H' : 'ACTIVE_2H';
   const result: PostNewsSystemState = {
     clusterKey,
@@ -9448,6 +9878,7 @@ export function resolveSystem2PostNewsState(params: {
     summaryEn: isWindowExpired
       ? `[OFF ARCHIVE · >2H] ${shiftLabelEn}. Actual: ${actualSummary}.`
       : `[POST-NEWS ACTIVE] ${shiftLabelEn}. Actual: ${actualSummary}.`,
+    ...narrative,
   };
 
   if (status === 'OFF_ARCHIVED_2H') {
@@ -10199,6 +10630,8 @@ export function computeMacroThreeSystemState(params: {
     intermarketPulse: snapshot.intermarketPulse,
     breakingNews: snapshot.breakingNews,
     cmeFedWatch: snapshot.cmeFedWatch || matrix.cmeFedWatch,
+    officialMacroDigest: snapshot.officialMacroDigest,
+    initialCatalystBias: matrix.dualHorizon?.initialCatalystBias,
     preNewsState: system1PreNews,
     nowMs,
     archiveOverride: postNewsArchive,

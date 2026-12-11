@@ -84,6 +84,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT) || 3000;
 
 // Middleware for parsing large JSON / base64 payloads & CORS for standalone mobile APK
@@ -95,6 +96,83 @@ app.use('/api', (req, res, next) => {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Cache-Control, Pragma');
   if (req.method === 'OPTIONS') {
     res.status(204).end();
+    return;
+  }
+  next();
+});
+
+// Lightweight memory-bounded sliding-window rate limiter to protect AI & proxy quotas
+const API_RATE_LIMIT_WINDOW_MS = 60_000;
+const API_RATE_LIMIT_MAX_BUCKETS = 2000;
+const apiRateLimitBuckets = new Map<string, number[]>();
+
+const AI_RATE_LIMITED_PATHS = new Set([
+  '/agent-desk/chat',
+  '/agent-desk/end-session',
+  '/agent-desk/qa-diagnose',
+  '/macro-news/analyze',
+  '/macro-news/fundamental',
+  '/macro-news/fundamental-btc',
+  '/extract-trade-screenshot',
+  '/extract-mt5-history',
+]);
+
+function getClientRateLimitIp(req: express.Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim().slice(0, 64);
+  }
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) {
+    return realIp.trim().slice(0, 64);
+  }
+  return (req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function evaluateApiRateLimit(
+  bucketKey: string,
+  maxRequests: number,
+  windowMs = API_RATE_LIMIT_WINDOW_MS
+): { allowed: boolean; retryAfterSec: number; remaining: number } {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  if (apiRateLimitBuckets.size >= API_RATE_LIMIT_MAX_BUCKETS) {
+    for (const [k, stamps] of apiRateLimitBuckets.entries()) {
+      const fresh = stamps.filter((t) => t > cutoff);
+      if (fresh.length === 0) apiRateLimitBuckets.delete(k);
+      else apiRateLimitBuckets.set(k, fresh);
+    }
+  }
+  const existing = (apiRateLimitBuckets.get(bucketKey) || []).filter((t) => t > cutoff);
+  if (existing.length >= maxRequests) {
+    const oldest = existing[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    apiRateLimitBuckets.set(bucketKey, existing);
+    return { allowed: false, retryAfterSec, remaining: 0 };
+  }
+  existing.push(now);
+  apiRateLimitBuckets.set(bucketKey, existing);
+  return { allowed: true, retryAfterSec: 0, remaining: Math.max(0, maxRequests - existing.length) };
+}
+
+app.use('/api', (req, res, next) => {
+  if (req.method === 'OPTIONS' || req.path === '/health') {
+    next();
+    return;
+  }
+  const clientIp = getClientRateLimitIp(req);
+  const isAiPath = AI_RATE_LIMITED_PATHS.has(req.path);
+  const tier = isAiPath ? 'ai' : 'feeds';
+  const maxReqs = isAiPath ? 30 : 120;
+  const verdict = evaluateApiRateLimit(`${tier}:${clientIp}`, maxReqs, API_RATE_LIMIT_WINDOW_MS);
+  res.setHeader('X-RateLimit-Limit', String(maxReqs));
+  res.setHeader('X-RateLimit-Remaining', String(verdict.remaining));
+  if (!verdict.allowed) {
+    res.setHeader('Retry-After', String(verdict.retryAfterSec));
+    res.status(429).json({
+      success: false,
+      error: `Terlalu banyak permintaan dalam 1 menit. Coba lagi dalam ${verdict.retryAfterSec} detik.`,
+    });
     return;
   }
   next();
@@ -421,37 +499,69 @@ app.get('/api/proxy', async (req, res) => {
     return res.status(403).json({ error: 'Target domain is not in the allowed financial feeds list' });
   }
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 9000);
-    const isTradingViewTarget = /tradingview\.com/i.test(targetUrl);
-    const isOfficialGovTarget = /(?:^|\.|\/)(?:bls\.gov|federalreserve\.gov)/i.test(targetUrl);
-    const upstreamRes = await fetch(targetUrl, {
-      cache: 'no-store',
-      headers: {
-        'User-Agent': isOfficialGovTarget
-          ? 'TradeVault-Research/1.0 (macro@tradevault.app)'
-          : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-        Accept: 'application/json, text/plain, text/xml, application/rss+xml, application/atom+xml, text/html, image/*, */*',
-        'Cache-Control': 'no-cache, no-store, must-revalidate',
-        Pragma: 'no-cache',
-        ...(isTradingViewTarget
-          ? {
-              Origin: 'https://www.tradingview.com',
-              Referer: 'https://www.tradingview.com/',
-            }
-          : {}),
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timeout);
+    const MAX_PROXY_BYTES = 8 * 1024 * 1024;
+    let currentUrl = targetUrl;
+    let upstreamRes: globalThis.Response | null = null;
+    for (let hop = 0; hop < 3; hop++) {
+      if (!isAllowedProxyTargetUrl(currentUrl)) {
+        return res.status(403).json({ error: 'Redirect target domain is not allowed' });
+      }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 9000);
+      const isTradingViewTarget = /tradingview\.com/i.test(currentUrl);
+      const isOfficialGovTarget = /(?:^|\.|\/)(?:bls\.gov|federalreserve\.gov)/i.test(currentUrl);
+      try {
+        upstreamRes = await fetch(currentUrl, {
+          cache: 'no-store',
+          redirect: 'manual',
+          headers: {
+            'User-Agent': isOfficialGovTarget
+              ? 'TradeVault-Research/1.0 (macro@tradevault.app)'
+              : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+            Accept: 'application/json, text/plain, text/xml, application/rss+xml, application/atom+xml, text/html, image/*, */*',
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+            Pragma: 'no-cache',
+            ...(isTradingViewTarget
+              ? {
+                  Origin: 'https://www.tradingview.com',
+                  Referer: 'https://www.tradingview.com/',
+                }
+              : {}),
+          },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+        const loc = upstreamRes.headers.get('location');
+        if (!loc) break;
+        currentUrl = new URL(loc, currentUrl).toString();
+        continue;
+      }
+      break;
+    }
+    if (!upstreamRes) {
+      return res.status(502).json({ error: 'Proxy fetch failed' });
+    }
+    const contentLength = Number(upstreamRes.headers.get('content-length') || 0);
+    if (contentLength > MAX_PROXY_BYTES) {
+      return res.status(413).json({ error: 'Upstream response exceeds maximum size limit' });
+    }
     const contentType = upstreamRes.headers.get('content-type') || 'application/json';
     res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     if (/^image\//i.test(contentType)) {
       const buf = Buffer.from(await upstreamRes.arrayBuffer());
+      if (buf.byteLength > MAX_PROXY_BYTES) {
+        return res.status(413).json({ error: 'Upstream image exceeds maximum size limit' });
+      }
       return res.status(upstreamRes.status).send(buf);
     }
     const text = await upstreamRes.text();
+    if (Buffer.byteLength(text, 'utf8') > MAX_PROXY_BYTES) {
+      return res.status(413).json({ error: 'Upstream payload exceeds maximum size limit' });
+    }
     return res.status(upstreamRes.status).send(text);
   } catch (err: any) {
     return res.status(502).json({ error: err?.message || 'Proxy fetch failed' });
@@ -478,47 +588,172 @@ interface ExtractScreenshotRequest {
   } | null;
 }
 
+const ALLOWED_IMAGE_FETCH_DOMAINS = [
+  'tradingview.com',
+  'supabase.co',
+  'supabase.in',
+  'imgur.com',
+  'cloudinary.com',
+  'discordapp.com',
+  'discordapp.net',
+  'ibb.co',
+  'postimg.cc',
+  'prnt.sc',
+];
+
+const MAX_EXTERNAL_IMAGE_BYTES = 12 * 1024 * 1024;
+
+function isPrivateOrBlockedHostname(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h === '0.0.0.0' ||
+    h === '::1' ||
+    h.startsWith('fc') ||
+    h.startsWith('fd') ||
+    h.startsWith('fe80') ||
+    h.includes(':')
+  ) {
+    return true;
+  }
+  // Reject raw IPv4 / numeric IP literals
+  if (/^\d+(?:\.\d+){0,3}$/.test(h) || /^0x[0-9a-f]+$/i.test(h)) {
+    return true;
+  }
+  return false;
+}
+
+function validateSafeExternalImageUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('Format URL gambar tidak valid.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Hanya URL gambar HTTPS yang diizinkan.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URL gambar tidak boleh menyertakan kredensial.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (isPrivateOrBlockedHostname(host)) {
+    throw new Error('Domain gambar lokal/internal tidak diizinkan.');
+  }
+  const isAllowed = ALLOWED_IMAGE_FETCH_DOMAINS.some(
+    (domain) => host === domain || host.endsWith(`.${domain}`)
+  );
+  if (!isAllowed) {
+    throw new Error(
+      `Domain gambar (${host}) tidak termasuk daftar sumber aman yang didukung (TradingView, Supabase Storage, Imgur, Cloudinary, Discord, ImgBB, PostImg).`
+    );
+  }
+  return parsed;
+}
+
+async function safeFetchExternalImageResponse(
+  initialUrl: string,
+  headers: Record<string, string>,
+  maxHops = 3
+): Promise<{ res: globalThis.Response; finalUrl: URL }> {
+  let currentUrl = validateSafeExternalImageUrl(initialUrl);
+  for (let hop = 0; hop <= maxHops; hop++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10_000);
+    let res: globalThis.Response;
+    try {
+      res = await fetch(currentUrl.toString(), {
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new Error('Redirect gambar tidak memiliki alamat tujuan.');
+      }
+      if (hop === maxHops) {
+        throw new Error('Terlalu banyak redirect saat mengambil gambar.');
+      }
+      currentUrl = validateSafeExternalImageUrl(new URL(location, currentUrl).toString());
+      continue;
+    }
+
+    return { res, finalUrl: currentUrl };
+  }
+  throw new Error('Gagal mengunduh gambar dari URL.');
+}
+
+async function readBoundedImageBuffer(res: globalThis.Response): Promise<Buffer> {
+  const declaredLen = Number(res.headers.get('content-length') || 0);
+  if (declaredLen > MAX_EXTERNAL_IMAGE_BYTES) {
+    throw new Error('Ukuran gambar melebihi batas aman 12 MB.');
+  }
+  const arrayBuf = await res.arrayBuffer();
+  if (arrayBuf.byteLength > MAX_EXTERNAL_IMAGE_BYTES) {
+    throw new Error('Ukuran gambar melebihi batas aman 12 MB.');
+  }
+  return Buffer.from(arrayBuf);
+}
+
 /**
- * Fetch an image from an external URL (handles TradingView snapshot redirects/pages)
+ * Fetch an image from an external URL (handles TradingView snapshot redirects/pages safely)
  */
 async function fetchImageBufferFromUrl(url: string): Promise<{ buffer: Buffer; mimeType: string }> {
-  const parsedUrl = new URL(url);
+  const parsedUrl = validateSafeExternalImageUrl(url);
+  const hostLower = parsedUrl.hostname.toLowerCase();
+  const isTradingViewHost =
+    hostLower === 'tradingview.com' || hostLower.endsWith('.tradingview.com');
 
   // Fast-path: TradingView /x/<ID>/ shortlink maps directly to s3.tradingview.com/snapshots/<firstChar>/<ID>.png
-  if (parsedUrl.hostname.toLowerCase().includes('tradingview.com')) {
+  if (isTradingViewHost) {
     const xMatch = parsedUrl.pathname.match(/\/x\/([A-Za-z0-9]+)\/?/i);
     if (xMatch && xMatch[1]) {
       const id = xMatch[1];
       const directS3Url = `https://s3.tradingview.com/snapshots/${id.charAt(0).toLowerCase()}/${id}.png`;
-      const s3Res = await fetch(directS3Url, {
-        headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'image/*' },
-      });
-      if (s3Res.ok) {
-        const s3Mime = s3Res.headers.get('content-type') || 'image/png';
-        const arrayBuf = await s3Res.arrayBuffer();
-        return { buffer: Buffer.from(arrayBuf), mimeType: s3Mime.split(';')[0] };
+      try {
+        const { res: s3Res } = await safeFetchExternalImageResponse(directS3Url, {
+          'User-Agent': 'Mozilla/5.0',
+          Accept: 'image/*',
+        });
+        if (s3Res.ok) {
+          const s3Mime = (s3Res.headers.get('content-type') || 'image/png').split(';')[0].trim().toLowerCase();
+          if (s3Mime.startsWith('image/')) {
+            const buffer = await readBoundedImageBuffer(s3Res);
+            return { buffer, mimeType: s3Mime };
+          }
+        }
+      } catch {
+        // Fallback to TradingView page og:image fetch below
       }
     }
   }
 
-  // If user pasted a TradingView share link (e.g. https://www.tradingview.com/x/abcd/)
-  const res = await fetch(parsedUrl.toString(), {
-    headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-    },
-    redirect: 'follow',
+  const { res, finalUrl } = await safeFetchExternalImageResponse(parsedUrl.toString(), {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
   });
 
   if (!res.ok) {
     throw new Error(`Gagal mengunduh gambar dari URL (Status ${res.status})`);
   }
 
-  const contentType = res.headers.get('content-type') || '';
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const finalHost = finalUrl.hostname.toLowerCase();
+  const isFinalTradingView =
+    finalHost === 'tradingview.com' || finalHost.endsWith('.tradingview.com');
 
-  // If HTML returned (e.g. TradingView preview page), scrape og:image
-  if (contentType.includes('text/html')) {
+  // Only allow HTML og:image scraping for official TradingView preview pages
+  if (contentType.includes('text/html') && isFinalTradingView) {
     const htmlText = await res.text();
     const ogImageMatch =
       htmlText.match(/<meta\s+property=["']og:image["']\s+content=["']([^"']+)["']/i) ||
@@ -527,26 +762,29 @@ async function fetchImageBufferFromUrl(url: string): Promise<{ buffer: Buffer; m
 
     if (ogImageMatch && ogImageMatch[1]) {
       const realImageUrl = ogImageMatch[1];
-      const imgRes = await fetch(realImageUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0',
-          Accept: 'image/*',
-        },
+      const { res: imgRes } = await safeFetchExternalImageResponse(realImageUrl, {
+        'User-Agent': 'Mozilla/5.0',
+        Accept: 'image/*',
       });
       if (!imgRes.ok) {
-        throw new Error(`Gagal mengambil gambar snapshot TradingView dari ${realImageUrl}`);
+        throw new Error('Gagal mengambil gambar snapshot TradingView.');
       }
-      const imgMime = imgRes.headers.get('content-type') || 'image/png';
-      const arrayBuf = await imgRes.arrayBuffer();
-      return { buffer: Buffer.from(arrayBuf), mimeType: imgMime.split(';')[0] };
-    } else {
-      throw new Error('URL tidak mengarah langsung ke gambar ataupun snapshot TradingView yang valid.');
+      const imgMime = (imgRes.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!imgMime.startsWith('image/')) {
+        throw new Error('Respons snapshot TradingView bukan berupa file gambar.');
+      }
+      const buffer = await readBoundedImageBuffer(imgRes);
+      return { buffer, mimeType: imgMime };
     }
+    throw new Error('URL tidak mengarah langsung ke gambar ataupun snapshot TradingView yang valid.');
   }
 
-  const mimeType = contentType.split(';')[0] || 'image/png';
-  const arrayBuf = await res.arrayBuffer();
-  return { buffer: Buffer.from(arrayBuf), mimeType };
+  const mimeType = contentType.split(';')[0].trim();
+  if (!mimeType.startsWith('image/')) {
+    throw new Error('URL tidak mengarah langsung ke file gambar yang valid.');
+  }
+  const buffer = await readBoundedImageBuffer(res);
+  return { buffer, mimeType };
 }
 
 /**
