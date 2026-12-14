@@ -48,6 +48,8 @@ import {
   formatTimestampWib,
   formatLiveUpdateClockWib,
   createUnavailableFedWatchState,
+  getUpcomingFomcMeetingInfo,
+  isFedWatchMeetingStale,
   computePreNewsLockState,
   evaluateSingleEventForGold,
   evaluateBreakingHeadlineContext,
@@ -196,9 +198,12 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
         );
         const prevFedMs = prev.cmeFedWatch?.updatedAt ? Date.parse(prev.cmeFedWatch.updatedAt) : 0;
         const nextFedMs = latestFedWatch?.updatedAt ? Date.parse(latestFedWatch.updatedAt) : 0;
+        const prevFedStale = isFedWatchMeetingStale(prev.cmeFedWatch);
+        const nextFedValid = Boolean(latestFedWatch?.isAvailable && !isFedWatchMeetingStale(latestFedWatch));
         const fedWatchNewer = Boolean(
-          latestFedWatch?.isAvailable &&
+          nextFedValid &&
             (!prev.cmeFedWatch?.isAvailable ||
+              prevFedStale ||
               (Number.isFinite(nextFedMs) && nextFedMs > (Number.isFinite(prevFedMs) ? prevFedMs : 0)))
         );
         if (!eventsChanged && !fedWatchNewer) return prev;
@@ -986,13 +991,18 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
     };
   }, [snapshot?.analyzedAt, activeMatrix?.primaryEvent?.title]);
 
+  const upcomingFomcInfo = useMemo(() => getUpcomingFomcMeetingInfo(), [snapshot?.analyzedAt]);
+
   const activeFedWatch: CmeFedWatchState = useMemo(() => {
-    return (
-      activeMatrix?.cmeFedWatch ||
-      snapshot?.cmeFedWatch ||
-      createUnavailableFedWatchState()
-    );
-  }, [activeMatrix, snapshot]);
+    const candidate = activeMatrix?.cmeFedWatch || snapshot?.cmeFedWatch;
+    if (candidate && candidate.isAvailable && !isFedWatchMeetingStale(candidate)) {
+      return candidate;
+    }
+    return {
+      ...createUnavailableFedWatchState(),
+      fomcMeetingDate: isEn ? upcomingFomcInfo.labelEn : upcomingFomcInfo.labelId,
+    };
+  }, [activeMatrix, snapshot, isEn, upcomingFomcInfo]);
 
   const contextualBreakingNews = useMemo(() => {
     const rawList = snapshot?.breakingNews || [];
@@ -3261,6 +3271,9 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                     </h2>
                     <p className="text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] truncate">
                       {activeFedWatch.fomcMeetingDate}
+                    </p>
+                    <p className="text-[10.5px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] truncate">
+                      {isEn ? upcomingFomcInfo.decisionWibLabelEn : upcomingFomcInfo.decisionWibLabelId} · US {upcomingFomcInfo.etAbbr}
                     </p>
                   </div>
 

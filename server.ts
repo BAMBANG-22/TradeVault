@@ -28,6 +28,10 @@ import {
   evaluateCmeFedWatchScoring,
   computeImpliedFedWatchFromMarketQuotes,
   getUpcomingFomcMeetingInfo,
+  getUsEasternTimezoneInfo,
+  usEasternWallTimeToUtcIso,
+  normalizeUsCalendarTimestampToUtcIso,
+  isFedWatchMeetingStale,
   computeDeterministicMacroSnapshot,
   computeDualHorizonAnalysis,
   buildSynchronizedExecutionTactic,
@@ -2063,18 +2067,18 @@ function parseServerForexFactoryXml(xmlText: string): any[] {
     const dateMatch = datePart.match(/^(\d{2})-(\d{2})-(\d{4})$/);
     if (dateMatch) {
       const [, mm, dd, yyyy] = dateMatch;
-      let hours = 13;
-      let minutes = 30;
       const timeMatch = timePart.match(/^(\d{1,2}):(\d{2})(am|pm)$/i);
       if (timeMatch) {
-        hours = parseInt(timeMatch[1], 10);
-        minutes = parseInt(timeMatch[2], 10);
+        let hours = parseInt(timeMatch[1], 10);
+        const minutes = parseInt(timeMatch[2], 10);
         const ampm = timeMatch[3].toLowerCase();
         if (ampm === 'pm' && hours < 12) hours += 12;
         if (ampm === 'am' && hours === 12) hours = 0;
+        const pad = (n: number) => String(n).padStart(2, '0');
+        isoDate = `${yyyy}-${mm}-${dd}T${pad(hours)}:${pad(minutes)}:00Z`;
+      } else {
+        isoDate = usEasternWallTimeToUtcIso(parseInt(yyyy, 10), parseInt(mm, 10), parseInt(dd, 10), 8, 30);
       }
-      const pad = (n: number) => String(n).padStart(2, '0');
-      isoDate = `${yyyy}-${mm}-${dd}T${pad(hours)}:${pad(minutes)}:00Z`;
     }
 
     items.push({ title, country, date: isoDate, impact, forecast, previous, actual });
@@ -2192,9 +2196,13 @@ async function fetchForexFactoryCalendarViaGoogleSearch(): Promise<any[]> {
   });
 
   const todayIso = new Date().toISOString().slice(0, 10);
-  const calendarPrompt = `Today is ${todayIso}. Search the live web (ForexFactory / Investing.com US economic calendar for this week and next week) for upcoming and recent USD High-Impact, Medium-Impact, and key quantitative Low-Impact economic releases (such as CPI, Core CPI, PPI, Core PPI, NFP, Unemployment Rate, Average Hourly Earnings, FOMC, PCE, Core PCE, GDP, Retail Sales, ISM Manufacturing/Services PMI & Prices, Flash/Final Manufacturing & Services PMI, ADP Non-Farm Employment Change, Unemployment Claims, JOLTS, Challenger Job Cuts, Chicago PMI, Durable Goods, Factory Orders, Personal Spending/Income, Import Prices). Exclude Fed speeches and oil/gas inventory reports.
+  const usTz = getUsEasternTimezoneInfo();
+  const sampleStandardUtc = usTz.isDst ? '12:30:00Z' : '13:30:00Z';
+  const sampleFomcUtc = usTz.isDst ? '18:00:00Z' : '19:00:00Z';
+  const calendarPrompt = `Today is ${todayIso}. Active US Eastern Timezone is ${usTz.abbr} (UTC${usTz.offsetIso}): standard 08:30 AM ET US releases equal ${sampleStandardUtc} (${usTz.standardDataWibLabel}) and 02:00 PM ET FOMC decisions equal ${sampleFomcUtc} (${usTz.fomcDecisionWibLabel}).
+Search the live web (ForexFactory / Investing.com US economic calendar for this week and next week) for upcoming and recent USD High-Impact, Medium-Impact, and key quantitative Low-Impact economic releases (such as CPI, Core CPI, PPI, Core PPI, NFP, Unemployment Rate, Average Hourly Earnings, FOMC, PCE, Core PCE, GDP, Retail Sales, ISM Manufacturing/Services PMI & Prices, Flash/Final Manufacturing & Services PMI, ADP Non-Farm Employment Change, Unemployment Claims, JOLTS, Challenger Job Cuts, Chicago PMI, Durable Goods, Factory Orders, Personal Spending/Income, Import Prices). Exclude Fed speeches and oil/gas inventory reports.
 Return ONLY a valid JSON array (no markdown fences) where each object has:
-{ "title": string, "country": "USD", "date": "ISO-8601 UTC timestamp e.g. 2026-11-13T13:30:00Z", "impact": "High" | "Medium" | "Low", "previous": string, "forecast": string, "actual": string }
+{ "title": string, "country": "USD", "date": "ISO-8601 UTC timestamp matching exact US ${usTz.abbr} release time, e.g. ${todayIso}T${sampleStandardUtc}", "impact": "High" | "Medium" | "Low", "previous": string, "forecast": string, "actual": string }
 CRITICAL RULE: Do NOT invent or fabricate numbers. Only include events whose exact Previous and Forecast (and Actual if released) are verified from live search results. If no verified calendar figures are found, return [].`;
 
   for (const model of candidateModels) {
@@ -2357,9 +2365,9 @@ async function fetchServerYahooFedFundsAndTbillQuotes(
 
 /**
  * Live CME FedWatch Tool fetcher via Gemini Google Search Grounding (`googleSearch`)
- * specifically targeting the December 2026 FOMC meeting ("FOMC Desember 2026"),
- * with automatic real-time fallback to live 30-Day Fed Funds Futures (`ZQ=F`, `100 - price`)
- * and 13-Week T-Bill (`^IRX`) quotes so FOMC Desember 2026 probabilities are never empty.
+ * targeting the next official upcoming FOMC meeting (automatically rolled over after 15:00 ET
+ * on each meeting's decision day), with automatic real-time fallback to live 30-Day Fed Funds
+ * Futures (`ZQ=F`, `100 - price`) and 13-Week T-Bill (`^IRX`) quotes.
  */
 async function fetchLiveCmeFedWatchWithGrounding(
   forceRefresh = false,
@@ -2368,6 +2376,7 @@ async function fetchLiveCmeFedWatchWithGrounding(
   if (
     cachedCmeFedWatch &&
     cachedCmeFedWatch.data.isAvailable &&
+    !isFedWatchMeetingStale(cachedCmeFedWatch.data) &&
     ((!forceRefresh && Date.now() - cachedCmeFedWatch.fetchedAt < 4 * 60 * 60 * 1000) ||
       (forceRefresh && Date.now() - cachedCmeFedWatch.fetchedAt < 15 * 60 * 1000))
   ) {
@@ -2385,7 +2394,9 @@ async function fetchLiveCmeFedWatchWithGrounding(
       cachedCmeFedWatch = { fetchedAt: Date.now(), data: backup };
       return backup;
     }
-    return cachedCmeFedWatch?.data?.isAvailable ? cachedCmeFedWatch.data : backup;
+    return cachedCmeFedWatch?.data?.isAvailable && !isFedWatchMeetingStale(cachedCmeFedWatch.data)
+      ? cachedCmeFedWatch.data
+      : backup;
   }
 
   const candidateModels = NEWS_MODEL_CASCADE;
@@ -2400,24 +2411,25 @@ async function fetchLiveCmeFedWatchWithGrounding(
 
   const upcomingFomc = getUpcomingFomcMeetingInfo();
   const todayIso = new Date().toISOString().slice(0, 10);
-  const fedWatchPrompt = `Today is ${todayIso}. Search for the latest CME FedWatch Tool target rate probabilities for the next upcoming FOMC meeting (${upcomingFomc.searchPhraseEn} / ${upcomingFomc.labelId}).
+  const fedWatchPrompt = `Today is ${todayIso}. Search for the latest CME FedWatch Tool target rate probabilities STRICTLY for the NEXT upcoming FOMC meeting: ${upcomingFomc.searchPhraseEn} / ${upcomingFomc.labelId} (decision scheduled at ${upcomingFomc.decisionIso}, 14:00 US ${upcomingFomc.etAbbr}).
+IMPORTANT: Do NOT return probabilities from any past/already-completed FOMC meeting. Only return probabilities for ${upcomingFomc.searchPhraseEn}.
 Extract the exact percentages (with 1 decimal place, e.g. XX.X) for:
 - Rate Hike (+25 bps or more): hikeProbability
 - Hold (Unchanged): holdProbability
 - Rate Cut (-25 bps or more): cutProbability
-- Target Meeting: "${upcomingFomc.labelId}" (or the exact upcoming FOMC meeting month found in CME FedWatch Tool)
+- Target Meeting: "${upcomingFomc.labelId}"
 
 Return ONLY a valid JSON object (no markdown fences) with these exact fields:
 {
   "isAvailable": boolean,
-  "fomcMeetingDate": "string (e.g. '${upcomingFomc.labelId}')",
+  "fomcMeetingDate": "string (must be '${upcomingFomc.labelId}')",
   "targetRateRange": "string (current or target federal funds rate range e.g. '450-475 bps' or '')",
-  "hikeProbability": number or null (0 to 100, probability of Rate Hike +25 bps or more, e.g. 90.0),
-  "holdProbability": number or null (0 to 100, probability of Hold / Unchanged, e.g. 10.0),
-  "cutProbability": number or null (0 to 100, probability of Rate Cut -25 bps or more, e.g. 0.0),
+  "hikeProbability": number or null (0 to 100, probability of Rate Hike +25 bps or more),
+  "holdProbability": number or null (0 to 100, probability of Hold / Unchanged),
+  "cutProbability": number or null (0 to 100, probability of Rate Cut -25 bps or more),
   "hawkishShiftDetected": boolean (true if probabilities shifted toward Rate Hike / Hold)
 }
-CRITICAL RULE: Do not invent numbers. If search results do not contain the exact percentage figures, set "isAvailable": false so our live 30-Day Fed Funds Futures (ZQ=F) and ^IRX calculator provides the real-time implied rate probabilities.`;
+CRITICAL RULE: Do not invent numbers. If search results do not contain the exact percentage figures for ${upcomingFomc.searchPhraseEn}, set "isAvailable": false so our live 30-Day Fed Funds Futures (ZQ=F) and ^IRX calculator provides the real-time implied rate probabilities.`;
 
   for (const model of candidateModels) {
     const cooldownUntil = newsGroundingQuotaCooldownUntilByModel.get(model) || 0;
@@ -2462,14 +2474,18 @@ CRITICAL RULE: Do not invent numbers. If search results do not contain the exact
           Number.isFinite(holdVal) &&
           cutVal + holdVal + (Number.isFinite(hikeVal) ? hikeVal : 0) > 0
         ) {
-          const futuresData = await futuresBackupPromise;
-          const resolvedMeetingLabel =
+          const rawMeetingLabel =
             typeof parsed.fomcMeetingDate === 'string' && parsed.fomcMeetingDate.trim()
               ? parsed.fomcMeetingDate.trim()
               : upcomingFomc.labelId;
+          // Reject stale/past FOMC meeting payloads from search results
+          if (isFedWatchMeetingStale({ fomcMeetingDate: rawMeetingLabel })) {
+            continue;
+          }
+          const futuresData = await futuresBackupPromise;
           const evaluated = evaluateCmeFedWatchScoring({
             isAvailable: true,
-            fomcMeetingDate: resolvedMeetingLabel,
+            fomcMeetingDate: upcomingFomc.labelId,
             targetRateRange: String(
               parsed.targetRateRange || parsed.targetRateBps || futuresData.targetRateRange || ''
             ),
@@ -3065,17 +3081,9 @@ async function fetchForexFactoryUsdCalendar(): Promise<MacroCalendarEvent[]> {
       const impact: 'High' | 'Medium' | 'Low' =
         rawImpact === 'High' ? 'High' : rawImpact === 'Low' ? 'Low' : 'Medium';
 
-      let isoDate = new Date().toISOString();
-      if (item.date) {
-        try {
-          const parsed = new Date(item.date);
-          if (!isNaN(parsed.getTime())) {
-            isoDate = parsed.toISOString();
-          }
-        } catch {
-          isoDate = String(item.date);
-        }
-      }
+      const isoDate = item.date
+        ? normalizeUsCalendarTimestampToUtcIso(String(item.date))
+        : new Date().toISOString();
 
       const evMs = new Date(isoDate).getTime();
       const isReleased = Number.isFinite(evMs) && evMs <= Date.now() + 2 * 60 * 1000;

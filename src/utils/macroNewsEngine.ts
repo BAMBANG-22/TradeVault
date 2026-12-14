@@ -733,6 +733,14 @@ export function loadLocalCachedCmeFedWatchSync(maxAgeMs = 12 * 60 * 60 * 1000): 
     if (!parsed || parsed.isAvailable !== true || !parsed.updatedAt) return null;
     const updatedMs = new Date(parsed.updatedAt).getTime();
     if (!Number.isFinite(updatedMs) || Date.now() - updatedMs > maxAgeMs) return null;
+    if (isFedWatchMeetingStale(parsed)) {
+      try {
+        window.localStorage.removeItem(CME_FEDWATCH_LOCAL_STORAGE_KEY);
+      } catch {
+        // ignore storage remove errors
+      }
+      return null;
+    }
     return parsed;
   } catch {
     return null;
@@ -743,6 +751,7 @@ export function saveCmeFedWatchToLocal(fedWatch: CmeFedWatchState | null | undef
   if (
     !fedWatch ||
     fedWatch.isAvailable !== true ||
+    isFedWatchMeetingStale(fedWatch) ||
     typeof window === 'undefined' ||
     typeof window.localStorage === 'undefined'
   ) {
@@ -3629,7 +3638,131 @@ export function createUnavailableFedWatchState(): CmeFedWatchState {
   };
 }
 
+export interface UsEasternTimezoneInfo {
+  isDst: boolean;
+  abbr: 'EDT' | 'EST';
+  offsetMinutes: -240 | -300;
+  offsetIso: '-04:00' | '-05:00';
+  standardDataWibLabel: '19:30 WIB' | '20:30 WIB';
+  fomcDecisionWibLabel: '01:00 WIB' | '02:00 WIB';
+}
+
+/**
+ * Computes the exact UTC timestamp of the Nth Sunday (1-indexed) in a given UTC year & month (1..12).
+ */
+function getNthSundayDayOfMonth(year: number, month1To12: number, nth: number): number {
+  const firstDayDow = new Date(Date.UTC(year, month1To12 - 1, 1)).getUTCDay(); // 0 = Sun
+  const firstSunday = firstDayDow === 0 ? 1 : 8 - firstDayDow;
+  return firstSunday + (nth - 1) * 7;
+}
+
+/**
+ * Determines whether US Eastern Daylight Time (EDT, UTC-4) is active at the given instant.
+ * Statutory US DST rule (since 2007):
+ * - Starts: 2nd Sunday of March at 02:00 EST (07:00 UTC) -> jumps to 03:00 EDT
+ * - Ends:   1st Sunday of November at 02:00 EDT (06:00 UTC) -> falls back to 01:00 EST
+ */
+export function isUsEasternDstActive(dateOrMs: Date | number = Date.now()): boolean {
+  const ms = typeof dateOrMs === 'number' ? dateOrMs : dateOrMs.getTime();
+  if (!Number.isFinite(ms)) return false;
+  const year = new Date(ms).getUTCFullYear();
+  const dstStartDay = getNthSundayDayOfMonth(year, 3, 2); // 2nd Sunday of March
+  const dstEndDay = getNthSundayDayOfMonth(year, 11, 1);  // 1st Sunday of November
+  const dstStartUtcMs = Date.UTC(year, 2, dstStartDay, 7, 0, 0); // 02:00 EST = 07:00 UTC
+  const dstEndUtcMs = Date.UTC(year, 10, dstEndDay, 6, 0, 0);    // 02:00 EDT = 06:00 UTC
+  return ms >= dstStartUtcMs && ms < dstEndUtcMs;
+}
+
+export function getUsEasternUtcOffsetMinutes(dateOrMs: Date | number = Date.now()): -240 | -300 {
+  return isUsEasternDstActive(dateOrMs) ? -240 : -300;
+}
+
+export function getUsEasternTimezoneInfo(dateOrMs: Date | number = Date.now()): UsEasternTimezoneInfo {
+  const isDst = isUsEasternDstActive(dateOrMs);
+  return {
+    isDst,
+    abbr: isDst ? 'EDT' : 'EST',
+    offsetMinutes: isDst ? -240 : -300,
+    offsetIso: isDst ? '-04:00' : '-05:00',
+    standardDataWibLabel: isDst ? '19:30 WIB' : '20:30 WIB',
+    fomcDecisionWibLabel: isDst ? '01:00 WIB' : '02:00 WIB',
+  };
+}
+
+/**
+ * Converts a US Eastern wall-clock date & time (`America/New_York`, e.g. 08:30 ET or 14:00 ET)
+ * into an exact UTC ISO-8601 timestamp, automatically accounting for EST (UTC-5) vs EDT (UTC-4).
+ */
+export function usEasternWallTimeToUtcIso(
+  year: number,
+  month1To12: number,
+  day: number,
+  hourEt: number,
+  minuteEt: number = 0
+): string {
+  // Probe with EST (+5h) first, then verify whether DST is active at that instant
+  const probeEstMs = Date.UTC(year, month1To12 - 1, day, hourEt + 5, minuteEt, 0);
+  const isDst = isUsEasternDstActive(probeEstMs);
+  const utcHourOffset = isDst ? 4 : 5;
+  return new Date(Date.UTC(year, month1To12 - 1, day, hourEt + utcHourOffset, minuteEt, 0)).toISOString();
+}
+
+/**
+ * Normalizes any US economic calendar timestamp into a canonical UTC ISO-8601 string:
+ * - Preserves timestamps that already include an explicit timezone offset (`Z`, `+HH:MM`, `-HH:MM`).
+ * - Converts naive timestamps (without timezone, e.g. `2026-12-10T08:30:00`) using exact US Eastern
+ *   EST/EDT rules (`America/New_York`) so winter (+1h shift to 20:30 WIB) and summer (19:30 WIB)
+ *   are handled automatically.
+ * - Converts date-only strings (`2026-12-10`) to `fallbackEtHour:fallbackEtMinute` Eastern Time.
+ */
+export function normalizeUsCalendarTimestampToUtcIso(
+  rawDateStr: string | null | undefined,
+  fallbackEtHour: number = 8,
+  fallbackEtMinute: number = 30
+): string {
+  const trimmed = String(rawDateStr || '').trim();
+  if (!trimmed) return new Date().toISOString();
+
+  // Already has explicit timezone designator (Z or ±HH:MM / ±HHMM)
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    const parsed = new Date(trimmed);
+    if (!isNaN(parsed.getTime())) return parsed.toISOString();
+  }
+
+  // Naive ISO date-time without offset -> interpret as America/New_York (ET)
+  const naiveDtMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (naiveDtMatch) {
+    const yyyy = parseInt(naiveDtMatch[1], 10);
+    const mm = parseInt(naiveDtMatch[2], 10);
+    const dd = parseInt(naiveDtMatch[3], 10);
+    const hh = parseInt(naiveDtMatch[4], 10);
+    const min = parseInt(naiveDtMatch[5], 10);
+    return usEasternWallTimeToUtcIso(yyyy, mm, dd, hh, min);
+  }
+
+  // Date-only YYYY-MM-DD -> default to standard US macro release wall time in America/New_York
+  const dateOnlyMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnlyMatch) {
+    const yyyy = parseInt(dateOnlyMatch[1], 10);
+    const mm = parseInt(dateOnlyMatch[2], 10);
+    const dd = parseInt(dateOnlyMatch[3], 10);
+    return usEasternWallTimeToUtcIso(yyyy, mm, dd, fallbackEtHour, fallbackEtMinute);
+  }
+
+  // Fallback to native Date parser
+  const parsed = new Date(trimmed);
+  return !isNaN(parsed.getTime()) ? parsed.toISOString() : new Date().toISOString();
+}
+
 export interface UpcomingFomcMeetingInfo {
+  year: number;
+  month: number; // 1..12
+  decisionIso: string; // Exact 14:00 ET announcement in UTC ISO
+  cutoffIso: string; // Exact 15:00 ET post-decision rollover in UTC ISO
+  isUsDst: boolean;
+  etAbbr: 'EDT' | 'EST';
+  decisionWibLabelId: string;
+  decisionWibLabelEn: string;
   labelId: string;
   labelEn: string;
   shortId: string;
@@ -3637,51 +3770,133 @@ export interface UpcomingFomcMeetingInfo {
   searchPhraseEn: string;
 }
 
-const FOMC_MEETING_DATES_SCHEDULE: Array<{
-  cutoffIso: string;
+interface OfficialFomcMeetingSeed {
+  year: number;
+  month: number; // 1..12
+  decisionDay: number; // Day 2 of 2-day FOMC meeting (announcement at 14:00 ET)
   labelId: string;
   labelEn: string;
   shortId: string;
   shortEn: string;
   searchPhraseEn: string;
-}> = [
-  { cutoffIso: '2026-12-17T00:00:00Z', labelId: 'FOMC Desember 2026', labelEn: 'December 2026 FOMC', shortId: 'Des 2026', shortEn: 'Dec 2026', searchPhraseEn: 'December 2026 FOMC meeting' },
-  { cutoffIso: '2027-01-28T00:00:00Z', labelId: 'FOMC Januari 2027', labelEn: 'January 2027 FOMC', shortId: 'Jan 2027', shortEn: 'Jan 2027', searchPhraseEn: 'January 2027 FOMC meeting' },
-  { cutoffIso: '2027-03-18T00:00:00Z', labelId: 'FOMC Maret 2027', labelEn: 'March 2027 FOMC', shortId: 'Mar 2027', shortEn: 'Mar 2027', searchPhraseEn: 'March 2027 FOMC meeting' },
-  { cutoffIso: '2027-04-29T00:00:00Z', labelId: 'FOMC April 2027', labelEn: 'April 2027 FOMC', shortId: 'Apr 2027', shortEn: 'Apr 2027', searchPhraseEn: 'April 2027 FOMC meeting' },
-  { cutoffIso: '2027-06-10T00:00:00Z', labelId: 'FOMC Juni 2027', labelEn: 'June 2027 FOMC', shortId: 'Jun 2027', shortEn: 'Jun 2027', searchPhraseEn: 'June 2027 FOMC meeting' },
-  { cutoffIso: '2027-07-29T00:00:00Z', labelId: 'FOMC Juli 2027', labelEn: 'July 2027 FOMC', shortId: 'Jul 2027', shortEn: 'Jul 2027', searchPhraseEn: 'July 2027 FOMC meeting' },
-  { cutoffIso: '2027-09-16T00:00:00Z', labelId: 'FOMC September 2027', labelEn: 'September 2027 FOMC', shortId: 'Sep 2027', shortEn: 'Sep 2027', searchPhraseEn: 'September 2027 FOMC meeting' },
-  { cutoffIso: '2027-11-04T00:00:00Z', labelId: 'FOMC November 2027', labelEn: 'November 2027 FOMC', shortId: 'Nov 2027', shortEn: 'Nov 2027', searchPhraseEn: 'November 2027 FOMC meeting' },
-  { cutoffIso: '2027-12-16T00:00:00Z', labelId: 'FOMC Desember 2027', labelEn: 'December 2027 FOMC', shortId: 'Des 2027', shortEn: 'Dec 2027', searchPhraseEn: 'December 2027 FOMC meeting' },
+}
+
+/**
+ * Official Federal Reserve FOMC Calendar (2026-2027) from federalreserve.gov.
+ * Decisions are announced at 14:00 America/New_York (EST UTC-5 in winter -> 19:00Z / 02:00 WIB;
+ * EDT UTC-4 in summer -> 18:00Z / 01:00 WIB). FedWatch automatically rolls over to the next
+ * scheduled meeting 1 hour after the decision (15:00 ET).
+ */
+const OFFICIAL_FOMC_MEETING_SEEDS: OfficialFomcMeetingSeed[] = [
+  { year: 2026, month: 12, decisionDay: 9, labelId: 'FOMC Desember 2026', labelEn: 'December 2026 FOMC', shortId: 'Des 2026', shortEn: 'Dec 2026', searchPhraseEn: 'December 2026 FOMC meeting' },
+  { year: 2027, month: 1, decisionDay: 27, labelId: 'FOMC Januari 2027', labelEn: 'January 2027 FOMC', shortId: 'Jan 2027', shortEn: 'Jan 2027', searchPhraseEn: 'January 2027 FOMC meeting' },
+  { year: 2027, month: 3, decisionDay: 17, labelId: 'FOMC Maret 2027', labelEn: 'March 2027 FOMC', shortId: 'Mar 2027', shortEn: 'Mar 2027', searchPhraseEn: 'March 2027 FOMC meeting' },
+  { year: 2027, month: 4, decisionDay: 28, labelId: 'FOMC April 2027', labelEn: 'April 2027 FOMC', shortId: 'Apr 2027', shortEn: 'Apr 2027', searchPhraseEn: 'April 2027 FOMC meeting' },
+  { year: 2027, month: 6, decisionDay: 9, labelId: 'FOMC Juni 2027', labelEn: 'June 2027 FOMC', shortId: 'Jun 2027', shortEn: 'Jun 2027', searchPhraseEn: 'June 2027 FOMC meeting' },
+  { year: 2027, month: 7, decisionDay: 28, labelId: 'FOMC Juli 2027', labelEn: 'July 2027 FOMC', shortId: 'Jul 2027', shortEn: 'Jul 2027', searchPhraseEn: 'July 2027 FOMC meeting' },
+  { year: 2027, month: 9, decisionDay: 15, labelId: 'FOMC September 2027', labelEn: 'September 2027 FOMC', shortId: 'Sep 2027', shortEn: 'Sep 2027', searchPhraseEn: 'September 2027 FOMC meeting' },
+  { year: 2027, month: 10, decisionDay: 27, labelId: 'FOMC Oktober 2027', labelEn: 'October 2027 FOMC', shortId: 'Okt 2027', shortEn: 'Oct 2027', searchPhraseEn: 'October 2027 FOMC meeting' },
+  { year: 2027, month: 12, decisionDay: 8, labelId: 'FOMC Desember 2027', labelEn: 'December 2027 FOMC', shortId: 'Des 2027', shortEn: 'Dec 2027', searchPhraseEn: 'December 2027 FOMC meeting' },
 ];
+
+const FOMC_MEETING_DATES_SCHEDULE: UpcomingFomcMeetingInfo[] = OFFICIAL_FOMC_MEETING_SEEDS.map((seed) => {
+  const decisionIso = usEasternWallTimeToUtcIso(seed.year, seed.month, seed.decisionDay, 14, 0);
+  const cutoffIso = usEasternWallTimeToUtcIso(seed.year, seed.month, seed.decisionDay, 15, 0);
+  const tz = getUsEasternTimezoneInfo(new Date(decisionIso).getTime());
+  return {
+    year: seed.year,
+    month: seed.month,
+    decisionIso,
+    cutoffIso,
+    isUsDst: tz.isDst,
+    etAbbr: tz.abbr,
+    decisionWibLabelId: formatEventGroupWibHeader(decisionIso, 'id'),
+    decisionWibLabelEn: formatEventGroupWibHeader(decisionIso, 'en'),
+    labelId: seed.labelId,
+    labelEn: seed.labelEn,
+    shortId: seed.shortId,
+    shortEn: seed.shortEn,
+    searchPhraseEn: seed.searchPhraseEn,
+  };
+});
 
 export function getUpcomingFomcMeetingInfo(nowMs: number = Date.now()): UpcomingFomcMeetingInfo {
   const match = FOMC_MEETING_DATES_SCHEDULE.find((item) => nowMs < new Date(item.cutoffIso).getTime());
   if (match) {
-    return {
-      labelId: match.labelId,
-      labelEn: match.labelEn,
-      shortId: match.shortId,
-      shortEn: match.shortEn,
-      searchPhraseEn: match.searchPhraseEn,
-    };
+    return { ...match };
   }
   const dt = new Date(nowMs);
-  const target = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 1));
+  const target = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 15));
   const monthsId = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
   const shortMonthsId = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
   const monthsEn = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
   const shortMonthsEn = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const mIdx = target.getUTCMonth();
   const yr = target.getUTCFullYear();
+  const decisionIso = usEasternWallTimeToUtcIso(yr, mIdx + 1, 15, 14, 0);
+  const cutoffIso = usEasternWallTimeToUtcIso(yr, mIdx + 1, 15, 15, 0);
+  const tz = getUsEasternTimezoneInfo(new Date(decisionIso).getTime());
   return {
+    year: yr,
+    month: mIdx + 1,
+    decisionIso,
+    cutoffIso,
+    isUsDst: tz.isDst,
+    etAbbr: tz.abbr,
+    decisionWibLabelId: formatEventGroupWibHeader(decisionIso, 'id'),
+    decisionWibLabelEn: formatEventGroupWibHeader(decisionIso, 'en'),
     labelId: `FOMC ${monthsId[mIdx]} ${yr}`,
     labelEn: `${monthsEn[mIdx]} ${yr} FOMC`,
     shortId: `${shortMonthsId[mIdx]} ${yr}`,
     shortEn: `${shortMonthsEn[mIdx]} ${yr}`,
     searchPhraseEn: `${monthsEn[mIdx]} ${yr} FOMC meeting`,
   };
+}
+
+/**
+ * Extracts a YYYY-MM pair from an FOMC meeting label (ID or EN), e.g. "FOMC Desember 2026" -> { year: 2026, month: 12 }.
+ */
+export function parseFomcMeetingYearMonth(label: string | null | undefined): { year: number; month: number } | null {
+  const s = String(label || '').trim();
+  if (!s) return null;
+  const yearMatch = s.match(/\b(20\d{2})\b/);
+  if (!yearMatch) return null;
+  const year = parseInt(yearMatch[1], 10);
+  const monthMatchers: Array<[number, RegExp]> = [
+    [1, /\b(?:januari|january|jan)\b/i],
+    [2, /\b(?:februari|february|feb)\b/i],
+    [3, /\b(?:maret|march|mar)\b/i],
+    [4, /\b(?:april|apr)\b/i],
+    [5, /\b(?:mei|may)\b/i],
+    [6, /\b(?:juni|june|jun)\b/i],
+    [7, /\b(?:juli|july|jul)\b/i],
+    [8, /\b(?:agustus|august|agu|aug)\b/i],
+    [9, /\b(?:september|sep|sept)\b/i],
+    [10, /\b(?:oktober|october|okt|oct)\b/i],
+    [11, /\b(?:november|nov)\b/i],
+    [12, /\b(?:desember|december|des|dec)\b/i],
+  ];
+  for (const [m, rx] of monthMatchers) {
+    if (rx.test(s)) return { year, month: m };
+  }
+  return null;
+}
+
+/**
+ * Returns true if a FedWatch snapshot refers to an FOMC meeting that has already passed
+ * (earlier than the currently active upcoming FOMC meeting at `nowMs`).
+ */
+export function isFedWatchMeetingStale(
+  fedWatch: Pick<CmeFedWatchState, 'fomcMeetingDate'> | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!fedWatch?.fomcMeetingDate) return false;
+  const parsed = parseFomcMeetingYearMonth(fedWatch.fomcMeetingDate);
+  if (!parsed) return false;
+  const upcoming = getUpcomingFomcMeetingInfo(nowMs);
+  const labelKey = parsed.year * 100 + parsed.month;
+  const upcomingKey = upcoming.year * 100 + upcoming.month;
+  return labelKey < upcomingKey;
 }
 
 /**
@@ -11410,28 +11625,33 @@ export function computeFundamentalGoldCadenceSlot(
     wibHour = new Date(nowMs + 7 * 3600 * 1000).getUTCHours();
   }
 
+  const usTz = getUsEasternTimezoneInfo(nowMs);
+  const nyWindowHourWib = usTz.isDst ? 19 : 20;
+  const nyWindowLabel = usTz.standardDataWibLabel; // '19:30 WIB' (EDT) or '20:30 WIB' (EST)
+  const londonWindowLabel = usTz.isDst ? '14:00 WIB' : '15:00 WIB';
+
   if (wibHour >= 6 && wibHour < 14) {
     return {
       currentSlotId: 'ASIA_PRE_LONDON',
       currentSlotLabelId: 'Jendela 1 · Sesi Pagi Asia & Tiongkok (07:30 WIB)',
       currentSlotLabelEn: 'Window 1 · Asia & China Morning Session (07:30 WIB)',
       recommendedDailyUpdates: 3,
-      nextWindowWib: '14:30 WIB (Pembukaan London)',
+      nextWindowWib: `${londonWindowLabel} (Pembukaan London)`,
     };
   }
-  if (wibHour >= 14 && wibHour < 20) {
+  if (wibHour >= 14 && wibHour < nyWindowHourWib) {
     return {
       currentSlotId: 'LONDON_OPEN',
-      currentSlotLabelId: 'Jendela 2 · Sesi London & Eropa (14:30 WIB)',
-      currentSlotLabelEn: 'Window 2 · London & Europe Open (14:30 WIB)',
+      currentSlotLabelId: `Jendela 2 · Sesi London & Eropa (${londonWindowLabel})`,
+      currentSlotLabelEn: `Window 2 · London & Europe Open (${londonWindowLabel})`,
       recommendedDailyUpdates: 3,
-      nextWindowWib: '20:30 WIB (Sesi AS & Saham NY)',
+      nextWindowWib: `${nyWindowLabel} (Sesi AS · ${usTz.abbr})`,
     };
   }
   return {
     currentSlotId: 'NEW_YORK_SESSION',
-    currentSlotLabelId: 'Jendela 3 · Sesi New York, Data AS & Wall Street (20:30 WIB)',
-    currentSlotLabelEn: 'Window 3 · New York, US Data & Wall Street Session (20:30 WIB)',
+    currentSlotLabelId: `Jendela 3 · Sesi New York, Data AS & Wall Street (${nyWindowLabel} · ${usTz.abbr})`,
+    currentSlotLabelEn: `Window 3 · New York, US Data & Wall Street Session (${nyWindowLabel} · ${usTz.abbr})`,
     recommendedDailyUpdates: 3,
     nextWindowWib: '07:30 WIB (Sesi Asia Esok)',
   };

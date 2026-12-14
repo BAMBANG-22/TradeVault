@@ -2127,32 +2127,105 @@ async function fetchPastActualsViaGoogleSearch(
   return {};
 }
 
+function getEdgeNthSundayDayOfMonth(year: number, month1To12: number, nth: number): number {
+  const firstDayDow = new Date(Date.UTC(year, month1To12 - 1, 1)).getUTCDay();
+  const firstSunday = firstDayDow === 0 ? 1 : 8 - firstDayDow;
+  return firstSunday + (nth - 1) * 7;
+}
+
+function isEdgeUsEasternDstActive(ms: number = Date.now()): boolean {
+  const year = new Date(ms).getUTCFullYear();
+  const dstStartDay = getEdgeNthSundayDayOfMonth(year, 3, 2);
+  const dstEndDay = getEdgeNthSundayDayOfMonth(year, 11, 1);
+  const dstStartUtcMs = Date.UTC(year, 2, dstStartDay, 7, 0, 0);
+  const dstEndUtcMs = Date.UTC(year, 10, dstEndDay, 6, 0, 0);
+  return ms >= dstStartUtcMs && ms < dstEndUtcMs;
+}
+
+function edgeUsEasternWallTimeToUtcIso(
+  year: number,
+  month1To12: number,
+  day: number,
+  hourEt: number,
+  minuteEt = 0
+): string {
+  const probeEstMs = Date.UTC(year, month1To12 - 1, day, hourEt + 5, minuteEt, 0);
+  const offsetHours = isEdgeUsEasternDstActive(probeEstMs) ? 4 : 5;
+  return new Date(Date.UTC(year, month1To12 - 1, day, hourEt + offsetHours, minuteEt, 0)).toISOString();
+}
+
 function getEdgeUpcomingFomcMeetingInfo(nowMs: number = Date.now()) {
-  const schedule = [
-    { cutoffIso: '2026-12-17T00:00:00Z', labelId: 'FOMC Desember 2026', shortId: 'Des 2026', searchPhraseEn: 'December 2026 FOMC meeting' },
-    { cutoffIso: '2027-01-28T00:00:00Z', labelId: 'FOMC Januari 2027', shortId: 'Jan 2027', searchPhraseEn: 'January 2027 FOMC meeting' },
-    { cutoffIso: '2027-03-18T00:00:00Z', labelId: 'FOMC Maret 2027', shortId: 'Mar 2027', searchPhraseEn: 'March 2027 FOMC meeting' },
-    { cutoffIso: '2027-04-29T00:00:00Z', labelId: 'FOMC April 2027', shortId: 'Apr 2027', searchPhraseEn: 'April 2027 FOMC meeting' },
-    { cutoffIso: '2027-06-10T00:00:00Z', labelId: 'FOMC Juni 2027', shortId: 'Jun 2027', searchPhraseEn: 'June 2027 FOMC meeting' },
-    { cutoffIso: '2027-07-29T00:00:00Z', labelId: 'FOMC Juli 2027', shortId: 'Jul 2027', searchPhraseEn: 'July 2027 FOMC meeting' },
-    { cutoffIso: '2027-09-16T00:00:00Z', labelId: 'FOMC September 2027', shortId: 'Sep 2027', searchPhraseEn: 'September 2027 FOMC meeting' },
-    { cutoffIso: '2027-11-04T00:00:00Z', labelId: 'FOMC November 2027', shortId: 'Nov 2027', searchPhraseEn: 'November 2027 FOMC meeting' },
-    { cutoffIso: '2027-12-16T00:00:00Z', labelId: 'FOMC Desember 2027', shortId: 'Des 2027', searchPhraseEn: 'December 2027 FOMC meeting' },
+  const seeds = [
+    { year: 2026, month: 12, decisionDay: 9, labelId: 'FOMC Desember 2026', shortId: 'Des 2026', searchPhraseEn: 'December 2026 FOMC meeting' },
+    { year: 2027, month: 1, decisionDay: 27, labelId: 'FOMC Januari 2027', shortId: 'Jan 2027', searchPhraseEn: 'January 2027 FOMC meeting' },
+    { year: 2027, month: 3, decisionDay: 17, labelId: 'FOMC Maret 2027', shortId: 'Mar 2027', searchPhraseEn: 'March 2027 FOMC meeting' },
+    { year: 2027, month: 4, decisionDay: 28, labelId: 'FOMC April 2027', shortId: 'Apr 2027', searchPhraseEn: 'April 2027 FOMC meeting' },
+    { year: 2027, month: 6, decisionDay: 9, labelId: 'FOMC Juni 2027', shortId: 'Jun 2027', searchPhraseEn: 'June 2027 FOMC meeting' },
+    { year: 2027, month: 7, decisionDay: 28, labelId: 'FOMC Juli 2027', shortId: 'Jul 2027', searchPhraseEn: 'July 2027 FOMC meeting' },
+    { year: 2027, month: 9, decisionDay: 15, labelId: 'FOMC September 2027', shortId: 'Sep 2027', searchPhraseEn: 'September 2027 FOMC meeting' },
+    { year: 2027, month: 10, decisionDay: 27, labelId: 'FOMC Oktober 2027', shortId: 'Okt 2027', searchPhraseEn: 'October 2027 FOMC meeting' },
+    { year: 2027, month: 12, decisionDay: 8, labelId: 'FOMC Desember 2027', shortId: 'Des 2027', searchPhraseEn: 'December 2027 FOMC meeting' },
   ];
+  const schedule = seeds.map((s) => {
+    const decisionIso = edgeUsEasternWallTimeToUtcIso(s.year, s.month, s.decisionDay, 14, 0);
+    const cutoffIso = edgeUsEasternWallTimeToUtcIso(s.year, s.month, s.decisionDay, 15, 0);
+    const etAbbr = isEdgeUsEasternDstActive(new Date(decisionIso).getTime()) ? 'EDT' : 'EST';
+    return { ...s, decisionIso, cutoffIso, etAbbr };
+  });
   const hit = schedule.find((item) => nowMs < new Date(item.cutoffIso).getTime());
   if (hit) return hit;
   const dt = new Date(nowMs);
-  const target = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 1));
+  const target = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 15));
   const mId = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
   const sId = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
   const mEn = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
   const m = target.getUTCMonth();
   const y = target.getUTCFullYear();
+  const decisionIso = edgeUsEasternWallTimeToUtcIso(y, m + 1, 15, 14, 0);
+  const cutoffIso = edgeUsEasternWallTimeToUtcIso(y, m + 1, 15, 15, 0);
+  const etAbbr = isEdgeUsEasternDstActive(new Date(decisionIso).getTime()) ? 'EDT' : 'EST';
   return {
+    year: y,
+    month: m + 1,
+    decisionIso,
+    cutoffIso,
+    etAbbr,
     labelId: `FOMC ${mId[m]} ${y}`,
     shortId: `${sId[m]} ${y}`,
     searchPhraseEn: `${mEn[m]} ${y} FOMC meeting`,
   };
+}
+
+function isEdgeFedWatchMeetingStale(fedWatch: any, nowMs: number = Date.now()): boolean {
+  const label = String(fedWatch?.fomcMeetingDate || '').trim();
+  if (!label) return false;
+  const ym = label.match(/\b(20\d{2})\b/);
+  if (!ym) return false;
+  const year = parseInt(ym[1], 10);
+  const matchers: Array<[number, RegExp]> = [
+    [1, /\b(?:januari|january|jan)\b/i],
+    [2, /\b(?:februari|february|feb)\b/i],
+    [3, /\b(?:maret|march|mar)\b/i],
+    [4, /\b(?:april|apr)\b/i],
+    [5, /\b(?:mei|may)\b/i],
+    [6, /\b(?:juni|june|jun)\b/i],
+    [7, /\b(?:juli|july|jul)\b/i],
+    [8, /\b(?:agustus|august|agu|aug)\b/i],
+    [9, /\b(?:september|sep|sept)\b/i],
+    [10, /\b(?:oktober|october|okt|oct)\b/i],
+    [11, /\b(?:november|nov)\b/i],
+    [12, /\b(?:desember|december|des|dec)\b/i],
+  ];
+  let month = 0;
+  for (const [m, rx] of matchers) {
+    if (rx.test(label)) {
+      month = m;
+      break;
+    }
+  }
+  if (!month) return false;
+  const upcoming = getEdgeUpcomingFomcMeetingInfo(nowMs);
+  return year * 100 + month < upcoming.year * 100 + upcoming.month;
 }
 
 async function fetchCmeFedWatchWithGrounding(
@@ -2163,6 +2236,7 @@ async function fetchCmeFedWatchWithGrounding(
   if (
     cachedEdgeFedWatch &&
     cachedEdgeFedWatch.data?.isAvailable &&
+    !isEdgeFedWatchMeetingStale(cachedEdgeFedWatch.data) &&
     ((!forceRefresh && Date.now() - cachedEdgeFedWatch.fetchedAt < 4 * 60 * 60 * 1000) ||
       (forceRefresh && Date.now() - cachedEdgeFedWatch.fetchedAt < 15 * 60 * 1000))
   ) {
@@ -2172,6 +2246,7 @@ async function fetchCmeFedWatchWithGrounding(
   if (
     !forceRefresh &&
     existingFedWatch?.isAvailable &&
+    !isEdgeFedWatchMeetingStale(existingFedWatch) &&
     typeof existingFedWatch?.sourceLabel === 'string' &&
     existingFedWatch.sourceLabel.includes('Grounding')
   ) {
@@ -2180,18 +2255,19 @@ async function fetchCmeFedWatchWithGrounding(
 
   const upcomingFomc = getEdgeUpcomingFomcMeetingInfo();
   const todayIso = new Date().toISOString().slice(0, 10);
-  const fedWatchPrompt = `Today is ${todayIso}. Search for the latest CME FedWatch Tool target rate probabilities for the next upcoming FOMC meeting (${upcomingFomc.searchPhraseEn} / ${upcomingFomc.labelId}).
+  const fedWatchPrompt = `Today is ${todayIso}. Search for the latest CME FedWatch Tool target rate probabilities STRICTLY for the NEXT upcoming FOMC meeting: ${upcomingFomc.searchPhraseEn} / ${upcomingFomc.labelId} (decision scheduled at ${upcomingFomc.decisionIso}, 14:00 US ${upcomingFomc.etAbbr}).
+IMPORTANT: Ignore any past/already-completed FOMC meeting. Only return probabilities for ${upcomingFomc.searchPhraseEn}.
 Return ONLY a valid JSON object (no markdown fences) with these exact fields:
 {
   "isAvailable": boolean,
-  "fomcMeetingDate": "string (e.g. '${upcomingFomc.labelId}')",
+  "fomcMeetingDate": "string (must be '${upcomingFomc.labelId}')",
   "targetRateRange": "string (e.g. '450-475 bps' or '')",
   "hikeProbability": number or null,
   "holdProbability": number or null,
   "cutProbability": number or null,
   "hawkishShiftDetected": boolean
 }
-CRITICAL RULE: Do not invent numbers. If search results do not contain exact figures, set "isAvailable": false.`;
+CRITICAL RULE: Do not invent numbers. If search results do not contain exact figures for ${upcomingFomc.searchPhraseEn}, set "isAvailable": false.`;
 
   for (const model of NEWS_MODEL_CASCADE) {
     const cooldownUntil = newsGroundingQuotaCooldownByModel.get(model) || 0;
@@ -2222,6 +2298,13 @@ CRITICAL RULE: Do not invent numbers. If search results do not contain exact fig
         holdRaw >= 0 &&
         cutRaw + holdRaw + (Number.isFinite(hikeRaw) && hikeRaw > 0 ? hikeRaw : 0) > 0
       ) {
+        const rawMeeting =
+          typeof parsed.fomcMeetingDate === 'string' && parsed.fomcMeetingDate.trim()
+            ? parsed.fomcMeetingDate.trim()
+            : upcomingFomc.labelId;
+        if (isEdgeFedWatchMeetingStale({ fomcMeetingDate: rawMeeting })) {
+          continue;
+        }
         const safeHike = Number.isFinite(hikeRaw) && hikeRaw >= 0 ? hikeRaw : 0;
         const total = cutRaw + holdRaw + safeHike;
         const cutProbability = Number(((cutRaw / total) * 100).toFixed(1));
@@ -2241,15 +2324,11 @@ CRITICAL RULE: Do not invent numbers. If search results do not contain exact fig
             : holdProbability >= 80
             ? 'HOLD'
             : undefined;
-        const resolvedMeeting =
-          typeof parsed.fomcMeetingDate === 'string' && parsed.fomcMeetingDate.trim()
-            ? parsed.fomcMeetingDate.trim()
-            : upcomingFomc.labelId;
 
         const out = {
-          ...(existingFedWatch || {}),
+          ...(existingFedWatch && !isEdgeFedWatchMeetingStale(existingFedWatch) ? existingFedWatch : {}),
           isAvailable: true,
-          fomcMeetingDate: resolvedMeeting,
+          fomcMeetingDate: upcomingFomc.labelId,
           targetRateRange: String(parsed.targetRateRange || existingFedWatch?.targetRateRange || ''),
           cutProbability,
           holdProbability,
