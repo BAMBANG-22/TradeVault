@@ -84,8 +84,8 @@ export interface AgentDeskEnvKeys {
   openRouterKeys: string[];
 }
 
-const GEMINI_FAST_CHAT_MODELS = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
-const GEMINI_DEEP_CHAT_MODELS = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
+const GEMINI_FAST_CHAT_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'] as const;
+const GEMINI_DEEP_CHAT_MODELS = ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
 const GROQ_MODELS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'] as const;
 const OPENROUTER_FREE_MODELS = [
   'google/gemma-4-31b-it:free',
@@ -329,7 +329,7 @@ async function callGeminiProvider(params: {
       : params.userPrompt;
 
   for (const model of params.models) {
-    const isHydrogen = model === 'gemini-4-hydrogen';
+    const isHydrogen = model === 'gemini-4-hydrogen' || model === 'gemini-helium';
     const isFlashLite = model === 'gemini-3.5-flash-lite';
     const modelCapMs = isFlashLite ? Math.min(params.timeoutMs, 4_600) : Math.min(params.timeoutMs, 6_200);
     let modelUnavailable = false;
@@ -713,8 +713,9 @@ Keluarkan memo padat (maks 320 kata) hanya dari angka nyata di dataset.`;
         latencyMs: res.latencyMs,
       };
     }
-  } catch {
-    // Non-blocking: Boss Gemini still completes the full analysis directly
+  } catch (err) {
+    // Non-blocking: Boss Gemini still completes the full analysis directly (non-secret log)
+    console.warn(`[SpecialistDraft:${params.division}] fallback to Gemini:`, sanitizeAgentError(err));
   }
   return { used: false, provider: null, model: null, draftText: '', latencyMs: 0 };
 }
@@ -895,7 +896,7 @@ function detectDomainsFromTextServer(text: string): ServerAgentDomainTag[] {
 
   const hasTradeNewsCue =
     !isNonFinancialNews &&
-    /\b(trade\s*news|berita\s+trading|berita|news|makro|macro|fomc|fedwatch|fed\s*speak|speech|pidato|statement|powell|warsh|waller|bowman|williams|bostic|kashkari|goolsbee|cpi|ppi|nfp|payroll|jolts|ism|adp|claims|jobless|pce|gdp|retail\s+sales|kalender\s+ekonomi|kalender|jadwal\s+news|jadwal\s+rilis|rilis\s+data|actual|forecast|previous|spike|sweep|whipsaw|2\s*arah|1\s*arah|three\s*system|sistem\s*(?:1|2|3)|pre[-\s]?news|post[-\s]?news|live\s*pulse|ada\s+news|ga\s*ada\s+news|gak\s+ada\s+news|tidak\s+ada\s+news)\b/i.test(
+    /\b(trade\s*news|berita\s+trading|berita|news|makro|macro|fomc|fedwatch|fed\s*speak|speech|pidato|statement|powell|warsh|waller|bowman|williams|bostic|kashkari|goolsbee|cpi|ppi|nfp|payroll|jolts|ism|adp|claims|jobless|pce|gdp|retail\s+sales|kalender\s+ekonomi|kalender|jadwal\s+news|jadwal\s+rilis|rilis\s+data|actual|forecast|previous|spike|sweep|whipsaw|2\s*arah|1\s*arah|three\s*system|sistem\s*(?:1|2|3)|pre[-\s]?news|post[-\s]?news|live\s*pulse|ada\s+news|ga\s*ada\s+news|gak\s+ada\s+news|tidak\s+ada\s+news|dxy|us02y|us10y|usoil|wti|yield|treasury|hawkish|dovish|suku\s*bunga|rate\s*(?:hike|cut)|breakeven|stagflation|stagflasi|intermarket)\b/i.test(
       q
     );
 

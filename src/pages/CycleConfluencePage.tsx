@@ -1585,6 +1585,9 @@ export const CycleConfluencePage: React.FC<CycleConfluencePageProps> = ({
             >
               {macroBias}
             </strong>
+            {(isEn ? rawMacroContext.macroSourceLabelEn : rawMacroContext.macroSourceLabelId)
+              ? ` · ${isEn ? rawMacroContext.macroSourceLabelEn : rawMacroContext.macroSourceLabelId}`
+              : ''}
             {macroAnalyzedAt ? ` · ${macroAnalyzedAt.slice(0, 10)}` : ''}
           </span>
         </div>

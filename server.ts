@@ -210,22 +210,25 @@ function getNewsGeminiApiKeys(): string[] {
 
 /**
  * Progressive AI Vision model cascade for Scan Kilat (both Opsi 1 & Opsi 2):
- * Starts with Gemini Hydrogen (`gemini-4-hydrogen`), and automatically steps down
- * to lower/lighter versions if quota is exhausted (`429` / `RESOURCE_EXHAUSTED`).
+ * Prefers healthy Gemini Helium (`gemini-helium`), then Gemini Hydrogen (`gemini-4-hydrogen`)
+ * and `gemini-3.5-flash-lite` if quota or 503 high demand occurs.
  */
 const SCANNER_MODEL_CASCADE = [
+  'gemini-helium',
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
 ] as const;
 
 const MT5_HISTORY_MODEL_CASCADE = [
-  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-helium',
   'gemini-4-hydrogen',
 ] as const;
 
 const NEWS_MODEL_CASCADE = [
+  'gemini-3.5-flash-lite',
+  'gemini-helium',
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
 ] as const;
 
 function isGeminiQuotaError(err: any): boolean {
@@ -1206,7 +1209,7 @@ ${geometryHintBlock}
                   ],
                   config: {
                     abortSignal,
-                    ...(model === 'gemini-4-hydrogen'
+                    ...(model === 'gemini-4-hydrogen' || model === 'gemini-helium'
                       ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
                       : {}),
                     responseMimeType: 'application/json',
@@ -1826,7 +1829,7 @@ STRICT EXTRACTION RULES:
                   contents: contentParts,
                   config: {
                     abortSignal,
-                    ...(model === 'gemini-4-hydrogen'
+                    ...(model === 'gemini-4-hydrogen' || model === 'gemini-helium'
                       ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
                       : {}),
                     responseMimeType: 'application/json',
@@ -3418,10 +3421,13 @@ function buildServerUs02yPulse(params: {
 async function fetchServerFredDgs2Csv(): Promise<string> {
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3800);
+    const timeout = setTimeout(() => controller.abort(), 4500);
     const res = await fetch('https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2', {
       cache: 'no-store',
-      headers: { Accept: 'text/csv, text/plain' },
+      headers: {
+        'User-Agent': 'TradeVault-Research/1.0 (macro@tradevault.app)',
+        Accept: 'text/csv, text/plain',
+      },
       signal: controller.signal,
     });
     clearTimeout(timeout);
@@ -5143,6 +5149,9 @@ app.post('/api/macro-news/analyze', async (req, res) => {
               )}${macroStaffDraftBlock}`,
               config: {
                 abortSignal,
+                ...(model === 'gemini-4-hydrogen' || model === 'gemini-helium'
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {}),
                 systemInstruction: XAUUSD_MACRO_MASTER_PLAYBOOK_SYSTEM_INSTRUCTION,
                 responseMimeType: 'application/json',
                 responseSchema: {

@@ -369,12 +369,12 @@ const sampleIntermarket: {
     'utf8'
   );
   assert.ok(
-    viewSrc.includes('#0F1419') &&
-      viewSrc.includes('#22D3EE') &&
-      viewSrc.includes('data-testid="macro-breaking-sentiment-card"') &&
-      viewSrc.includes('data-testid="macro-intermarket-pulse-grid"') &&
-      viewSrc.includes('data-testid="macro-scenario-matrix-card"'),
-    'MacroNewsView.tsx must use #0F1419 & Cyan #22D3EE palette and render Breaking Sentiment, 3-Column Intermarket Pulse, and Pre-News Scenario Matrix'
+    viewSrc.includes('data-testid="macro-news-view"') &&
+      viewSrc.includes('data-testid="macro-three-view-tabs"') &&
+      viewSrc.includes('data-testid="macro-tab-view-pre-news"') &&
+      viewSrc.includes('data-testid="macro-intermarket-grid"') &&
+      viewSrc.includes('data-testid="macro-cme-fedwatch-card"'),
+    'MacroNewsView.tsx must render three-view tabs, pre-news view, intermarket grid, and CME FedWatch card'
   );
   assert.ok(
     XAUUSD_MACRO_MASTER_PLAYBOOK_SYSTEM_INSTRUCTION.includes('3 FOMC PILLARS') &&

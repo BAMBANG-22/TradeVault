@@ -251,6 +251,12 @@ export const VelaSmcSnrSettingsPopover: React.FC<VelaSmcSnrSettingsPopoverProps>
                   'A+: M15 OB + MSS · B: M15 OB/FVG · HR: M5 Scalping & Consolidation.'
                 )}
               </p>
+              <p className="text-[10px] text-[#64748B] dark:text-[#929BA9] leading-snug">
+                {tr(
+                  'Engine Vela berjalan murni SMC M5→M15 (terpisah dari Bias Makro/Confluence); overlay LIVE_APP menampilkan sinyal SMC & SNR app yang tersinkron.',
+                  'Vela engine runs pure M5→M15 SMC (separate from Macro Bias/Confluence); LIVE_APP overlay shows synced SMC & SNR app signals.'
+                )}
+              </p>
             </div>
 
             {/* Default Target (TP1 / TP2 1:2 / TP Max) */}

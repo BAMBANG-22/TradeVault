@@ -392,7 +392,7 @@ const mockPulse: {
   assert.strictEqual(saturatedHikeFw.isPricedInSaturated, true);
   assert.strictEqual(
     saturatedHikeFw.summaryNoteId,
-    'Pasar sudah 90% priced-in Rate Hike Desember — jika PPI rilis lebih rendah dari Forecast, waspadai kejutan repricing BUY XAU/USD yang eksplosif; jika PPI rilis panas, penguatan USD cenderung terbatas karena sudah priced-in.'
+    'Pasar sudah 90% priced-in Rate Hike (FOMC Desember 2026) — jika data inflasi/tenaga kerja AS rilis lebih rendah dari Forecast, waspadai kejutan repricing BUY XAU/USD yang eksplosif; jika rilis panas, penguatan USD cenderung terbatas karena sudah priced-in.'
   );
 
   const releaseTime = new Date(Date.now() + 20 * 60 * 1000).toISOString();
@@ -432,7 +432,7 @@ const mockPulse: {
   );
   assert.ok(
     hikeSaturatedSnap.scenarioMatrix.actionPlanId.includes(
-      'Pasar sudah 90% priced-in Rate Hike Desember — jika PPI rilis lebih rendah dari Forecast, waspadai kejutan repricing BUY XAU/USD yang eksplosif; jika PPI rilis panas, penguatan USD cenderung terbatas karena sudah priced-in.'
+      'Pasar sudah 90% priced-in Rate Hike (FOMC Desember 2026) — jika data inflasi/tenaga kerja AS rilis lebih rendah dari Forecast, waspadai kejutan repricing BUY XAU/USD yang eksplosif; jika data rilis panas, penguatan USD cenderung terbatas karena sudah priced-in.'
     ),
     'Action Plan must include the exact December Rate Hike >= 80% saturation note'
   );
@@ -494,15 +494,32 @@ const mockPulse: {
     us10yChangePercent: 0.45,
   });
   assert.strictEqual(impliedBackup.isAvailable, true);
-  assert.strictEqual(impliedBackup.fomcMeetingDate, 'FOMC Desember 2026');
+  assert.ok(
+    /^FOMC\s+\S+\s+202\d$/i.test(impliedBackup.fomcMeetingDate),
+    `Expected upcoming FOMC meeting label, got ${impliedBackup.fomcMeetingDate}`
+  );
   assert.strictEqual(impliedBackup.impliedFedFundsRate, 4.62);
   assert.strictEqual(
     impliedBackup.sourceLabel,
     'Sumber: Implied Fed Funds Futures (ZQ=F) Live'
   );
+  // With BEY conversion, ^IRX 4.35% -> ~4.459% effective, so 4.62% implied yields +16.1 bps (< 18 bps saturation)
   assert.ok(
-    (impliedBackup.hikeProbability ?? 0) >= 80,
-    `Implied ZQ=F tightening spread must produce hikeProbability >= 80%, got ${impliedBackup.hikeProbability}%`
+    (impliedBackup.hikeProbability ?? 0) >= 60 && (impliedBackup.hikeProbability ?? 0) < 80,
+    `Implied ZQ=F +16.1 bps BEY spread must produce hikeProbability in [60, 80), got ${impliedBackup.hikeProbability}%`
+  );
+  // True saturation case: 95.30 -> 4.70% implied vs 4.459% BEY = +24.1 bps (>= 18 bps threshold)
+  const impliedSaturated = computeImpliedFedWatchFromMarketQuotes({
+    zqFuturesPrice: 95.30,
+    zqPreviousClose: 95.62,
+    irxYield: 4.35,
+    irxPreviousClose: 4.32,
+    us10yYield: 4.42,
+    us10yChangePercent: 0.45,
+  });
+  assert.ok(
+    (impliedSaturated.hikeProbability ?? 0) >= 80,
+    `Implied ZQ=F saturated +24.1 bps tightening spread must produce hikeProbability >= 80%, got ${impliedSaturated.hikeProbability}%`
   );
 
   // 5D. Hawkish Shift -> Perubahan Arah
@@ -562,20 +579,24 @@ const mockPulse: {
     'MacroNewsView must NOT contain manual recalculate bias button'
   );
 
-  // Must contain Upcoming Event Explorer, CME FedWatch Card, Source Badge, Live Update Timestamp & Projection Status Banner
+  const detailSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/news/MacroDetailPanels.tsx'),
+    'utf8'
+  );
+
+  // Must contain Upcoming Event Explorer (in MacroDetailPanels), CME FedWatch Card, Source Badge, Live Update Clock & Projection Status Badge
   assert.ok(
-    viewSrc.includes('data-testid="macro-upcoming-event-explorer"') &&
-      viewSrc.includes('data-testid="macro-upcoming-search-input"') &&
-      viewSrc.includes('data-testid="macro-upcoming-event-groups"') &&
-      viewSrc.includes('data-testid="macro-projection-status-banner"') &&
+    detailSrc.includes('data-testid="macro-upcoming-event-explorer"') &&
+      detailSrc.includes('data-testid="macro-upcoming-search-input"') &&
+      detailSrc.includes('data-testid="macro-upcoming-event-groups"') &&
+      viewSrc.includes('data-testid="macro-compact-top-status-card"') &&
       viewSrc.includes('data-testid="macro-projection-status-badge"') &&
-      viewSrc.includes('data-testid="macro-projection-status-subtext"') &&
       viewSrc.includes('data-testid="macro-cme-fedwatch-card"') &&
       viewSrc.includes('data-testid="macro-cme-fedwatch-source"') &&
-      viewSrc.includes('CME FEDWATCH (FOMC TARGET)') &&
-      viewSrc.includes('Data FedWatch belum tersedia') &&
-      viewSrc.includes('data-testid="macro-live-update-timestamp"'),
-    'MacroNewsView must render Upcoming Event Explorer, CME FEDWATCH (FOMC TARGET) card with source badge, Live Update Timestamp, and Projection Status Banner'
+      viewSrc.includes('CME FedWatch · FOMC') &&
+      viewSrc.includes("tr('Belum tersedia', 'Unavailable')") &&
+      viewSrc.includes('formatLiveUpdateClockWib('),
+    'MacroNewsView + MacroDetailPanels must render Upcoming Event Explorer, CME FedWatch card with source badge, Live Update Clock, and Projection Status Badge'
   );
 
   assert.ok(

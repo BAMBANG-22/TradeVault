@@ -3454,7 +3454,6 @@ export function evaluateVelaSmcSnrWalkForward(params: {
         r &&
         r.tradingMode === appTradingMode &&
         r.status === 'ACTIVE' &&
-        r.strategyMethod !== 'SNR' &&
         (r.batchStatus === 'ON_GOING' || r.isTaken)
     );
 
@@ -3493,13 +3492,14 @@ export function evaluateVelaSmcSnrWalkForward(params: {
       const tierTag =
         rec.tier === 'A_PLUS' ? 'A+' : rec.tier === 'B_STANDARD' ? 'B' : 'HR';
 
+      const appMethod: ActiveSignalMethod = rec.strategyMethod === 'SNR' ? 'SNR' : 'SMC';
       const appCand: RawCandidateSignal = {
         id: `app_${rec.uid}`,
         origin: 'LIVE_APP',
-        method: 'SMC',
+        method: appMethod,
         direction: rec.direction,
         tier: rec.tier,
-        label: `APP ${tierTag} SMC${rec.sourceTf ? ` ${rec.sourceTf}` : ''}`,
+        label: `APP ${tierTag} ${appMethod}${rec.sourceTf ? ` ${rec.sourceTf}` : ''}`,
         sourceTfLabel: rec.sourceTf || tfLabel,
         touchCount: rec.touchCount,
         createdBarIndex: createdIdx,
