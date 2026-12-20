@@ -50,6 +50,7 @@ import {
   normalizeCanonicalMacroTitleKey,
   computeLeadingIndicatorChain,
   parseFredLatestCsvValues,
+  parseTreasuryYieldCurve2yCsv,
   deriveUs02yFromZtAndDgs2,
   deriveUs02yIntradayYieldBarsFromZt,
   computeIntradaySpikeReversalFromBars,
@@ -476,6 +477,7 @@ const ALLOWED_PROXY_DOMAINS = [
   'stlouisfed.org',
   'federalreserve.gov',
   'bls.gov',
+  'home.treasury.gov',
   'treasury.gov',
   'cftc.gov',
   'gamma-api.polymarket.com',
@@ -3438,6 +3440,28 @@ async function fetchServerFredDgs2Csv(): Promise<string> {
   }
 }
 
+async function fetchServerTreasuryYield2yCsv(): Promise<string> {
+  try {
+    const year = new Date().getUTCFullYear();
+    const url = `https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/${year}/all?type=daily_treasury_yield_curve&field_tdr_date_value=${year}&page&_format=csv`;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(url, {
+      cache: 'no-store',
+      headers: {
+        'User-Agent': 'TradeVault-Research/1.0 (macro@tradevault.app)',
+        Accept: 'text/csv, text/plain',
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!res.ok) return '';
+    return await res.text();
+  } catch {
+    return '';
+  }
+}
+
 async function fetchServerUs02yPulse(): Promise<IntermarketAssetPulse> {
   const [primary2y, ztQuote] = await Promise.all([
     fetchServerYahooRawQuote('2YY=F'),
@@ -3459,7 +3483,11 @@ async function fetchServerUs02yPulse(): Promise<IntermarketAssetPulse> {
 
   if (!primaryAvailable || primaryFlatFrozen || primaryLaggingBehindZt) {
     const dgs2Csv = await fetchServerFredDgs2Csv();
-    const dgs2 = parseFredLatestCsvValues(dgs2Csv);
+    let dgs2 = parseFredLatestCsvValues(dgs2Csv);
+    if (dgs2.latestValue === null) {
+      const treasuryCsv = await fetchServerTreasuryYield2yCsv();
+      dgs2 = parseTreasuryYieldCurve2yCsv(treasuryCsv);
+    }
     const baseYield = dgs2.latestValue ?? (primaryAvailable ? primary2y.price! : 0);
     const derived = deriveUs02yFromZtAndDgs2({
       baseYield,
@@ -4025,8 +4053,9 @@ async function fetchPublicBreakingHeadlines(): Promise<{
       id: 'FXSTREET',
       name: 'FXStreet',
       urls: [
-        'https://www.fxstreet.com/rss/news',
-        'https://news.google.com/rss/search?q=site:fxstreet.com+(gold+OR+XAUUSD+OR+Fed+OR+FOMC+OR+CPI+OR+PPI+OR+dollar+OR+yield)+when:1d&hl=en-US&gl=US&ceid=US:en',
+        // Direct fxstreet.com/rss/news is Cloudflare-blocked (HTTP 403); use reliable Google News site RSS directly
+        'https://news.google.com/rss/search?q=site:fxstreet.com+(gold+OR+XAUUSD+OR+Fed+OR+FOMC+OR+CPI+OR+PPI+OR+dollar+OR+yield)&hl=en-US&gl=US&ceid=US:en',
+        'https://news.google.com/rss/search?q=site:fxstreet.com+(XAU+OR+gold+OR+USD+OR+NFP+OR+Treasury)+when:2d&hl=en-US&gl=US&ceid=US:en',
       ],
     },
   ];

@@ -32,14 +32,14 @@ console.log('=== TRADEVAULT COMPACT BUBBLE TRADEFORM VERIFICATION SUITE ===\n');
 const tradeFormPath = path.resolve(process.cwd(), 'src/components/trades/TradeForm.tsx');
 const source = fs.readFileSync(tradeFormPath, 'utf8');
 
-test('AC 1 & 2 — Compact rounded bubble (rounded-[28px], solid #0B0D11) & blurred dark backdrop overlay', () => {
-  assert.ok(source.includes('rounded-[28px]'), 'Bubble uses large rounded-[28px]');
-  assert.ok(source.includes('bg-[#0B0D11]'), 'Bubble uses solid black/charcoal #0B0D11');
-  assert.ok(source.includes('bg-black/75 backdrop-blur-sm'), 'Backdrop overlay is dark translucent with blur');
+test('AC 1 & 2 — Compact rounded bubble (rounded-2xl, theme-aware surface) & blurred dark backdrop overlay', () => {
+  assert.ok(source.includes('rounded-2xl'), 'Bubble uses rounded-2xl');
+  assert.ok(source.includes('bg-white dark:bg-[#101318]'), 'Bubble uses clean theme surface');
+  assert.ok(source.includes('bg-black/60 dark:bg-black/75'), 'Backdrop overlay is dark translucent');
 });
 
-test('AC 3 & 4 — Zero inner cards inside bubble; sections separated by hairline dividers (#1E232B)', () => {
-  assert.ok(source.includes('divide-y divide-[#1E232B]'), 'Uses thin hairline dividers');
+test('AC 3 & 4 — Zero inner cards inside bubble; sections separated by hairline dividers', () => {
+  assert.ok(source.includes('divide-y divide-[#E4E4E7] dark:divide-[#20252D]'), 'Uses thin theme-aware hairline dividers');
   assert.ok(!source.includes('bg-[#F5F7FA] dark:bg-[#171D26]'), 'Old inner card containers removed');
 });
 
@@ -75,10 +75,10 @@ test('AC 5 — Main View contains all 11 required elements in sequence', () => {
   assert.ok(idxSaveBtn > idxDetailBtn);
 });
 
-test('AC 6 & 7 — BUY/SELL active button uses white background (#F2F4F7) with black text (#050607) and smooth sliding indicator', () => {
+test('AC 6 & 7 — BUY/SELL active button uses monochrome sliding indicator', () => {
   assert.ok(
-    source.includes('bg-[#F2F4F7] shadow-sm transition-transform duration-200 ease-out'),
-    'Smooth sliding white indicator present'
+    source.includes('dark:bg-[#F2F4F7] shadow-sm transition-transform duration-200 ease-out'),
+    'Smooth sliding indicator present'
   );
   assert.ok(
     source.includes("position === 'SELL' ? 'translate-x-full' : 'translate-x-0'"),
@@ -107,13 +107,13 @@ test('AC 10 & 11 — Lot Size -> Automatic Risk, Potential Loss, Potential Profi
   );
   assert.equal(m1.isSlValid, true);
   assert.equal(m1.isTpValid, true);
-  assert.equal(m1.slDistancePips, 50);
-  assert.equal(m1.tpDistancePips, 100);
-  assert.equal(m1.riskAmount, 5); // $5 risk for 0.01 lot @ 50 pips
-  assert.equal(m1.riskPercent, 0.5); // 0.5% of $1,000
-  assert.equal(m1.potentialProfit, 10); // $10 potential profit @ 100 pips
+  assert.equal(m1.slDistancePips, 500);
+  assert.equal(m1.tpDistancePips, 1000);
+  assert.equal(m1.riskAmount, 50); // $50 risk for 0.01 lot @ $50 move (100 oz contract)
+  assert.equal(m1.riskPercent, 5); // 5% of $1,000
+  assert.equal(m1.potentialProfit, 100); // $100 potential profit @ $100 move
 
-  // Change Lot Size from 0.01 -> 0.05 => Risk automatically updates to $25 (2.5%) & Potential Profit to $50
+  // Change Lot Size from 0.01 -> 0.05 => Risk automatically updates to $250 (25%) & Potential Profit to $500
   const m2 = calculateLotBasedOrderMetrics(
     {
       symbol: 'XAUUSD',
@@ -126,9 +126,9 @@ test('AC 10 & 11 — Lot Size -> Automatic Risk, Potential Loss, Potential Profi
     },
     DEFAULT_SETTINGS
   );
-  assert.equal(m2.riskAmount, 25);
-  assert.equal(m2.riskPercent, 2.5);
-  assert.equal(m2.potentialProfit, 50);
+  assert.equal(m2.riskAmount, 250);
+  assert.equal(m2.riskPercent, 25);
+  assert.equal(m2.potentialProfit, 500);
 
   // RR calculation
   const rr = computePlannedRiskReward(4000, 3950, 4100, 'BUY');
@@ -139,12 +139,12 @@ test('AC 10 & 11 — Lot Size -> Automatic Risk, Potential Loss, Potential Profi
   const invalidDir = validateSlTpDirection('BUY', 3000, 3005, 3020);
   assert.equal(invalidDir.isValid, false);
 
-  // Auto-lot calculation engine consistency
+  // Auto-lot calculation engine consistency ($2,500 * 2% = $50 risk / $50 SL = 0.01 lot)
   const autoLot = calculateXauusdLot(
     buildUnifiedXauusdLotInput(
       {
         equity: 2500,
-        riskPercent: 1,
+        riskPercent: 2,
         entryPrice: 4000,
         stopLossPrice: 3950,
         takeProfitPrice: 4100,
@@ -154,8 +154,8 @@ test('AC 10 & 11 — Lot Size -> Automatic Risk, Potential Loss, Potential Profi
     ),
     DEFAULT_SETTINGS
   );
-  assert.equal(autoLot.recommendedLot, 0.05);
-  assert.equal(autoLot.riskAmount, 25);
+  assert.equal(autoLot.recommendedLot, 0.01);
+  assert.equal(autoLot.riskAmount, 50);
 });
 
 test('AC 12, 13, 14, 15, 16, 17 — Slide-up Detail View, Kembali button, Simpan buttons, CLOSED fields, Screenshot & Notes', () => {

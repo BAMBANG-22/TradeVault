@@ -33,6 +33,7 @@ import {
   parseGoogleNewsRssItemsFromXml,
   extractVerifiedActualFromWireHeadlines,
   parseFredLatestCsvValues,
+  parseTreasuryYieldCurve2yCsv,
   deriveUs02yFromZtAndDgs2,
   deriveUs02yIntradayYieldBarsFromZt,
   computeIntradaySpikeReversalFromBars,
@@ -844,7 +845,13 @@ export async function fetchClientUs02yPulse(): Promise<IntermarketAssetPulse> {
         5000,
         'text/csv, text/plain'
       ).catch(() => '');
-      const dgs2 = parseFredLatestCsvValues(dgs2Csv);
+      let dgs2 = parseFredLatestCsvValues(dgs2Csv);
+      if (dgs2.latestValue === null) {
+        const year = new Date().getUTCFullYear();
+        const treasuryUrl = `https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/${year}/all?type=daily_treasury_yield_curve&field_tdr_date_value=${year}&page&_format=csv`;
+        const treasuryCsv = await fetchWithCorsProxy(treasuryUrl, 5000, 'text/csv, text/plain').catch(() => '');
+        dgs2 = parseTreasuryYieldCurve2yCsv(treasuryCsv);
+      }
       const baseYield = dgs2.latestValue ?? (primaryAvailable ? primary2y.price! : 0);
       const derived = deriveUs02yFromZtAndDgs2({
         baseYield,
@@ -1008,8 +1015,9 @@ export async function fetchClientBreakingHeadlinesWithHealth(): Promise<{
       id: 'FXSTREET',
       name: 'FXStreet',
       urls: [
-        'https://www.fxstreet.com/rss/news',
-        'https://news.google.com/rss/search?q=site:fxstreet.com+(gold+OR+XAUUSD+OR+Fed+OR+FOMC+OR+CPI+OR+PPI+OR+dollar+OR+yield)+when:1d&hl=en-US&gl=US&ceid=US:en',
+        // Direct fxstreet.com/rss/news is Cloudflare-blocked (HTTP 403); use reliable Google News site RSS directly
+        'https://news.google.com/rss/search?q=site:fxstreet.com+(gold+OR+XAUUSD+OR+Fed+OR+FOMC+OR+CPI+OR+PPI+OR+dollar+OR+yield)&hl=en-US&gl=US&ceid=US:en',
+        'https://news.google.com/rss/search?q=site:fxstreet.com+(XAU+OR+gold+OR+USD+OR+NFP+OR+Treasury)+when:2d&hl=en-US&gl=US&ceid=US:en',
       ],
     },
   ];

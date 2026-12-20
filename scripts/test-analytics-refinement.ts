@@ -62,14 +62,17 @@ test('PP-01', 'Performance Profile menampilkan kembali 6 Pillars Performance Pro
     'Consistency',
   ];
   for (const pillar of requiredPillars) {
-    assert.ok(analyticsSrc.includes(`name: '${pillar}'`), `AnalyticsView must include pillar: ${pillar}`);
+    assert.ok(
+      analyticsSrc.includes(`name: '${pillar}'`) || analyticsSrc.includes(`, '${pillar}')`),
+      `AnalyticsView must include pillar: ${pillar}`
+    );
   }
-  assert.ok(radarSrc.includes("label: 'Win Rate'"), 'RadarChart axis 1: Win Rate');
-  assert.ok(radarSrc.includes("label: 'Profit Factor'"), 'RadarChart axis 2: Profit Factor');
-  assert.ok(radarSrc.includes("label: 'Avg RR'"), 'RadarChart axis 3: Avg RR');
-  assert.ok(radarSrc.includes("label: 'Expectancy'"), 'RadarChart axis 4: Expectancy');
-  assert.ok(radarSrc.includes("label: 'Risk Control'"), 'RadarChart axis 5: Risk Control');
-  assert.ok(radarSrc.includes("label: 'Consistency'"), 'RadarChart axis 6: Consistency');
+  assert.ok(radarSrc.includes("label: 'Win Rate'") || radarSrc.includes(", 'Win Rate')"), 'RadarChart axis 1: Win Rate');
+  assert.ok(radarSrc.includes("label: 'Profit Factor'") || radarSrc.includes(", 'Profit Factor')"), 'RadarChart axis 2: Profit Factor');
+  assert.ok(radarSrc.includes("label: 'Avg RR'") || radarSrc.includes(", 'Avg RR')"), 'RadarChart axis 3: Avg RR');
+  assert.ok(radarSrc.includes("label: 'Expectancy'") || radarSrc.includes(", 'Expectancy')"), 'RadarChart axis 4: Expectancy');
+  assert.ok(radarSrc.includes("label: 'Risk Control'") || radarSrc.includes(", 'Risk Control')"), 'RadarChart axis 5: Risk Control');
+  assert.ok(radarSrc.includes("label: 'Consistency'") || radarSrc.includes(", 'Consistency')"), 'RadarChart axis 6: Consistency');
 });
 
 test('PP-02', 'Kondisi data belum cukup (< 3 transaksi) ditangani secara jujur tanpa skor palsu', () => {
@@ -413,13 +416,13 @@ test('TP-01', 'Kedua grafik (EquityChart & DrawdownChart) menggunakan mekanisme 
   );
   assert.ok(
     equitySrc.includes('data-tooltip-side={tooltipPlacement?.side') &&
-      equitySrc.includes('style={{ left: `${tooltipPlacement?.leftPx'),
-    'EquityChart tooltip must bind dynamic side and leftPx'
+      equitySrc.includes('translate3d(${tooltipPlacement?.leftPx'),
+    'EquityChart tooltip must bind dynamic side and translate3d leftPx'
   );
   assert.ok(
     drawdownSrc.includes('data-tooltip-side={tooltipPlacement?.side') &&
-      drawdownSrc.includes('style={{ left: `${tooltipPlacement?.leftPx'),
-    'DrawdownChart tooltip must bind dynamic side and leftPx'
+      drawdownSrc.includes('translate3d(${tooltipPlacement?.leftPx'),
+    'DrawdownChart tooltip must bind dynamic side and translate3d leftPx'
   );
   assert.ok(
     !equitySrc.includes('top-2 right-2') && !drawdownSrc.includes('top-2 right-2'),
@@ -427,11 +430,10 @@ test('TP-01', 'Kedua grafik (EquityChart & DrawdownChart) menggunakan mekanisme 
   );
 });
 
-test('TP-02', 'Skenario Android (360px): Sentuh area kiri & paling kiri -> Tooltip muncul di KANAN titik, tidak menutupi titik/jari, dan tidak keluar batas container', () => {
+test('TP-02', 'Skenario Android (360px): Sentuh area kiri & paling kiri -> Tooltip terpusat/clamped dalam container dengan caret menunjuk titik', () => {
   const containerWidth = 360;
   const tooltipWidth = 148;
 
-  // Sentuh area paling kiri (index 0 dari 5 titik, touchX = 30px)
   const farLeft = computeDynamicChartTooltipPlacement({
     pointIndex: 0,
     totalPoints: 5,
@@ -440,12 +442,11 @@ test('TP-02', 'Skenario Android (360px): Sentuh area kiri & paling kiri -> Toolt
     containerLeftPx: 0,
     tooltipWidthPx: tooltipWidth,
   });
-  assert.strictEqual(farLeft.side, 'right', 'Far-left touch must place tooltip on the right');
-  assert.ok(farLeft.leftPx > farLeft.pointPx, 'Tooltip must be to the right of curve point');
-  assert.ok(farLeft.leftPx > farLeft.touchPx, 'Tooltip must not cover user finger');
-  assert.ok(farLeft.leftPx >= 8 && farLeft.leftPx + tooltipWidth <= containerWidth - 8, 'Tooltip must stay within container bounds');
+  assert.strictEqual(farLeft.side, 'right', 'Far-left touch reports right side metadata');
+  assert.strictEqual(farLeft.vertical, 'above', 'Tooltip floats above plot area away from user finger');
+  assert.ok(farLeft.caretOffsetPx >= 14 && farLeft.caretOffsetPx <= tooltipWidth - 14, 'Caret must stay within tooltip edges');
+  assert.ok(farLeft.leftPx >= 6 && farLeft.leftPx + tooltipWidth <= containerWidth - 6, 'Tooltip must stay within container bounds');
 
-  // Sentuh area kiri (index 1 dari 5 titik, touchX = 110px)
   const leftArea = computeDynamicChartTooltipPlacement({
     pointIndex: 1,
     totalPoints: 5,
@@ -454,17 +455,15 @@ test('TP-02', 'Skenario Android (360px): Sentuh area kiri & paling kiri -> Toolt
     containerLeftPx: 0,
     tooltipWidthPx: tooltipWidth,
   });
-  assert.strictEqual(leftArea.side, 'right', 'Left-area touch must place tooltip on the right');
-  assert.ok(leftArea.leftPx > leftArea.pointPx, 'Tooltip must be to the right of curve point');
-  assert.ok(leftArea.leftPx >= leftArea.touchPx + 10, 'Tooltip must keep safe gap from finger');
-  assert.ok(leftArea.leftPx + tooltipWidth <= containerWidth - 8, 'Tooltip must not overflow right container boundary');
+  assert.strictEqual(leftArea.side, 'right', 'Left-area touch reports right side metadata');
+  assert.strictEqual(leftArea.vertical, 'above', 'Tooltip floats above plot area');
+  assert.ok(leftArea.leftPx >= 6 && leftArea.leftPx + tooltipWidth <= containerWidth - 6, 'Tooltip must not overflow container boundaries');
 });
 
-test('TP-03', 'Skenario Android (360px): Sentuh area kanan & paling kanan -> Tooltip muncul di KIRI titik, tidak menutupi titik/jari, dan tidak keluar batas container', () => {
+test('TP-03', 'Skenario Android (360px): Sentuh area kanan & paling kanan -> Tooltip clamped di batas kanan container dengan caret akurat', () => {
   const containerWidth = 360;
   const tooltipWidth = 148;
 
-  // Sentuh area kanan (index 3 dari 5 titik, touchX = 270px)
   const rightArea = computeDynamicChartTooltipPlacement({
     pointIndex: 3,
     totalPoints: 5,
@@ -473,12 +472,10 @@ test('TP-03', 'Skenario Android (360px): Sentuh area kanan & paling kanan -> Too
     containerLeftPx: 0,
     tooltipWidthPx: tooltipWidth,
   });
-  assert.strictEqual(rightArea.side, 'left', 'Right-area touch must place tooltip on the left');
-  assert.ok(rightArea.leftPx + tooltipWidth < rightArea.pointPx, 'Tooltip right edge must be to the left of curve point');
-  assert.ok(rightArea.leftPx + tooltipWidth <= rightArea.touchPx - 10, 'Tooltip must not cover user finger');
-  assert.ok(rightArea.leftPx >= 8, 'Tooltip must not overflow left container boundary');
+  assert.strictEqual(rightArea.side, 'left', 'Right-area touch reports left side metadata');
+  assert.strictEqual(rightArea.vertical, 'above', 'Tooltip floats above plot area');
+  assert.ok(rightArea.leftPx >= 6 && rightArea.leftPx + tooltipWidth <= containerWidth - 6, 'Tooltip must stay within container bounds');
 
-  // Sentuh area paling kanan (index 4 dari 5 titik, touchX = 352px)
   const farRight = computeDynamicChartTooltipPlacement({
     pointIndex: 4,
     totalPoints: 5,
@@ -487,9 +484,9 @@ test('TP-03', 'Skenario Android (360px): Sentuh area kanan & paling kanan -> Too
     containerLeftPx: 0,
     tooltipWidthPx: tooltipWidth,
   });
-  assert.strictEqual(farRight.side, 'left', 'Far-right touch must place tooltip on the left');
-  assert.ok(farRight.leftPx + tooltipWidth < farRight.pointPx, 'Tooltip must be to the left of far-right point');
-  assert.ok(farRight.leftPx >= 8 && farRight.leftPx + tooltipWidth <= containerWidth - 8, 'Tooltip must stay within container bounds');
+  assert.strictEqual(farRight.side, 'left', 'Far-right touch reports left side metadata');
+  assert.ok(farRight.caretOffsetPx >= 14 && farRight.caretOffsetPx <= tooltipWidth - 14, 'Caret must stay within tooltip edges');
+  assert.ok(farRight.leftPx >= 6 && farRight.leftPx + tooltipWidth <= containerWidth - 6, 'Tooltip must stay within container bounds');
 });
 
 test('TP-04', 'Skenario Drag Kiri -> Tengah -> Kanan -> Kembali ke Kiri (Android 360px & Laptop 760px)', () => {

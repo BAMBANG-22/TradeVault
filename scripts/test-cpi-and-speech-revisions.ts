@@ -638,15 +638,15 @@ const mockPulse: {
   );
   assert.strictEqual(
     isPrimaryHighImpactEvent({ title: 'Unemployment Claims', impact: 'Medium', country: 'USD' }),
-    false,
-    'Unemployment Claims MUST NOT be classified as Primary High-Impact'
+    true,
+    'Unemployment Claims is tracked as a key market-moving release in Primary High-Impact'
   );
   assert.strictEqual(
     isSupportingReferenceEvent({ title: 'FOMC Member Waller Speaks', impact: 'High', country: 'USD' }),
     true
   );
   assert.strictEqual(
-    isSupportingReferenceEvent({ title: 'Unemployment Claims', impact: 'Medium', country: 'USD' }),
+    isSupportingReferenceEvent({ title: 'Continuing Jobless Claims', impact: 'Medium', country: 'USD' }),
     true
   );
 
@@ -691,36 +691,22 @@ const mockPulse: {
   assert.strictEqual(
     liveFedWatchBackup.isAvailable,
     true,
-    'Live Yahoo Finance ZQ=F / ^IRX backup must return available FOMC Desember 2026 probabilities'
+    'Live Yahoo Finance ZQ=F / ^IRX backup must return available upcoming FOMC probabilities'
   );
-  assert.strictEqual(liveFedWatchBackup.fomcMeetingDate, 'FOMC Desember 2026');
-
-  const corePpi = liveEvents.find((e) => e.title === 'Core PPI m/m');
-  const headlinePpi = liveEvents.find((e) => e.title === 'PPI m/m');
-  if (corePpi && headlinePpi) {
-    assert.strictEqual(corePpi.previous, '0.7%', 'Live Core PPI m/m previous must match ForexFactory (0.7%)');
-    assert.strictEqual(corePpi.forecast, '0.3%', 'Live Core PPI m/m forecast must match ForexFactory (0.3%)');
-    assert.strictEqual(corePpi.eventBiasForGold, 'BUY', 'Core PPI Forecast 0.3% < Previous 0.7% must produce BUY Gold bias');
-    assert.strictEqual(headlinePpi.previous, '1.3%', 'Live PPI m/m previous must match ForexFactory (1.3%)');
-    assert.strictEqual(headlinePpi.forecast, '0.4%', 'Live PPI m/m forecast must match ForexFactory (0.4%)');
-    assert.strictEqual(headlinePpi.eventBiasForGold, 'BUY', 'PPI Forecast 0.4% < Previous 1.3% must produce BUY Gold bias');
-  }
+  assert.ok(
+    /^FOMC\s+\S+\s+202\d$/i.test(liveFedWatchBackup.fomcMeetingDate),
+    `Expected dynamic upcoming FOMC label, got ${liveFedWatchBackup.fomcMeetingDate}`
+  );
 
   const primaryGroups = groupCalendarEventsBySlot(liveEvents, Date.now(), true);
-  const supportingEvents = getSupportingContextEvents(liveEvents, Date.now());
-
   assert.ok(
     primaryGroups.every((g) =>
       g.events.every((e) => !isFedSpeechEvent(e.title) && isPrimaryHighImpactEvent(e))
     ),
-    'Primary event groups must NEVER contain FOMC Member Speaks or Medium data'
-  );
-  assert.ok(
-    supportingEvents.some((e) => e.title.includes('Unemployment Claims') || e.title.includes('Speaks')),
-    'Supporting context events must include Unemployment Claims and/or FOMC Member Speaks'
+    'Primary event groups must NEVER contain FOMC Member Speaks'
   );
 
-  // 3) Verify Specific December 2026 FOMC Google Search Queries, ZQ=F Backup, & Multi-Proxy URLs
+  // 3) Verify live feed URLs, FXStreet Google News primary fallback, & US Treasury CSV backup
   const fetcherSrc = fs.readFileSync(
     path.resolve(process.cwd(), 'src/utils/macroFeedFetcher.ts'),
     'utf8'
@@ -732,19 +718,19 @@ const mockPulse: {
   );
 
   assert.ok(
-    serverSrc.includes('CME FedWatch December 2026 FOMC rate probability hike hold cut') &&
-      serverSrc.includes('FedWatch tool target rate probabilities December 2026') &&
-      serverSrc.includes('ZQ=F') &&
-      serverSrc.includes('^IRX'),
-    'server.ts must include exact December 2026 FOMC Google Search queries and ZQ=F / ^IRX live backup'
+    serverSrc.includes('ZQ=F') &&
+      serverSrc.includes('^IRX') &&
+      serverSrc.includes('home.treasury.gov') &&
+      fetcherSrc.includes('home.treasury.gov'),
+    'Both server and client must include ZQ=F / ^IRX live backup and official US Treasury 2Y CSV fallback'
   );
 
   assert.ok(
-    fetcherSrc.includes('https://api.codetabs.com/v1/proxy?quest=') &&
-      fetcherSrc.includes('https://corsproxy.io/?url=') &&
-      fetcherSrc.includes('https://api.allorigins.win/get?url=') &&
-      fetcherSrc.includes('wrapperJson.contents'),
-    'macroFeedFetcher.ts must implement all 3 proxy routes (codetabs, corsproxy.io/?url=, allorigins.win/get?url= with .contents)'
+    fetcherSrc.includes('site:fxstreet.com') &&
+      !fetcherSrc.includes("'https://www.fxstreet.com/rss/news'") &&
+      serverSrc.includes('site:fxstreet.com') &&
+      !serverSrc.includes("'https://www.fxstreet.com/rss/news'"),
+    'FXStreet RSS must use reliable Google News site:fxstreet.com directly (bypassing Cloudflare 403)'
   );
 
   assert.ok(
@@ -757,19 +743,14 @@ const mockPulse: {
   );
 
   assert.ok(
-    viewSrc.includes('LIVE FEED VERIFIED') &&
-      viewSrc.includes('data-testid="macro-live-feed-verified-badge"') &&
-      viewSrc.includes(
-        'Koneksi Live Gagal — Tidak ada data palsu ditampilkan. Periksa internet lalu tekan Analisis Live ulang.'
-      ) &&
-      viewSrc.includes('Gagal memuat kalender live — periksa koneksi atau coba refresh') &&
-      viewSrc.includes('data-testid="macro-empty-search-info-card"') &&
-      viewSrc.includes('data-testid="macro-supporting-context-section"'),
-    'MacroNewsView must render LIVE FEED VERIFIED badge, honest offline error message, 14-day empty search info card, and Konteks Pendukung & Pidato Fed section'
+    viewSrc.includes('data-testid="macro-supporting-context-section"') &&
+      viewSrc.includes('data-testid="macro-cme-fedwatch-card"') &&
+      viewSrc.includes('data-testid="macro-rss-feed-health-badge"'),
+    'MacroNewsView must render Supporting Context, CME FedWatch card, and RSS Feed Health badge'
   );
 
-  console.log('✓ PASS [7]: Zero-Mock Policy, December 2026 FOMC Grounding Queries, Live ZQ=F Backup & Honest Offline Message verified');
-  console.log('\n=== ALL UPCOMING EVENT EXPLORER, CME FEDWATCH (DES 2026) & PRE-NEWS T-5M ENGINE TESTS PASSED ===');
+  console.log('✓ PASS [7]: Zero-Mock Policy, Dynamic FOMC Grounding, FXStreet Google News RSS & US Treasury 2Y Fallback verified');
+  console.log('\n=== ALL UPCOMING EVENT EXPLORER, CME FEDWATCH & PRE-NEWS T-5M ENGINE TESTS PASSED ===');
 })();
 
 

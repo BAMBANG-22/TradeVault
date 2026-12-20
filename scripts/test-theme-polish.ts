@@ -98,14 +98,14 @@ console.log('✓ Test 3 Passed: Theme can be set and retrieved as light');
 applyThemeToDocument('light');
 assert.strictEqual(mockClassList.contains('light'), true, 'Document should have .light class in light mode');
 assert.strictEqual(mockClassList.contains('dark'), false, 'Document should NOT have .dark class in light mode');
-assert.strictEqual(mockMetaContent, '#F5F7FA', 'Meta theme-color should match light background');
+assert.strictEqual(mockMetaContent, '#FFFFFF', 'Meta theme-color should match light background');
 console.log('✓ Test 4 Passed: Light theme class and meta theme-color applied correctly');
 
 // Test 5: Document theme class application for Dark mode
 applyThemeToDocument('dark');
 assert.strictEqual(mockClassList.contains('dark'), true, 'Document should have .dark class in dark mode');
 assert.strictEqual(mockClassList.contains('light'), false, 'Document should NOT have .light class in dark mode');
-assert.strictEqual(mockMetaContent, '#080A0E', 'Meta theme-color should match dark background');
+assert.strictEqual(mockMetaContent, '#050607', 'Meta theme-color should match dark background');
 console.log('✓ Test 5 Passed: Dark theme class and meta theme-color applied correctly');
 
 // Test 6: Strict Isolation from Financial Settings and Trades

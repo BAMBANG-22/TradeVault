@@ -631,6 +631,7 @@ let lastEdgeMacroSnapshot: { fetchedAt: number; snapshot: any } | null = null;
 let cachedEdgeOfficialDigest: { fetchedAt: number; data: any } | null = null;
 let cachedEdgeHistoryBackfill: { fetchedAt: number; days: number; events: any[] } | null = null;
 let cachedEdgeBtcFundamentalFeeds: { fetchedAt: number; feeds: any } | null = null;
+let lastEdgeFundamentalBtcSnapshot: { fetchedAt: number; snapshot: any } | null = null;
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -774,6 +775,7 @@ const ALLOWED_PROXY_DOMAINS = [
   'stlouisfed.org',
   'federalreserve.gov',
   'bls.gov',
+  'home.treasury.gov',
   'treasury.gov',
   'cftc.gov',
   'gamma-api.polymarket.com',
@@ -3505,6 +3507,300 @@ CRITICAL RULES:
   }
 }
 
+async function handleFundamentalBtcAnalyze(req: Request): Promise<Response> {
+  let baselineSnapshot: any = null;
+  let resolvedFedWatch: any = null;
+  try {
+    const body = await req.json();
+    const {
+      forceRefresh = false,
+      baselineSnapshot: clientBaseline,
+      cmeFedWatch: clientFedWatch,
+      previousSnapshot,
+    } = body || {};
+    baselineSnapshot =
+      clientBaseline && clientBaseline.instrument === 'BTCUSD' ? clientBaseline : null;
+    resolvedFedWatch = clientFedWatch || null;
+
+    if (!baselineSnapshot || !baselineSnapshot.horizons || !baselineSnapshot.narrative) {
+      return jsonResponse(
+        {
+          success: false,
+          error: 'baselineSnapshot Fundamental BTC wajib disertakan dari klien TradeVault.',
+        },
+        400
+      );
+    }
+
+    if (
+      !forceRefresh &&
+      lastEdgeFundamentalBtcSnapshot &&
+      Date.now() - lastEdgeFundamentalBtcSnapshot.fetchedAt < 30 * 60 * 1000 &&
+      lastEdgeFundamentalBtcSnapshot.snapshot?.sourceMode === 'GEMINI_AI' &&
+      lastEdgeFundamentalBtcSnapshot.snapshot?.fundamentalFingerprint ===
+        baselineSnapshot.fundamentalFingerprint
+    ) {
+      return jsonResponse({
+        success: true,
+        cached: true,
+        fallbackUsed: false,
+        sourceMode: 'GEMINI_AI',
+        modelUsed: lastEdgeFundamentalBtcSnapshot.snapshot.modelUsed,
+        cmeFedWatch: resolvedFedWatch,
+        snapshot: {
+          ...baselineSnapshot,
+          sourceMode: 'GEMINI_AI',
+          modelUsed: lastEdgeFundamentalBtcSnapshot.snapshot.modelUsed,
+          narrative: lastEdgeFundamentalBtcSnapshot.snapshot.narrative,
+        },
+      });
+    }
+
+    const newsApiKey = getNewsGeminiApiKeys()[0] || '';
+    if (!newsApiKey) {
+      return jsonResponse({
+        success: true,
+        fallbackUsed: true,
+        sourceMode: 'CLIENT_FALLBACK',
+        aiErrorCode: 'NO_API_KEY',
+        cmeFedWatch: resolvedFedWatch,
+        snapshot: {
+          ...baselineSnapshot,
+          sourceMode: 'DETERMINISTIC_FALLBACK',
+          modelUsed: 'fundamental-btc-engine-v1',
+        },
+      });
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey: newsApiKey,
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        retryOptions: { attempts: 1 },
+      },
+    });
+
+    const isUnchanged = Boolean(
+      previousSnapshot &&
+        previousSnapshot.fundamentalFingerprint === baselineSnapshot.fundamentalFingerprint
+    );
+
+    const promptData = {
+      instrument: 'BTCUSD',
+      overallBias: baselineSnapshot.overallBias,
+      bullishProbability: baselineSnapshot.bullishProbability,
+      bearishProbability: baselineSnapshot.bearishProbability,
+      horizons: {
+        daily1D: baselineSnapshot.horizons?.daily1D,
+        weekly1W: baselineSnapshot.horizons?.weekly1W,
+        monthly1M: baselineSnapshot.horizons?.monthly1M,
+      },
+      marketRegime: baselineSnapshot.marketRegime,
+      regimeLabelEn: baselineSnapshot.regimeLabelEn,
+      isDataUnchangedFromLastCheck: isUnchanged,
+      changeDetection: baselineSnapshot.changeDetection,
+      topDrivers: Array.isArray(baselineSnapshot.drivers)
+        ? baselineSnapshot.drivers.slice(0, 7)
+        : [],
+      evidenceSummary: baselineSnapshot.evidenceSummary || {},
+    };
+
+    const btcSystemInstruction = `You are a sharp Senior Crypto & Global Macro Strategist writing a concise, high-conviction daily Fundamental Desk Brief on BTC/USD (Bitcoin) for serious active traders.
+CRITICAL RULES:
+1. NEVER use trading signal action words like "BUY" or "SELL" anywhere in your output! Strictly describe market direction as "BULLISH" (naik/menguat), "BEARISH" (turun/melemah), or "NEUTRAL" (seimbang/konsolidasi).
+2. Write in clean, authoritative, flowing editorial Indonesian (Id) and English (En) — Bloomberg/institutional desk tone. Cite concrete live figures from evidenceSummary/topDrivers (Spot Price, 8H Funding %, Open Interest, Long/Short ratio, IBIT Spot ETF, QQQ, DXY, US10Y, Fear & Greed, CFTC CME BTC).
+3. Preserve the exact mathematical probabilities computed in baselineSnapshot — explain WHY those probabilities lean Bullish, Bearish, or Neutral across 1D/1W/1M.
+4. HONESTY RULE: If isDataUnchangedFromLastCheck is true, explicitly state at the start that core drivers have not materially shifted since the last check (zero manufactured drama).
+5. Structure A–D seamlessly: (A) Crypto Market Regime & what shifted, (B) US Macro Liquidity, DXY, Yields & Spot Bitcoin ETF (IBIT) / Nasdaq (QQQ) capital flows (mentioning weekend equity market closure if IBIT reflects Friday close), (C) 24/7 Perpetual Derivatives Leverage (Funding squeeze asymmetry, Open Interest, Retail L/S crowding), Fear & Greed sentiment & CFTC CME Bitcoin positioning, and (D) Clear 1-Day vs 1-Week vs 1-Month roadmap plus concrete invalidation triggers.`;
+
+    let aiResponseText = '';
+    let usedModel = '';
+    const modelFailures: Array<{ model: string; code: string }> = [];
+    let skippedByCooldownCount = 0;
+
+    for (const model of NEWS_MODEL_CASCADE) {
+      const cooldownUntil = newsQuotaCooldownByModel.get(model) || 0;
+      if (Date.now() < cooldownUntil) {
+        skippedByCooldownCount += 1;
+        continue;
+      }
+
+      try {
+        const response = await withTimeoutAbort(
+          (abortSignal) =>
+            ai.models.generateContent({
+              model,
+              contents: `Synthesize this verified BTC/USD 24/7 crypto + macro liquidity dataset into an authoritative A-D Fundamental Desk Brief in Bahasa Indonesia (Id) and English (En):\n${JSON.stringify(
+                promptData
+              )}`,
+              config: {
+                abortSignal,
+                systemInstruction: btcSystemInstruction,
+                responseMimeType: 'application/json',
+                ...(model === 'gemini-4-hydrogen' || model === 'gemini-helium'
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {}),
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    headlineSummaryId: { type: Type.STRING },
+                    headlineSummaryEn: { type: Type.STRING },
+                    dataStatusNoteId: { type: Type.STRING },
+                    dataStatusNoteEn: { type: Type.STRING },
+                    sectionA_Id: { type: Type.STRING },
+                    sectionA_En: { type: Type.STRING },
+                    sectionB_Id: { type: Type.STRING },
+                    sectionB_En: { type: Type.STRING },
+                    sectionC_Id: { type: Type.STRING },
+                    sectionC_En: { type: Type.STRING },
+                    sectionD_Id: { type: Type.STRING },
+                    sectionD_En: { type: Type.STRING },
+                  },
+                  required: [
+                    'headlineSummaryId',
+                    'headlineSummaryEn',
+                    'dataStatusNoteId',
+                    'dataStatusNoteEn',
+                    'sectionA_Id',
+                    'sectionA_En',
+                    'sectionB_Id',
+                    'sectionB_En',
+                    'sectionC_Id',
+                    'sectionC_En',
+                    'sectionD_Id',
+                    'sectionD_En',
+                  ],
+                },
+              },
+            }),
+          20_000,
+          `Fundamental BTC Edge AI (${model})`
+        );
+
+        if (response && response.text && response.text.trim()) {
+          const candidateParsed = parseAiJsonResponse(response.text);
+          if (Object.keys(candidateParsed).length > 0) {
+            aiResponseText = response.text;
+            usedModel = model;
+            break;
+          }
+          modelFailures.push({ model, code: 'INVALID_JSON' });
+          continue;
+        }
+        modelFailures.push({ model, code: 'EMPTY_RESPONSE' });
+      } catch (err: any) {
+        const classified = classifyGeminiFailure(err);
+        modelFailures.push({ model, code: classified.code });
+        if (isGeminiQuotaError(err) || isGeminiModelUnavailableError(err)) {
+          newsQuotaCooldownByModel.set(model, Date.now() + 30 * 60 * 1000);
+        }
+        continue;
+      }
+    }
+
+    if (!aiResponseText || !usedModel) {
+      const aiErrorCode = resolveNewsAiErrorCode(modelFailures, skippedByCooldownCount);
+      return jsonResponse({
+        success: true,
+        fallbackUsed: true,
+        sourceMode: 'CLIENT_FALLBACK',
+        aiErrorCode,
+        cmeFedWatch: resolvedFedWatch,
+        snapshot: {
+          ...baselineSnapshot,
+          sourceMode: 'DETERMINISTIC_FALLBACK',
+          modelUsed: 'fundamental-btc-engine-v1',
+        },
+      });
+    }
+
+    const aiParsed = parseAiJsonResponse(aiResponseText);
+    const enrichedSnapshot = {
+      ...baselineSnapshot,
+      analyzedAt: new Date().toISOString(),
+      sourceMode: 'GEMINI_AI',
+      modelUsed: usedModel,
+      narrative: {
+        id: {
+          headlineSummary: sanitizeNoBuySellEdge(
+            aiParsed.headlineSummaryId || baselineSnapshot.narrative.id.headlineSummary
+          ),
+          dataStatusNote: sanitizeNoBuySellEdge(
+            aiParsed.dataStatusNoteId || baselineSnapshot.narrative.id.dataStatusNote
+          ),
+          sectionA_StatusAndChange: sanitizeNoBuySellEdge(
+            aiParsed.sectionA_Id || baselineSnapshot.narrative.id.sectionA_StatusAndChange
+          ),
+          sectionB_RatesInflationAndGrowth: sanitizeNoBuySellEdge(
+            aiParsed.sectionB_Id ||
+              baselineSnapshot.narrative.id.sectionB_RatesInflationAndGrowth
+          ),
+          sectionC_CrossMarketEquitiesCentralBanks: sanitizeNoBuySellEdge(
+            aiParsed.sectionC_Id ||
+              baselineSnapshot.narrative.id.sectionC_CrossMarketEquitiesCentralBanks
+          ),
+          sectionD_HorizonOutlookAndRisks: sanitizeNoBuySellEdge(
+            aiParsed.sectionD_Id ||
+              baselineSnapshot.narrative.id.sectionD_HorizonOutlookAndRisks
+          ),
+        },
+        en: {
+          headlineSummary: sanitizeNoBuySellEdge(
+            aiParsed.headlineSummaryEn || baselineSnapshot.narrative.en.headlineSummary
+          ),
+          dataStatusNote: sanitizeNoBuySellEdge(
+            aiParsed.dataStatusNoteEn || baselineSnapshot.narrative.en.dataStatusNote
+          ),
+          sectionA_StatusAndChange: sanitizeNoBuySellEdge(
+            aiParsed.sectionA_En || baselineSnapshot.narrative.en.sectionA_StatusAndChange
+          ),
+          sectionB_RatesInflationAndGrowth: sanitizeNoBuySellEdge(
+            aiParsed.sectionB_En ||
+              baselineSnapshot.narrative.en.sectionB_RatesInflationAndGrowth
+          ),
+          sectionC_CrossMarketEquitiesCentralBanks: sanitizeNoBuySellEdge(
+            aiParsed.sectionC_En ||
+              baselineSnapshot.narrative.en.sectionC_CrossMarketEquitiesCentralBanks
+          ),
+          sectionD_HorizonOutlookAndRisks: sanitizeNoBuySellEdge(
+            aiParsed.sectionD_En ||
+              baselineSnapshot.narrative.en.sectionD_HorizonOutlookAndRisks
+          ),
+        },
+      },
+    };
+
+    lastEdgeFundamentalBtcSnapshot = { fetchedAt: Date.now(), snapshot: enrichedSnapshot };
+    return jsonResponse({
+      success: true,
+      fallbackUsed: false,
+      sourceMode: 'GEMINI_AI',
+      modelUsed: usedModel,
+      cmeFedWatch: resolvedFedWatch,
+      snapshot: enrichedSnapshot,
+    });
+  } catch {
+    if (baselineSnapshot) {
+      return jsonResponse({
+        success: true,
+        fallbackUsed: true,
+        sourceMode: 'CLIENT_FALLBACK',
+        aiErrorCode: 'INTERNAL_ERROR',
+        cmeFedWatch: resolvedFedWatch,
+        snapshot: {
+          ...baselineSnapshot,
+          sourceMode: 'DETERMINISTIC_FALLBACK',
+          modelUsed: 'fundamental-btc-engine-v1',
+        },
+      });
+    }
+    return jsonResponse(
+      { success: false, error: 'Gagal menyusun analisis Fundamental BTC.' },
+      500
+    );
+  }
+}
+
 // ============================================================================
 // MULTI-AGENT OFFICE & DOMAIN-AWARE AI DESK ORCHESTRATOR
 // - Trade News & Fundamental Gold: Specialist Staff Draft (Groq/OpenRouter) -> Boss Gemini ACC
@@ -5888,6 +6184,10 @@ Deno.serve(async (req: Request) => {
 
   if (req.method === 'POST' && path.endsWith('/api/macro-news/fundamental')) {
     return handleFundamentalGoldAnalyze(req);
+  }
+
+  if (req.method === 'POST' && path.endsWith('/api/macro-news/fundamental-btc')) {
+    return handleFundamentalBtcAnalyze(req);
   }
 
   if (req.method === 'POST' && path.endsWith('/api/agent-desk/chat')) {

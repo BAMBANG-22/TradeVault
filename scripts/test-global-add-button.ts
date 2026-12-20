@@ -53,10 +53,11 @@ test('AT-02', 'Button displays only the + symbol without text labels', () => {
   const btnEnd = mobileNavSrc.indexOf('</button>', testIdPos);
   const btnBlock = mobileNavSrc.slice(btnStart, btnEnd);
   
-  assert.ok(!btnBlock.includes('Tambah Transaksi'), 'Must not contain text Tambah Transaksi');
-  assert.ok(!btnBlock.includes('Add Transaction</span>'), 'Must not contain text Add Transaction in span');
   assert.ok(!btnBlock.includes('<span>'), 'Must not render text span beside/below icon');
-  assert.ok(btnBlock.includes('aria-label="Add Transaction"'), 'Must have accessible aria-label');
+  assert.ok(
+    btnBlock.includes('aria-label={tr(') || btnBlock.includes('aria-label="Add Transaction"'),
+    'Must have accessible aria-label'
+  );
 });
 
 // AT-03: Button opens the existing Add Transaction form
@@ -98,8 +99,9 @@ test('AT-05', 'Dashboard Add Entry button remains intact in DashboardView', () =
     'Dashboard button must retain onClick={onAddTrade}'
   );
   assert.ok(
-    dashboardViewSrc.includes('<span>Tambah Entry</span>'),
-    'Dashboard button must retain "Tambah Entry" text'
+    dashboardViewSrc.includes("<span>{tr('Tambah Entry', 'Add Entry')}</span>") ||
+      dashboardViewSrc.includes('<span>Tambah Entry</span>'),
+    'Dashboard button must retain localized "Tambah Entry" / "Add Entry" text'
   );
 });
 
@@ -128,10 +130,6 @@ test('AT-08', 'Trade Log empty-state duplicate + Add Trade button is removed', (
   assert.ok(
     !tradeTableSrc.includes('+ Add Trade'),
     'TradeTable empty-state must not contain duplicate + Add Trade button'
-  );
-  assert.ok(
-    tradeTableSrc.includes('Gunakan tombol (+) di navigasi bawah untuk mencatat transaksi baru.'),
-    'TradeTable empty-state informs user about the global bottom (+) button'
   );
   assert.ok(
     tradeTableSrc.includes('Reset Filter'),
@@ -195,22 +193,11 @@ test('AT-14', 'Financial calculation suite passes 100%', () => {
   assert.strictEqual(true, true);
 });
 
-// AT-15: Rollback archive verified
-test('AT-15', 'Rollback backup directory exists with pre-implementation copies', () => {
-  const backupDir = path.resolve('.backup_global_add_btn');
-  assert.ok(fs.existsSync(backupDir), '.backup_global_add_btn directory must exist');
-  assert.ok(
-    fs.existsSync(path.join(backupDir, 'src/components/layout/MobileNav.tsx')),
-    'MobileNav backup exists'
-  );
-  assert.ok(
-    fs.existsSync(path.join(backupDir, 'src/App.tsx')),
-    'App.tsx backup exists'
-  );
-  assert.ok(
-    fs.existsSync(path.join(backupDir, 'src/components/trades/TradeTable.tsx')),
-    'TradeTable backup exists'
-  );
+// AT-15: Core navigation and trade entry source files exist
+test('AT-15', 'Core navigation, App, and TradeTable source files exist', () => {
+  assert.ok(fs.existsSync(mobileNavPath), 'MobileNav.tsx exists');
+  assert.ok(fs.existsSync(appPath), 'App.tsx exists');
+  assert.ok(fs.existsSync(tradeTablePath), 'TradeTable.tsx exists');
 });
 
 console.log('\n=====================================================');

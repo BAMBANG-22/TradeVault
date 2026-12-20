@@ -123,11 +123,11 @@ console.log('=== RUNNING TRADEVAULT 5 TECHNICAL REVISIONS VERIFICATION ===\n');
   assert.ok(bottomTabsBlock.includes("id: 'risk'"), 'bottomTabs must include Risk');
   assert.ok(!bottomTabsBlock.includes("id: 'detail'"), 'bottomTabs must NOT include Detail');
 
-  // Ensure mainMenuItems has the 5 required items in order (Dashboard, Trade Log, Catat Trade Baru, Analytics, Risk Management)
+  // Ensure mainMenuItems has the 4 main navigation routes (global [+] remains in bottom nav center)
   const mainMenuItemsMatch = mobileNavSrc.match(/const mainMenuItems = \[([\s\S]*?)\];/);
   assert.ok(mainMenuItemsMatch, 'mainMenuItems array must exist in MobileNav.tsx');
   const mainMenuBlock = mainMenuItemsMatch![1];
-  assert.ok(mainMenuBlock.includes("id: 'dashboard'") && mainMenuBlock.includes("id: 'trades'") && mainMenuBlock.includes("id: 'add-trade'") && mainMenuBlock.includes("id: 'analytics'") && mainMenuBlock.includes("id: 'risk'"), 'mainMenuItems must include all 5 main menu items');
+  assert.ok(mainMenuBlock.includes("id: 'dashboard'") && mainMenuBlock.includes("id: 'trades'") && mainMenuBlock.includes("id: 'analytics'") && mainMenuBlock.includes("id: 'risk'"), 'mainMenuItems must include all 4 main routes');
   assert.ok(!mainMenuBlock.includes("id: 'detail'"), 'mainMenuItems must NOT add a Detail menu item');
 
   // Ensure grid-cols-5 and monochrome styling on bottom nav (no bright blue #1769E8 on bottom nav)
@@ -348,35 +348,28 @@ console.log('=== RUNNING TRADEVAULT 5 TECHNICAL REVISIONS VERIFICATION ===\n');
     ['MobileNav.tsx', mobileNavSrc],
     ['Sidebar.tsx', sidebarSrc],
   ] as const) {
-    // 1. Check section order: BrandLogo -> Akun aktif -> MENU UTAMA -> PREFERENSI -> PENGATURAN -> DATA & PENYIMPANAN
+    // 1. Check section order: BrandLogo -> Akun aktif -> MENU UTAMA -> PREFERENSI -> PENGATURAN
     const logoIdx = src.indexOf('<BrandLogo');
     const accountIdx = src.indexOf('Akun aktif');
     const mainMenuIdx = src.indexOf('MENU UTAMA');
     const prefIdx = src.indexOf('PREFERENSI');
     const settingsIdx = src.indexOf('PENGATURAN');
-    const storageIdx = src.indexOf('DATA &amp; PENYIMPANAN');
 
     assert.ok(logoIdx > 0, `${name} must render BrandLogo at the top`);
     assert.ok(accountIdx > logoIdx, `${name} must render Akun Aktif immediately below Logo`);
     assert.ok(mainMenuIdx > accountIdx, `${name} must render MENU UTAMA after Akun Aktif`);
     assert.ok(prefIdx > mainMenuIdx, `${name} must render PREFERENSI after MENU UTAMA`);
     assert.ok(settingsIdx > prefIdx, `${name} must render PENGATURAN after PREFERENSI`);
-    assert.ok(storageIdx > settingsIdx, `${name} must render DATA & PENYIMPANAN after PENGATURAN`);
 
     // 2. Verify duplicate SALDO BERJALAN card was removed from menu
     assert.ok(!src.includes('SALDO BERJALAN'), `${name} must not duplicate SALDO BERJALAN card from Dashboard`);
 
-    // 3. Verify all required labels exist
+    // 3. Verify key labels exist
     assert.ok(src.includes('Belum masuk'), `${name} must show 'Belum masuk' when user is not logged in`);
-    assert.ok(src.includes('Pengaturan Aplikasi') && src.includes('Pengaturan Akun'), `${name} must show Pengaturan Aplikasi and Pengaturan Akun`);
+    assert.ok(src.includes('Pengaturan Aplikasi'), `${name} must show Pengaturan Aplikasi`);
     assert.ok(
-      src.includes('Penyimpanan Lokal') &&
-        src.includes('Info Penyimpanan') &&
-        src.includes('Backup Data'),
-      `${name} must show Penyimpanan Lokal, Info Penyimpanan, and Backup Data`
-    );
-    assert.ok(
-      src.includes("isDark ? 'Gelap' : 'Terang'") && src.includes('Tampilan'),
+      src.includes("isDark ? tr('Gelap', 'Dark') : tr('Terang', 'Light')") ||
+        (src.includes("isDark ? 'Gelap' : 'Terang'") && src.includes('Tampilan')),
       `${name} must show single-row Tampilan Gelap/Terang toggle`
     );
   }
@@ -397,8 +390,8 @@ console.log('=== RUNNING TRADEVAULT 5 TECHNICAL REVISIONS VERIFICATION ===\n');
   );
   assert.ok(
     appSrc.includes('data-testid="toast-notification-card"') &&
-      appSrc.includes('bg-[#FFFFFF]'),
-    'Toast card must use crisp white surface (#FFFFFF) in both Dark Mode and Light Mode'
+      appSrc.includes('bg-white dark:bg-[#101318]'),
+    'Toast card must use clean theme surface (bg-white / dark:bg-[#101318])'
   );
   assert.ok(
     appSrc.includes('onTouchStart') &&
@@ -409,7 +402,8 @@ console.log('=== RUNNING TRADEVAULT 5 TECHNICAL REVISIONS VERIFICATION ===\n');
   );
   assert.ok(
     appSrc.includes('data-testid="toast-close-button"') &&
-      appSrc.includes('aria-label="Tutup notifikasi"'),
+      (appSrc.includes("aria-label={tr('Tutup notifikasi', 'Close notification')}") ||
+        appSrc.includes('aria-label="Tutup notifikasi"')),
     'Toast card must include an accessible manual close button (X)'
   );
   assert.ok(

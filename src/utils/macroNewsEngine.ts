@@ -10985,6 +10985,53 @@ export function parseFredLatestCsvValues(csvText: string): {
 }
 
 /**
+ * Parses official US Treasury Daily Yield Curve CSV (`Date,"1 Mo",...,"2 Yr",...`, newest-first)
+ * as a zero-key backup source for US 2Y yield (`DGS2`) when FRED CSV times out or stalls.
+ */
+export function parseTreasuryYieldCurve2yCsv(csvText: string): {
+  latestDate: string | null;
+  latestValue: number | null;
+  previousValue: number | null;
+} {
+  if (!csvText || typeof csvText !== 'string') {
+    return { latestDate: null, latestValue: null, previousValue: null };
+  }
+  const lines = csvText.trim().split(/\r?\n/);
+  if (lines.length < 2) {
+    return { latestDate: null, latestValue: null, previousValue: null };
+  }
+  const headers = lines[0].split(',').map((h) => h.replace(/^"|"$/g, '').trim().toLowerCase());
+  const dateIdx = headers.findIndex((h) => h === 'date');
+  const y2Idx = headers.findIndex((h) => h === '2 yr' || h === '2yr' || h === '2-year');
+  if (dateIdx < 0 || y2Idx < 0) {
+    return { latestDate: null, latestValue: null, previousValue: null };
+  }
+
+  const validRows: Array<{ date: string; value: number }> = [];
+  for (let i = 1; i < lines.length; i++) {
+    const parts = lines[i].split(',').map((c) => c.replace(/^"|"$/g, '').trim());
+    if (parts.length <= Math.max(dateIdx, y2Idx)) continue;
+    const rawDate = parts[dateIdx];
+    const val = Number(parts[y2Idx]);
+    if (rawDate && Number.isFinite(val) && val > 0) {
+      validRows.push({ date: rawDate, value: val });
+    }
+  }
+  if (validRows.length === 0) {
+    return { latestDate: null, latestValue: null, previousValue: null };
+  }
+  // Treasury CSV is typically newest-first; sort chronologically by parsed Date
+  validRows.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+  const latest = validRows[validRows.length - 1];
+  const prev = validRows.length >= 2 ? validRows[validRows.length - 2] : latest;
+  return {
+    latestDate: latest.date,
+    latestValue: latest.value,
+    previousValue: prev.value,
+  };
+}
+
+/**
  * Derives live US 2-Year Treasury Yield from T-1 FRED DGS2 anchor + live 2Y Treasury Note Futures (ZT=F) price shift.
  * Standard 2Y Note modified duration (~1.88 years): bond futures price UP -> 2Y yield DOWN.
  */

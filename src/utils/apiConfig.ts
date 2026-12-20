@@ -21,6 +21,7 @@ const SUPABASE_EDGE_SUPPORTED_PATHS = new Set([
   '/api/macro-news/official-feeds',
   '/api/macro-news/history-backfill',
   '/api/macro-news/fundamental-btc-feeds',
+  '/api/macro-news/fundamental-btc',
   '/api/agent-desk/chat',
   '/api/agent-desk/end-session',
   '/api/agent-desk/qa-diagnose',

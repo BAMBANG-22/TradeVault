@@ -152,8 +152,8 @@ test('4. Lot Calculator preserves both Manual Position Planner (LOT_CALCULATOR) 
   assert.equal(manualRes.isLotValid, true);
   assert.equal(manualRes.isStopLossValid, true);
   assert.equal(manualRes.isTakeProfitValid, true);
-  assert.equal(manualRes.potentialLossUsd, 5);
-  assert.equal(manualRes.potentialProfitUsd, 10);
+  assert.equal(manualRes.potentialLossUsd, 50);
+  assert.equal(manualRes.potentialProfitUsd, 100);
   assert.equal(manualRes.riskRewardFormatted, '1 : 2');
 
   // Verify Automatic Position Sizing calculation
@@ -171,7 +171,7 @@ test('4. Lot Calculator preserves both Manual Position Planner (LOT_CALCULATOR) 
   );
   assert.equal(autoRes.isValid, true);
   assert.equal(autoRes.isExecutable, true);
-  assert.equal(autoRes.recommendedLot, 0.1);
+  assert.equal(autoRes.recommendedLot, 0.01);
   assert.equal(autoRes.riskAmountUsd, 50);
 });
 
