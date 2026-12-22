@@ -12,6 +12,7 @@ import {
   Database,
   Layers,
   Loader2,
+  Lock,
   Pause,
   Play,
   RotateCcw,
@@ -21,7 +22,10 @@ import {
   SlidersHorizontal,
   Square,
   Trash2,
+  Unlock,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   isNativeAndroidOrIos,
@@ -118,6 +122,34 @@ const INITIAL_REPLAY_STATE: ReplayState = {
   nextTime: null,
   intervalMs: 900,
 };
+
+const MIN_FOLLOW_BARS = 16;
+const MAX_FOLLOW_BARS = 260;
+const DEFAULT_FOLLOW_BARS = 70;
+
+function clampFollowBars(bars: number): number {
+  if (!Number.isFinite(bars)) return DEFAULT_FOLLOW_BARS;
+  return Math.max(MIN_FOLLOW_BARS, Math.min(MAX_FOLLOW_BARS, Math.round(bars)));
+}
+
+function resolveVelaTimeframeMs(rawTf?: string): number {
+  const tf = String(rawTf || '5').trim().toUpperCase();
+  if (tf === '1' || tf === '1M' || tf === '1MIN') return 60_000;
+  if (tf === '3' || tf === '3M' || tf === '3MIN') return 3 * 60_000;
+  if (tf === '5' || tf === '5M' || tf === '5MIN') return 5 * 60_000;
+  if (tf === '15' || tf === '15M' || tf === '15MIN') return 15 * 60_000;
+  if (tf === '30' || tf === '30M' || tf === '30MIN') return 30 * 60_000;
+  if (tf === '45' || tf === '45M' || tf === '45MIN') return 45 * 60_000;
+  if (tf === '60' || tf === '1H' || tf === '60M') return 60 * 60_000;
+  if (tf === '120' || tf === '2H') return 2 * 60 * 60_000;
+  if (tf === '240' || tf === '4H') return 4 * 60 * 60_000;
+  if (tf === '1D' || tf === 'D') return 24 * 60 * 60_000;
+  if (tf === '1W' || tf === 'W') return 7 * 24 * 60 * 60_000;
+  if (tf === '1MO' || tf === 'MO') return 30 * 24 * 60 * 60_000;
+  const parsedMin = Number(tf);
+  if (Number.isFinite(parsedMin) && parsedMin > 0) return parsedMin * 60_000;
+  return 5 * 60_000;
+}
 
 export interface VelaBetaChartViewProps {
   symbol: string;
@@ -375,9 +407,19 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   // Native Vela Bar Replay UI state
   const [replayPanelOpen, setReplayPanelOpen] = useState<boolean>(false);
   const [isPickingCutPoint, setIsPickingCutPoint] = useState<boolean>(false);
+  const [followLock, setFollowLock] = useState<boolean>(true);
   const [replaySpeedMs, setReplaySpeedMs] = useState<number>(900);
   const [replayState, setReplayState] = useState<ReplayState>(INITIAL_REPLAY_STATE);
   const [replayMessage, setReplayMessage] = useState<string | null>(null);
+
+  const followLockRef = useRef<boolean>(followLock);
+  followLockRef.current = followLock;
+  const isPickingCutPointRef = useRef<boolean>(isPickingCutPoint);
+  isPickingCutPointRef.current = isPickingCutPoint;
+  const followSpanBarsRef = useRef<number>(DEFAULT_FOLLOW_BARS);
+  const savedPriceScaleConfigsRef = useRef<
+    WeakMap<Vela, { priceOnly: boolean; freePan: boolean; autoscaleAnim: boolean }>
+  >(new WeakMap());
 
   const isNativeApk = useMemo(() => isNativeAndroidOrIos(), []);
 
@@ -636,6 +678,108 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     }
   };
 
+  const applyFollowPriceScale = useCallback((chart: Vela, locked: boolean) => {
+    try {
+      const savedMap = savedPriceScaleConfigsRef.current;
+      if (locked) {
+        if (!savedMap.has(chart)) {
+          const rawCfg = chart.renderer.getConfig() as {
+            priceScale?: { priceOnly?: boolean; freePan?: boolean };
+            animations?: { autoscale?: boolean };
+          } | null;
+          savedMap.set(chart, {
+            priceOnly: Boolean(rawCfg?.priceScale?.priceOnly),
+            freePan: Boolean(rawCfg?.priceScale?.freePan),
+            autoscaleAnim: rawCfg?.animations?.autoscale !== false,
+          });
+        }
+        chart.renderer.applyConfig({
+          priceScale: { priceOnly: true, freePan: false },
+          animations: { autoscale: false },
+        });
+        // Clear any pre-existing manual Y-axis lock so price never clips off top/bottom.
+        if (chart.renderer.supports('autoScale')) {
+          chart.renderer.set('autoScale', true);
+        }
+      } else {
+        const prev = savedMap.get(chart);
+        if (prev) {
+          chart.renderer.applyConfig({
+            priceScale: { priceOnly: prev.priceOnly, freePan: prev.freePan },
+            animations: { autoscale: prev.autoscaleAnim },
+          });
+          savedMap.delete(chart);
+        }
+      }
+    } catch {
+      // ignore config races during chart teardown
+    }
+  }, []);
+
+  const syncFollowViewport = useCallback(
+    (cursorTimeOverride?: number | null) => {
+      const ws = workspaceRef.current;
+      if (!ws || !ws.replay.state.active || !followLockRef.current) return;
+      const cursorTime = cursorTimeOverride ?? ws.replay.state.cursorTime;
+      if (cursorTime === null || !Number.isFinite(cursorTime)) return;
+      const spanBars = followSpanBarsRef.current;
+      // Split visible span evenly so the active Replay candle stays centered horizontally (50% left / 50% right whitespace).
+      const halfSpanBars = Math.max(Math.ceil(MIN_FOLLOW_BARS / 2), Math.round(spanBars / 2));
+
+      for (const cell of ws.cells()) {
+        try {
+          if (
+            cell.chart.renderer.supports('autoScale') &&
+            cell.chart.renderer.get('autoScale') === false
+          ) {
+            cell.chart.renderer.set('autoScale', true);
+          }
+          const tfMs = resolveVelaTimeframeMs(
+            cell.chart.market?.timeframe || initialVelaTimeframe
+          );
+          const from = cursorTime - halfSpanBars * tfMs;
+          const to = cursorTime + halfSpanBars * tfMs;
+          cell.chart.setVisibleRange({ from, to });
+        } catch {
+          // ignore mid-transition viewport calls
+        }
+      }
+    },
+    [initialVelaTimeframe]
+  );
+
+  const captureInitialFollowSpan = useCallback(() => {
+    const activeChart = workspaceRef.current?.active?.chart;
+    if (!activeChart) return;
+    try {
+      const range = activeChart.getVisibleRange();
+      if (!range || !Number.isFinite(range.from) || !Number.isFinite(range.to) || range.to <= range.from) {
+        return;
+      }
+      const tfMs = resolveVelaTimeframeMs(
+        activeChart.market?.timeframe || initialVelaTimeframe
+      );
+      const rawBars = (range.to - range.from) / tfMs;
+      if (Number.isFinite(rawBars) && rawBars >= 8) {
+        followSpanBarsRef.current = Math.max(24, Math.min(160, Math.round(rawBars)));
+      }
+    } catch {
+      // keep existing span
+    }
+  }, [initialVelaTimeframe]);
+
+  const handleToggleFollowLock = () => {
+    setFollowLock((prev) => !prev);
+  };
+
+  const handleFollowZoom = (factor: number) => {
+    followSpanBarsRef.current = clampFollowBars(followSpanBarsRef.current * factor);
+    if (!followLockRef.current) {
+      setFollowLock(true);
+    }
+    syncFollowViewport();
+  };
+
   const startReplayAtTimestamp = useCallback(
     async (targetEpochMs: number) => {
       const ws = workspaceRef.current;
@@ -643,14 +787,21 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       try {
         setReplayMessage(null);
         setIsPickingCutPoint(false);
+        captureInitialFollowSpan();
         await ws.replay.start({ from: targetEpochMs });
         setReplayState({ ...ws.replay.state });
+        if (followLockRef.current) {
+          for (const cell of ws.cells()) {
+            applyFollowPriceScale(cell.chart, true);
+          }
+          syncFollowViewport(ws.replay.state.cursorTime);
+        }
       } catch (err: any) {
         const msg = err instanceof Error ? err.message : String(err || 'Replay start failed');
         setReplayMessage(msg);
       }
     },
-    []
+    [applyFollowPriceScale, captureInitialFollowSpan, syncFollowViewport]
   );
 
   const handleQuickStartReplay = async (ratio: number) => {
@@ -678,6 +829,9 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       ws.replay.pause();
     } else {
       ws.replay.play(replaySpeedMs);
+      if (followLockRef.current) {
+        syncFollowViewport(ws.replay.state.cursorTime);
+      }
     }
     setReplayState({ ...ws.replay.state });
   };
@@ -690,6 +844,9 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     }
     ws.replay.stepUpdate();
     setReplayState({ ...ws.replay.state });
+    if (followLockRef.current) {
+      syncFollowViewport(ws.replay.state.cursorTime);
+    }
   };
 
   const handleReplaySpeedChange = (nextMs: number) => {
@@ -706,9 +863,16 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     setIsPickingCutPoint(false);
     setReplayMessage(null);
     providerRef.current?.setReplayActive(false);
-    if (ws && ws.replay.state.active) {
-      ws.replay.stop();
-      setReplayState({ ...ws.replay.state });
+    if (ws) {
+      for (const cell of ws.cells()) {
+        applyFollowPriceScale(cell.chart, false);
+      }
+      if (ws.replay.state.active) {
+        ws.replay.stop();
+        setReplayState({ ...ws.replay.state });
+      } else {
+        setReplayState(INITIAL_REPLAY_STATE);
+      }
     } else {
       setReplayState(INITIAL_REPLAY_STATE);
     }
@@ -890,8 +1054,12 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
 
       const syncReplay = () => {
         if (!disposed) {
-          provider.setReplayActive(Boolean(workspace.replay.state.active));
-          setReplayState({ ...workspace.replay.state });
+          const st = workspace.replay.state;
+          provider.setReplayActive(Boolean(st.active));
+          setReplayState({ ...st });
+          if (st.active && followLockRef.current && !isPickingCutPointRef.current) {
+            syncFollowViewport(st.cursorTime);
+          }
         }
       };
       unsubs.push(workspace.replay.on('replay:start', syncReplay));
@@ -904,6 +1072,9 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           if (!disposed) {
             provider.setReplayActive(false);
             setIsPickingCutPoint(false);
+            for (const cell of workspace.cells()) {
+              applyFollowPriceScale(cell.chart, false);
+            }
             setReplayState({ ...workspace.replay.state });
           }
         })
@@ -1077,6 +1248,104 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       }
     };
   }, [isPickingCutPoint, activeLayout, startReplayAtTimestamp]);
+
+  // Enforce Replay Follow Lock: lock price scale to candles only (priceOnly: true, freePan: false),
+  // prevent 1-pointer horizontal/vertical pan from breaking follow, and keep pinch/wheel zoom smooth.
+  useEffect(() => {
+    const ws = workspaceRef.current;
+    const host = hostRef.current;
+    const locked = replayState.active && followLock && !isPickingCutPoint;
+
+    if (ws) {
+      for (const cell of ws.cells()) {
+        applyFollowPriceScale(cell.chart, locked);
+      }
+      if (locked) {
+        syncFollowViewport(ws.replay.state.cursorTime);
+      }
+    }
+
+    if (!locked || !host) return;
+
+    const activePointers = new Map<number, { startX: number; startY: number; x: number; y: number }>();
+    let pinchStartDist = 0;
+    let pinchStartSpan = followSpanBarsRef.current;
+    const DRAG_SLOP = 5;
+
+    const isCanvasTarget = (target: EventTarget | null): boolean =>
+      target instanceof HTMLElement && target.tagName === 'CANVAS';
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (!isCanvasTarget(e.target)) return;
+      activePointers.set(e.pointerId, {
+        startX: e.clientX,
+        startY: e.clientY,
+        x: e.clientX,
+        y: e.clientY,
+      });
+      if (activePointers.size === 2) {
+        const [a, b] = Array.from(activePointers.values());
+        pinchStartDist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+        pinchStartSpan = followSpanBarsRef.current;
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const tracked = activePointers.get(e.pointerId);
+      if (!tracked) return;
+      tracked.x = e.clientX;
+      tracked.y = e.clientY;
+
+      if (activePointers.size >= 2) {
+        const [a, b] = Array.from(activePointers.values());
+        const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+        if (pinchStartDist > 0) {
+          followSpanBarsRef.current = clampFollowBars(pinchStartSpan * (pinchStartDist / dist));
+          syncFollowViewport();
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+
+      const moved = Math.hypot(e.clientX - tracked.startX, e.clientY - tracked.startY);
+      if (moved > DRAG_SLOP) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
+    const onPointerEnd = (e: PointerEvent) => {
+      activePointers.delete(e.pointerId);
+      if (activePointers.size < 2) {
+        pinchStartDist = 0;
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (!isCanvasTarget(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.deltaY === 0) return;
+      const factor = Math.exp(e.deltaY * 0.0018);
+      followSpanBarsRef.current = clampFollowBars(followSpanBarsRef.current * factor);
+      syncFollowViewport();
+    };
+
+    host.addEventListener('pointerdown', onPointerDown, true);
+    host.addEventListener('pointermove', onPointerMove, { capture: true, passive: false });
+    host.addEventListener('pointerup', onPointerEnd, true);
+    host.addEventListener('pointercancel', onPointerEnd, true);
+    host.addEventListener('wheel', onWheel, { capture: true, passive: false });
+
+    return () => {
+      host.removeEventListener('pointerdown', onPointerDown, true);
+      host.removeEventListener('pointermove', onPointerMove, true);
+      host.removeEventListener('pointerup', onPointerEnd, true);
+      host.removeEventListener('pointercancel', onPointerEnd, true);
+      host.removeEventListener('wheel', onWheel, true);
+    };
+  }, [replayState.active, followLock, isPickingCutPoint, activeLayout, applyFollowPriceScale, syncFollowViewport]);
 
   // Live theme sync without tearing down the Vela workspace
   useEffect(() => {
@@ -1309,7 +1578,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       {(replayPanelOpen || replayState.active) && (
         <div
           data-testid="vela-replay-toolbar"
-          className="shrink-0 px-3 sm:px-4 py-1.5 bg-white dark:bg-[#0B0D11] border-b border-[#E4E4E7] dark:border-[#20252D] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 text-[11px] select-none"
+          className="shrink-0 px-3 sm:px-4 py-1.5 bg-white dark:bg-[#0B0D11] border-b border-[#E4E4E7] dark:border-[#20252D] flex flex-col lg:flex-row lg:items-center lg:justify-between gap-1.5 text-[11px] select-none"
         >
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
             <button
@@ -1428,31 +1697,90 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     </button>
                   ))}
                 </div>
-
-                <button
-                  type="button"
-                  data-testid="vela-replay-stop"
-                  onClick={handleReplayStop}
-                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-[#E11D48] dark:text-[#E05260] font-medium cursor-pointer touch-manipulation whitespace-nowrap shrink-0"
-                >
-                  <Square className="h-2.5 w-2.5 fill-current" />
-                  <span>{tr('Selesai', 'Stop')}</span>
-                </button>
               </>
             )}
           </div>
 
-          <div className="flex items-center justify-between sm:justify-end gap-2 text-[11px] shrink-0">
+          <div className="flex items-center justify-between lg:justify-end gap-2 text-[11px] shrink-0">
             {replayState.active ? (
-              <div className="flex items-center gap-1.5 font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
-                <span className="font-medium text-[#0F172A] dark:text-[#F2F4F7]">
-                  {formatReplayCursorWib(replayState.cursorTime, isEn)}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {tr(`Sisa ${replayState.remaining} bar`, `${replayState.remaining} bars left`)}
-                </span>
-              </div>
+              <>
+                <div className="flex items-center gap-1.5 min-w-0 font-mono-numbers tabular-nums text-[10.5px] sm:text-[11px] text-[#526071] dark:text-[#929BA9]">
+                  <span className="font-medium text-[#0F172A] dark:text-[#F2F4F7] whitespace-nowrap truncate">
+                    {formatReplayCursorWib(replayState.cursorTime, isEn)}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="whitespace-nowrap sm:hidden">
+                    {replayState.remaining} bar
+                  </span>
+                  <span className="whitespace-nowrap hidden sm:inline">
+                    {tr(`Sisa ${replayState.remaining} bar`, `${replayState.remaining} bars left`)}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="inline-flex items-center h-7 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] overflow-hidden shrink-0">
+                    <button
+                      type="button"
+                      data-testid="vela-replay-follow-lock"
+                      onClick={handleToggleFollowLock}
+                      title={
+                        followLock
+                          ? tr(
+                              'Kamera terkunci mengikuti candle aktif (hanya zoom). Ketuk untuk pan bebas.',
+                              'Camera locked to follow active bar (zoom only). Tap for free pan.'
+                            )
+                          : tr(
+                              'Aktifkan kunci kamera mengikuti candle aktif',
+                              'Enable camera follow lock on active bar'
+                            )
+                      }
+                      className={`inline-flex items-center gap-1 h-full px-2 text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
+                        followLock
+                          ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
+                          : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                      }`}
+                    >
+                      {followLock ? (
+                        <Lock className="h-3 w-3 stroke-[1.75] shrink-0" />
+                      ) : (
+                        <Unlock className="h-3 w-3 stroke-[1.75] shrink-0" />
+                      )}
+                      <span>Follow</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="vela-replay-zoom-out"
+                      onClick={() => handleFollowZoom(1.28)}
+                      aria-label={tr('Perkecil candle', 'Zoom out candles')}
+                      title={tr('Zoom out candle', 'Zoom out candles')}
+                      className="inline-flex items-center justify-center h-full w-6 border-l border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] cursor-pointer touch-manipulation"
+                    >
+                      <ZoomOut className="h-3 w-3 stroke-[1.75]" />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="vela-replay-zoom-in"
+                      onClick={() => handleFollowZoom(0.78)}
+                      aria-label={tr('Perbesar candle', 'Zoom in candles')}
+                      title={tr('Zoom in candle', 'Zoom in candles')}
+                      className="inline-flex items-center justify-center h-full w-6 border-l border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] cursor-pointer touch-manipulation"
+                    >
+                      <ZoomIn className="h-3 w-3 stroke-[1.75]" />
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="vela-replay-stop"
+                    onClick={handleReplayStop}
+                    className="inline-flex items-center gap-1 h-7 px-2 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-[#E11D48] dark:text-[#E05260] font-medium cursor-pointer touch-manipulation whitespace-nowrap shrink-0"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" />
+                    <span className="hidden sm:inline">{tr('Selesai', 'Stop')}</span>
+                    <span className="sm:hidden">Stop</span>
+                  </button>
+                </div>
+              </>
             ) : replayMessage ? (
               <span className="text-[#D97706] dark:text-[#F59E0B]">{replayMessage}</span>
             ) : (

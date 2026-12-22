@@ -2846,6 +2846,44 @@ export interface VelaWalkForwardEvaluation {
   structureBreakLines: SmcStructureBreakLine[];
   evaluatedStartTimeMs: number;
   evaluatedEndTimeMs: number;
+  nextCache?: VelaWalkForwardCache;
+}
+
+export interface VelaWalkForwardCache {
+  ticker: string;
+  timeframe: string;
+  isReplay: boolean;
+  offsetIndex: number;
+  maxSlPips: number;
+  filterDeadSession: boolean;
+  prevBarCount: number;
+  firstBarTimeMs: number;
+  midBarIndex: number;
+  midBarTimeMs: number;
+  midBarClose: number;
+  offsetBarTimeMs: number;
+  offsetBarClose: number;
+  prevDetectionEndExclusive: number;
+  prevCheckedLastBarTimeMs: number;
+  prevCheckedLastBarOpen: number;
+  prevCheckedLastBarHigh: number;
+  prevCheckedLastBarLow: number;
+  prevCheckedLastBarClose: number;
+  m15ClosedContextCache: Map<number, M15StructureContext>;
+  m15ClosedCount: number;
+  m15FirstBarTimeMs: number;
+  m15MidBarIndex: number;
+  m15MidBarTimeMs: number;
+  m15MidBarClose: number;
+  m15LastClosedBarTimeMs: number;
+  m15LastClosedBarClose: number;
+  canonicalCandidates: RawCandidateSignal[];
+  resolvedActiveTradeUntilBar: number;
+  cooldownUntilBySide: { BUY: number; SELL: number };
+  activeTailCandidateIndex: number | null;
+  cachedAppTradingMode: TradingConfluenceMode;
+  cachedLiveAppStats: VelaSmcSnrSnapshot['liveAppStats'];
+  cachedLiveAppTierStats: VelaTierStatsGroup;
 }
 
 /**
@@ -2869,6 +2907,7 @@ export function evaluateVelaSmcSnrWalkForward(params: {
   appTradingModeOverride?: TradingConfluenceMode;
   appMt5OffsetOverride?: number;
   liveAppRecordsOverride?: SmcStoredSignalRecord[];
+  cache?: VelaWalkForwardCache | null;
 }): VelaWalkForwardEvaluation {
   const {
     bars,
@@ -2879,6 +2918,7 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     settings,
     dismissedIds,
     viewportRange,
+    cache: prevCache,
   } = params;
 
   const cleanTicker = normalizeVelaTickerKey(ticker);
@@ -2908,10 +2948,21 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     highRisk: emptyBucket,
   };
   const isGoldXau = cleanTicker === 'XAUUSD';
+  const canReuseLiveAppStats =
+    isReplay &&
+    prevCache != null &&
+    prevCache.ticker === cleanTicker &&
+    prevCache.cachedAppTradingMode === appTradingMode;
   const liveAppStats = isGoldXau
-    ? computeLiveAppWrStats(appTradingMode)
+    ? canReuseLiveAppStats
+      ? prevCache.cachedLiveAppStats
+      : computeLiveAppWrStats(appTradingMode)
     : { all: emptyBucket, smc: emptyBucket, snr: emptyBucket };
-  const liveAppTierStats = isGoldXau ? computeLiveAppTierStats(appTradingMode) : emptyTierStats;
+  const liveAppTierStats = isGoldXau
+    ? canReuseLiveAppStats
+      ? prevCache.cachedLiveAppTierStats
+      : computeLiveAppTierStats(appTradingMode)
+    : emptyTierStats;
 
   if (bars.length < 45) {
     return {
@@ -3032,11 +3083,13 @@ export function evaluateVelaSmcSnrWalkForward(params: {
 
   // STAGE 1: Canonical M15 Structure -> M5 Execution Setup Detection
   // 100% invariant to defaultTarget (TP1/TP2/TP Max), Auto-BE toggle, visual settings, and strategy display filter!
-  const canonicalCandidates: RawCandidateSignal[] = [];
+  let canonicalCandidates: RawCandidateSignal[] = [];
 
   // Stateful canonical EA position tracker (strictly sequential — zero lookahead, zero spam stacking!)
   let activeTradeUntilBar = -1;
-  const cooldownUntilBySide: Record<'BUY' | 'SELL', number> = { BUY: -1, SELL: -1 };
+  let resolvedActiveTradeUntilBar = -1;
+  let cooldownUntilBySide: Record<'BUY' | 'SELL', number> = { BUY: -1, SELL: -1 };
+  let activeTailCandidateIndex: number | null = null;
 
   // In Live mode, detect new setups ONLY on strictly CLOSED M5 candles (prevents mid-candle repaint/flicker).
   // In Replay mode, the rightmost bar is already a closed historical candle.
@@ -3046,12 +3099,31 @@ export function evaluateVelaSmcSnrWalkForward(params: {
 
   // Execution signals & position boxes are strictly generated on M5 ONLY (M15+ displays M15 structure zones only)
   let sharedM15Data: M15ResampledData | null = null;
-  const m15Cache = new Map<number, M15StructureContext>();
+  let m15ClosedContextCache = new Map<number, M15StructureContext>();
+  let m15CacheMeta: {
+    closedCount: number;
+    firstBarTimeMs: number;
+    midBarIndex: number;
+    midBarTimeMs: number;
+    midBarClose: number;
+    lastClosedBarTimeMs: number;
+    lastClosedBarClose: number;
+  } | null = null;
+  const m15LocalCache = new Map<number, M15StructureContext>();
   const getSharedM15Context = (m15Data: M15ResampledData, m15Idx: number): M15StructureContext => {
-    let ctx = m15Cache.get(m15Idx);
+    // Only strictly closed M15 bars (<= length - 2) are immutable and eligible for cross-step caching.
+    const isClosedM15Bar = m15Idx <= m15Data.m15Bars.length - 2;
+    if (isClosedM15Bar) {
+      const cached = m15ClosedContextCache.get(m15Idx);
+      if (cached) return cached;
+      const computed = evaluateM15StructureAtIndex(m15Data, m15Idx);
+      m15ClosedContextCache.set(m15Idx, computed);
+      return computed;
+    }
+    let ctx = m15LocalCache.get(m15Idx);
     if (!ctx) {
       ctx = evaluateM15StructureAtIndex(m15Data, m15Idx);
-      m15Cache.set(m15Idx, ctx);
+      m15LocalCache.set(m15Idx, ctx);
     }
     return ctx;
   };
@@ -3060,8 +3132,134 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     const m15Data = buildIncrementalM15Data(bars);
     sharedM15Data = m15Data;
 
+    const currentClosedM15Count = Math.max(0, m15Data.m15Bars.length - 1);
+    const canReuseM15Cache =
+      prevCache != null &&
+      prevCache.ticker === cleanTicker &&
+      prevCache.timeframe === timeframe &&
+      prevCache.m15ClosedCount > 0 &&
+      currentClosedM15Count >= prevCache.m15ClosedCount &&
+      m15Data.m15Bars[0].time === prevCache.m15FirstBarTimeMs &&
+      m15Data.m15Bars[prevCache.m15MidBarIndex]?.time === prevCache.m15MidBarTimeMs &&
+      m15Data.m15Bars[prevCache.m15MidBarIndex]?.close === prevCache.m15MidBarClose &&
+      m15Data.m15Bars[prevCache.m15ClosedCount - 1].time === prevCache.m15LastClosedBarTimeMs &&
+      m15Data.m15Bars[prevCache.m15ClosedCount - 1].close === prevCache.m15LastClosedBarClose;
+
+    if (canReuseM15Cache) {
+      m15ClosedContextCache = prevCache.m15ClosedContextCache;
+      // Keep cache bounded on long multi-month sessions by pruning far-left entries behind offsetIndex.
+      if (m15ClosedContextCache.size > 4000) {
+        const keepFloorIdx = Math.max(0, m15Data.barToClosedM15Idx[offsetIndex] - 2);
+        for (const k of m15ClosedContextCache.keys()) {
+          if (k < keepFloorIdx) {
+            m15ClosedContextCache.delete(k);
+          }
+        }
+      }
+    }
+
+    if (currentClosedM15Count > 0) {
+      const m15MidIdx = Math.floor(currentClosedM15Count / 2);
+      const m15LastClosed = m15Data.m15Bars[currentClosedM15Count - 1];
+      m15CacheMeta = {
+        closedCount: currentClosedM15Count,
+        firstBarTimeMs: m15Data.m15Bars[0].time,
+        midBarIndex: m15MidIdx,
+        midBarTimeMs: m15Data.m15Bars[m15MidIdx].time,
+        midBarClose: m15Data.m15Bars[m15MidIdx].close,
+        lastClosedBarTimeMs: m15LastClosed.time,
+        lastClosedBarClose: m15LastClosed.close,
+      };
+    }
+
     const m5ConfluenceAll = toConfluenceCandles(bars);
-    const startGlobalIdx = Math.max(offsetIndex + minLookback, minLookback);
+    const baseStartGlobalIdx = Math.max(offsetIndex + minLookback, minLookback);
+    let startGlobalIdx = baseStartGlobalIdx;
+
+    // Strictly deterministic Stage 1 incremental resume for forward Replay appends.
+    // Falls back immediately to a full scan on rewind, seek, backfill, viewport shift, or setting changes.
+    const checkedLastBar =
+      prevCache != null && prevCache.prevDetectionEndExclusive > 0
+        ? bars[prevCache.prevDetectionEndExclusive - 1]
+        : null;
+    const canResumeStage1 =
+      isReplay &&
+      evalEndExclusive === bars.length &&
+      prevCache != null &&
+      prevCache.isReplay === true &&
+      prevCache.ticker === cleanTicker &&
+      prevCache.timeframe === timeframe &&
+      prevCache.offsetIndex === offsetIndex &&
+      prevCache.maxSlPips === settings.maxSlPips &&
+      prevCache.filterDeadSession === settings.filterDeadSession &&
+      bars.length >= prevCache.prevBarCount &&
+      detectionEndExclusive >= prevCache.prevDetectionEndExclusive &&
+      bars[0].time === prevCache.firstBarTimeMs &&
+      bars[prevCache.midBarIndex]?.time === prevCache.midBarTimeMs &&
+      bars[prevCache.midBarIndex]?.close === prevCache.midBarClose &&
+      bars[offsetIndex]?.time === prevCache.offsetBarTimeMs &&
+      bars[offsetIndex]?.close === prevCache.offsetBarClose &&
+      checkedLastBar != null &&
+      checkedLastBar.time === prevCache.prevCheckedLastBarTimeMs &&
+      checkedLastBar.open === prevCache.prevCheckedLastBarOpen &&
+      checkedLastBar.high === prevCache.prevCheckedLastBarHigh &&
+      checkedLastBar.low === prevCache.prevCheckedLastBarLow &&
+      checkedLastBar.close === prevCache.prevCheckedLastBarClose;
+
+    if (canResumeStage1 && prevCache) {
+      canonicalCandidates = prevCache.canonicalCandidates.slice();
+      resolvedActiveTradeUntilBar = prevCache.resolvedActiveTradeUntilBar;
+      activeTradeUntilBar = resolvedActiveTradeUntilBar;
+      cooldownUntilBySide = {
+        BUY: prevCache.cooldownUntilBySide.BUY,
+        SELL: prevCache.cooldownUntilBySide.SELL,
+      };
+      activeTailCandidateIndex = prevCache.activeTailCandidateIndex;
+      startGlobalIdx = Math.max(baseStartGlobalIdx, prevCache.prevDetectionEndExclusive);
+
+      if (
+        activeTailCandidateIndex !== null &&
+        activeTailCandidateIndex >= 0 &&
+        activeTailCandidateIndex < canonicalCandidates.length
+      ) {
+        const tailCand = canonicalCandidates[activeTailCandidateIndex];
+        const tailLock = evaluateSignalLifecycleOnBars(
+          tailCand,
+          bars,
+          'TP2',
+          cleanTicker,
+          limitExpiryBars,
+          false,
+          true
+        );
+
+        if (
+          tailLock.status === 'WIN' ||
+          tailLock.status === 'LOSS' ||
+          tailLock.status === 'BREAKEVEN'
+        ) {
+          resolvedActiveTradeUntilBar = tailLock.closedBarIndex ?? tailCand.createdBarIndex;
+          activeTradeUntilBar = resolvedActiveTradeUntilBar;
+          if (tailLock.status === 'LOSS') {
+            cooldownUntilBySide[tailLock.direction] =
+              resolvedActiveTradeUntilBar + postSlCooldownBars;
+          } else {
+            cooldownUntilBySide[tailLock.direction] =
+              resolvedActiveTradeUntilBar + postWinCooldownBars;
+          }
+          activeTailCandidateIndex = null;
+          startGlobalIdx = Math.max(tailCand.createdBarIndex + 1, resolvedActiveTradeUntilBar + 1);
+        } else if (tailLock.status === 'RUNNING' || tailLock.status === 'PENDING') {
+          activeTradeUntilBar = bars.length;
+          startGlobalIdx = detectionEndExclusive;
+        } else {
+          // EXPIRED or INVALIDATED: preserve tailCand in canonicalCandidates and resume right after its creation bar
+          // (at most limitExpiryBars = 8 bars back) so Stage 1 matches the full walk-forward scan identically.
+          activeTailCandidateIndex = null;
+          startGlobalIdx = Math.max(baseStartGlobalIdx, tailCand.createdBarIndex + 1);
+        }
+      }
+    }
 
     for (let globalIdx = startGlobalIdx; globalIdx < detectionEndExclusive; globalIdx++) {
       // Skip while an earlier canonical M5 position is still actively running (EA anti-spam rule)
@@ -3410,7 +3608,9 @@ export function evaluateVelaSmcSnrWalkForward(params: {
           canonicalLock.status === 'LOSS' ||
           canonicalLock.status === 'BREAKEVEN'
         ) {
-          activeTradeUntilBar = canonicalLock.closedBarIndex ?? globalIdx;
+          resolvedActiveTradeUntilBar = canonicalLock.closedBarIndex ?? globalIdx;
+          activeTradeUntilBar = resolvedActiveTradeUntilBar;
+          activeTailCandidateIndex = null;
           if (canonicalLock.status === 'LOSS') {
             cooldownUntilBySide[canonicalLock.direction] = activeTradeUntilBar + postSlCooldownBars;
           } else {
@@ -3418,6 +3618,9 @@ export function evaluateVelaSmcSnrWalkForward(params: {
           }
         } else if (canonicalLock.status === 'RUNNING' || canonicalLock.status === 'PENDING') {
           activeTradeUntilBar = bars.length;
+          activeTailCandidateIndex = canonicalCandidates.length - 1;
+        } else {
+          activeTailCandidateIndex = null;
         }
       }
     }
@@ -3844,6 +4047,51 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     updatedAt: Date.now(),
   };
 
+  let nextCache: VelaWalkForwardCache | undefined;
+  if (scalpingTf && m15CacheMeta && detectionEndExclusive > 0 && evalEndExclusive === bars.length) {
+    const midBarIndex = Math.floor(bars.length / 2);
+    const checkedLastBar = bars[detectionEndExclusive - 1];
+    nextCache = {
+      ticker: cleanTicker,
+      timeframe,
+      isReplay,
+      offsetIndex,
+      maxSlPips: settings.maxSlPips,
+      filterDeadSession: settings.filterDeadSession,
+      prevBarCount: bars.length,
+      firstBarTimeMs: bars[0].time,
+      midBarIndex,
+      midBarTimeMs: bars[midBarIndex].time,
+      midBarClose: bars[midBarIndex].close,
+      offsetBarTimeMs: bars[offsetIndex].time,
+      offsetBarClose: bars[offsetIndex].close,
+      prevDetectionEndExclusive: detectionEndExclusive,
+      prevCheckedLastBarTimeMs: checkedLastBar.time,
+      prevCheckedLastBarOpen: checkedLastBar.open,
+      prevCheckedLastBarHigh: checkedLastBar.high,
+      prevCheckedLastBarLow: checkedLastBar.low,
+      prevCheckedLastBarClose: checkedLastBar.close,
+      m15ClosedContextCache,
+      m15ClosedCount: m15CacheMeta.closedCount,
+      m15FirstBarTimeMs: m15CacheMeta.firstBarTimeMs,
+      m15MidBarIndex: m15CacheMeta.midBarIndex,
+      m15MidBarTimeMs: m15CacheMeta.midBarTimeMs,
+      m15MidBarClose: m15CacheMeta.midBarClose,
+      m15LastClosedBarTimeMs: m15CacheMeta.lastClosedBarTimeMs,
+      m15LastClosedBarClose: m15CacheMeta.lastClosedBarClose,
+      canonicalCandidates,
+      resolvedActiveTradeUntilBar,
+      cooldownUntilBySide: {
+        BUY: cooldownUntilBySide.BUY,
+        SELL: cooldownUntilBySide.SELL,
+      },
+      activeTailCandidateIndex,
+      cachedAppTradingMode: appTradingMode,
+      cachedLiveAppStats: liveAppStats,
+      cachedLiveAppTierStats: liveAppTierStats,
+    };
+  }
+
   return {
     snapshot,
     activeSmcZones,
@@ -3852,6 +4100,7 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     structureBreakLines,
     evaluatedStartTimeMs,
     evaluatedEndTimeMs,
+    nextCache,
   };
 }
 
@@ -4461,6 +4710,8 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
   private lastComputedBarCount = 0;
   private lastComputedLastTimeMs = 0;
   private lastComputeWallMs = 0;
+  private lastComputeDurationMs = 0;
+  private evalCache: VelaWalkForwardCache | null = null;
   private viewportTimer: ReturnType<typeof setTimeout> | null = null;
   private replayTimer: ReturnType<typeof setTimeout> | null = null;
   private suspended = false;
@@ -4498,6 +4749,8 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
     this.lastComputedBarCount = 0;
     this.lastComputedLastTimeMs = 0;
     this.lastComputeWallMs = 0;
+    this.lastComputeDurationMs = 0;
+    this.evalCache = null;
     this.clearViewportTimer();
     this.clearReplayTimer();
     this.settings = normalizeVelaSmcSnrSettings(initialInputs);
@@ -4521,18 +4774,20 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
       return;
     }
 
-    // During high-speed Replay (e.g. 8x / 16x / 32x), coalesce rapid consecutive candle frames (~240ms)
-    // with a trailing flush so candle playback stays fluid and the final paused bar is always synced.
+    // During high-speed Replay (e.g. 8x / 16x / 32x), coalesce rapid consecutive frames adaptively
+    // based on actual incremental compute cost (60ms floor once cached, capped at 240ms on slow devices)
+    // with a trailing flush so playback stays fluid and the final paused bar is always synced.
     if (!this.ctx.live && this.lastComputeWallMs > 0) {
+      const targetCooldownMs = Math.min(240, Math.max(60, Math.ceil(this.lastComputeDurationMs * 2)));
       const elapsed = Date.now() - this.lastComputeWallMs;
-      if (elapsed < 240) {
+      if (elapsed < targetCooldownMs) {
         if (this.replayTimer === null) {
           this.replayTimer = setTimeout(() => {
             this.replayTimer = null;
             if (!this.suspended && this.ctx) {
               this.recompute();
             }
-          }, Math.max(40, 240 - elapsed));
+          }, Math.max(16, targetCooldownMs - elapsed));
         }
         return;
       }
@@ -4628,6 +4883,8 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
     this.replayAnchorTimeMs = null;
     this.lastViewport = null;
     this.lastEvaluation = null;
+    this.evalCache = null;
+    this.lastComputeDurationMs = 0;
   }
 
   private emitFromEvaluation(evaluation: VelaWalkForwardEvaluation, bars: readonly OHLCV[]): void {
@@ -4671,6 +4928,11 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
       this.replayAnchorTimeMs = null;
     }
 
+    const computeStartMs =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+
     const evaluation = evaluateVelaSmcSnrWalkForward({
       bars,
       ticker: ctx.symbol,
@@ -4680,8 +4942,16 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
       settings: this.settings,
       dismissedIds: this.dismissedIds,
       viewportRange: this.lastViewport,
+      cache: this.evalCache,
     });
 
+    const computeEndMs =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+    this.lastComputeDurationMs = Math.max(0, computeEndMs - computeStartMs);
+
+    this.evalCache = evaluation.nextCache ?? null;
     this.lastEvaluation = evaluation;
     this.lastComputedBarCount = bars.length;
     this.lastComputedLastTimeMs = bars.length > 0 ? bars[bars.length - 1].time : 0;
