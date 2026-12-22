@@ -29,16 +29,22 @@ const STORAGE_KEY = 'vlo_app_notifications_v1';
 const MAX_NOTIFICATIONS = 25;
 export const NOTIFICATIONS_UPDATED_EVENT = 'vlo-notifications-updated';
 
+function resolveNotificationStorageKey(scopeKey?: string): string {
+  const clean = (scopeKey || '').trim();
+  return clean ? `${STORAGE_KEY}_${clean}` : STORAGE_KEY;
+}
+
 function safeEmitUpdated(): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(NOTIFICATIONS_UPDATED_EVENT));
   }
 }
 
-export function loadAppNotifications(): AppNotificationItem[] {
+export function loadAppNotifications(scopeKey?: string): AppNotificationItem[] {
   if (typeof window === 'undefined') return [];
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const key = resolveNotificationStorageKey(scopeKey);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -53,11 +59,11 @@ export function loadAppNotifications(): AppNotificationItem[] {
   }
 }
 
-function saveAppNotifications(items: AppNotificationItem[]): AppNotificationItem[] {
+function saveAppNotifications(items: AppNotificationItem[], scopeKey?: string): AppNotificationItem[] {
   const capped = items.slice(0, MAX_NOTIFICATIONS);
   if (typeof window !== 'undefined') {
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(capped));
+      window.localStorage.setItem(resolveNotificationStorageKey(scopeKey), JSON.stringify(capped));
     } catch {
       // Ignore storage quota errors gracefully
     }
@@ -69,9 +75,10 @@ function saveAppNotifications(items: AppNotificationItem[]): AppNotificationItem
 export function pushAppNotification(
   input: Omit<AppNotificationItem, 'id' | 'createdAt' | 'read'> & {
     createdAt?: string;
-  }
+  },
+  scopeKey?: string
 ): AppNotificationItem | null {
-  const existing = loadAppNotifications();
+  const existing = loadAppNotifications(scopeKey);
 
   if (input.dedupeKey && existing.some((item) => item.dedupeKey === input.dedupeKey)) {
     return null;
@@ -91,7 +98,7 @@ export function pushAppNotification(
     dedupeKey: input.dedupeKey,
   };
 
-  saveAppNotifications([nextItem, ...existing]);
+  saveAppNotifications([nextItem, ...existing], scopeKey);
   if (input.category === 'news') {
     if (input.tone === 'negative') {
       playErrorTone();
@@ -102,8 +109,8 @@ export function pushAppNotification(
   return nextItem;
 }
 
-export function markNotificationRead(id: string): AppNotificationItem[] {
-  const current = loadAppNotifications();
+export function markNotificationRead(id: string, scopeKey?: string): AppNotificationItem[] {
+  const current = loadAppNotifications(scopeKey);
   let changed = false;
   const next = current.map((item) => {
     if (item.id === id && !item.read) {
@@ -112,18 +119,18 @@ export function markNotificationRead(id: string): AppNotificationItem[] {
     }
     return item;
   });
-  return changed ? saveAppNotifications(next) : current;
+  return changed ? saveAppNotifications(next, scopeKey) : current;
 }
 
-export function markAllNotificationsRead(): AppNotificationItem[] {
-  const current = loadAppNotifications();
+export function markAllNotificationsRead(scopeKey?: string): AppNotificationItem[] {
+  const current = loadAppNotifications(scopeKey);
   const hasUnread = current.some((item) => !item.read);
   if (!hasUnread) return current;
-  return saveAppNotifications(current.map((item) => ({ ...item, read: true })));
+  return saveAppNotifications(current.map((item) => ({ ...item, read: true })), scopeKey);
 }
 
-export function clearAppNotifications(): AppNotificationItem[] {
-  return saveAppNotifications([]);
+export function clearAppNotifications(scopeKey?: string): AppNotificationItem[] {
+  return saveAppNotifications([], scopeKey);
 }
 
 function formatPriceCompact(value?: number): string | null {
@@ -144,7 +151,8 @@ export function pushTradeNotification(
   trade: Trade,
   action: 'created' | 'updated',
   previousTrade?: Trade | null,
-  isEn = false
+  isEn = false,
+  scopeKey?: string
 ): AppNotificationItem | null {
   const meta = decodeLifecycleMetaFromExecutionNotes(trade.executionNotes);
   const prevMeta = previousTrade
@@ -288,12 +296,13 @@ export function pushTradeNotification(
     tone,
     tradeId: trade.id,
     targetTab: 'detail',
-  });
+  }, scopeKey);
 }
 
 export function pushBatchTradesNotification(
   trades: Trade[],
-  isEn = false
+  isEn = false,
+  scopeKey?: string
 ): AppNotificationItem | null {
   if (!Array.isArray(trades) || trades.length === 0) return null;
   const count = trades.length;
@@ -315,12 +324,13 @@ export function pushBatchTradesNotification(
     meta: isEn ? 'Batch Import · Trade Log' : 'Scan Keseluruhan · Jurnal',
     tone: totalNet >= 0 ? 'positive' : 'negative',
     targetTab: 'trades',
-  });
+  }, scopeKey);
 }
 
 export function pushMacroNewsShortNotification(
   snapshot: MacroNewsSnapshot,
-  isEn = false
+  isEn = false,
+  scopeKey?: string
 ): AppNotificationItem | null {
   if (!snapshot) return null;
 
@@ -409,7 +419,7 @@ export function pushMacroNewsShortNotification(
     tone,
     targetTab: 'macro-news',
     dedupeKey,
-  });
+  }, scopeKey);
 }
 
 export function formatRelativeNotificationTime(iso: string, isEn = false): string {

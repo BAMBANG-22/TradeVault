@@ -672,6 +672,38 @@ export function mapDatabaseRowToTrade(row: any): Trade {
   const session = row.trading_session || row.session || 'London';
   const rawDateStr = row.trade_date || row.date_time || row.created_at || new Date();
   const dateStr = normalizeTradeDateTimeLocal(rawDateStr);
+  const lifecycleMeta = decodeLifecycleMetaFromExecutionNotes(meta.executionNotes);
+  const resolvedAccountId =
+    (typeof meta.accountId === 'string' && meta.accountId.trim()) ||
+    (typeof lifecycleMeta.accountId === 'string' && lifecycleMeta.accountId.trim()) ||
+    undefined;
+  const resolvedPlaybookId =
+    (typeof meta.playbookId === 'string' && meta.playbookId.trim()) ||
+    (typeof lifecycleMeta.playbookId === 'string' && lifecycleMeta.playbookId.trim()) ||
+    undefined;
+  const resolvedMistakeTags =
+    Array.isArray(meta.mistakeTags) && meta.mistakeTags.length > 0
+      ? meta.mistakeTags
+      : Array.isArray(lifecycleMeta.mistakeTags) && lifecycleMeta.mistakeTags.length > 0
+      ? lifecycleMeta.mistakeTags
+      : undefined;
+  const resolvedEmotionTag =
+    (typeof meta.emotionTag === 'string' && meta.emotionTag.trim()) ||
+    (typeof lifecycleMeta.emotionTag === 'string' && lifecycleMeta.emotionTag.trim()) ||
+    undefined;
+  const resolvedChecklistPassed =
+    typeof meta.checklistPassed === 'boolean'
+      ? meta.checklistPassed
+      : typeof lifecycleMeta.checklistPassed === 'boolean'
+      ? lifecycleMeta.checklistPassed
+      : undefined;
+  const resolvedRuleCompliant =
+    typeof meta.ruleCompliant === 'boolean'
+      ? meta.ruleCompliant
+      : typeof lifecycleMeta.ruleCompliant === 'boolean'
+      ? lifecycleMeta.ruleCompliant
+      : undefined;
+  const resolvedCloseFx = meta.closeExchangeRate || lifecycleMeta.closeExchangeRate || undefined;
 
   return {
     id: displayId,
@@ -699,7 +731,13 @@ export function mapDatabaseRowToTrade(row: any): Trade {
     postTradeEvaluation: meta.postTradeEvaluation || undefined,
     disciplineRating,
     executionNotes: meta.executionNotes || undefined,
-    closeExchangeRate: meta.closeExchangeRate || undefined,
+    closeExchangeRate: resolvedCloseFx,
+    accountId: resolvedAccountId,
+    playbookId: resolvedPlaybookId,
+    mistakeTags: resolvedMistakeTags,
+    emotionTag: resolvedEmotionTag,
+    checklistPassed: resolvedChecklistPassed,
+    ruleCompliant: resolvedRuleCompliant,
     isDemo,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -2260,7 +2298,7 @@ export async function fetchSettingsFromSupabase(userId: string): Promise<AppSett
 
     if (error || !data) return null;
 
-    return mergeWithExistingSettings(loadStoredSettings(cleanUserId), {
+    const extendedPatch: Partial<AppSettings> = {
       currency: data.currency,
       currencySymbol: data.currency_symbol,
       startingBalance: Number(data.starting_balance),
@@ -2272,7 +2310,37 @@ export async function fetchSettingsFromSupabase(userId: string): Promise<AppSett
       maxDailyLossAmount: Number(data.max_daily_loss_amount),
       maxConsecutiveLossLimit: Number(data.max_consecutive_loss_limit),
       targetMonthlyReturnPercent: Number(data.target_monthly_return_percent),
-    });
+    };
+
+    if (Number.isFinite(Number(data.xauusd_pip_size)) && Number(data.xauusd_pip_size) > 0) {
+      extendedPatch.xauusdPipSize = Number(data.xauusd_pip_size);
+    }
+    if (data.risk_capital_basis === 'EQUITY' || data.risk_capital_basis === 'BALANCE') {
+      extendedPatch.riskCapitalBasis = data.risk_capital_basis;
+    }
+    if (Array.isArray(data.accounts)) {
+      extendedPatch.accounts = data.accounts;
+    }
+    if (typeof data.active_account_id === 'string' && data.active_account_id.trim()) {
+      extendedPatch.activeAccountId = data.active_account_id.trim();
+    }
+    if (Array.isArray(data.capital_transactions)) {
+      extendedPatch.capitalTransactions = data.capital_transactions;
+    }
+    if (data.total_deposits !== undefined && data.total_deposits !== null && Number.isFinite(Number(data.total_deposits))) {
+      extendedPatch.totalDeposits = Number(data.total_deposits);
+    }
+    if (data.total_withdrawals !== undefined && data.total_withdrawals !== null && Number.isFinite(Number(data.total_withdrawals))) {
+      extendedPatch.totalWithdrawals = Number(data.total_withdrawals);
+    }
+    if (Array.isArray(data.pre_trade_checklist)) {
+      extendedPatch.preTradeChecklist = data.pre_trade_checklist;
+    }
+    if (Array.isArray(data.playbooks)) {
+      extendedPatch.playbooks = data.playbooks;
+    }
+
+    return mergeWithExistingSettings(loadStoredSettings(cleanUserId), extendedPatch);
   } catch (err) {
     console.error('Failed to fetch settings from Supabase:', err);
     return null;
@@ -2325,12 +2393,23 @@ export async function loadUserSettingsWithFallback(
 /**
  * Save user account settings to Supabase
  */
+export function isMissingColumnSchemaError(error: any): boolean {
+  if (!error) return false;
+  const code = String(error.code || '').toUpperCase();
+  const message = String(error.message || error.details || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    /column .* does not exist|could not find .* column|schema cache/.test(message)
+  );
+}
+
 export async function saveSettingsToSupabase(settings: AppSettings, userId: string): Promise<boolean> {
   const client = getSupabase();
   if (!client) return false;
 
   try {
-    const payload = {
+    const legacyPayload = {
       user_id: userId,
       currency: settings.currency,
       currency_symbol: settings.currencySymbol,
@@ -2346,11 +2425,38 @@ export async function saveSettingsToSupabase(settings: AppSettings, userId: stri
       updated_at: new Date().toISOString(),
     };
 
+    const extendedPayload = {
+      ...legacyPayload,
+      xauusd_pip_size: settings.xauusdPipSize ?? 0.1,
+      risk_capital_basis: settings.riskCapitalBasis ?? 'EQUITY',
+      accounts: Array.isArray(settings.accounts) ? settings.accounts : null,
+      active_account_id: settings.activeAccountId ?? 'ALL',
+      capital_transactions: Array.isArray(settings.capitalTransactions)
+        ? settings.capitalTransactions
+        : null,
+      total_deposits: settings.totalDeposits ?? 0,
+      total_withdrawals: settings.totalWithdrawals ?? 0,
+      pre_trade_checklist: Array.isArray(settings.preTradeChecklist)
+        ? settings.preTradeChecklist
+        : null,
+      playbooks: Array.isArray(settings.playbooks) ? settings.playbooks : null,
+    };
+
     const { error } = await client
       .from('user_settings')
-      .upsert(payload, { onConflict: 'user_id' });
+      .upsert(extendedPayload, { onConflict: 'user_id' });
 
-    return !error;
+    if (!error) return true;
+
+    // Graceful fallback if live Supabase DB has not yet executed the ALTER TABLE migration
+    if (isMissingColumnSchemaError(error)) {
+      const retry = await client
+        .from('user_settings')
+        .upsert(legacyPayload, { onConflict: 'user_id' });
+      return !retry.error;
+    }
+
+    return false;
   } catch (err) {
     console.error('Failed to save settings to Supabase:', err);
     return false;

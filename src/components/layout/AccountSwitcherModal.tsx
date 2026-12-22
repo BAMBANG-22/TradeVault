@@ -1,7 +1,13 @@
 import React, { useState } from 'react';
-import { TradingAccount } from '../../types/trade';
+import { Trade, TradingAccount } from '../../types/trade';
 import { AppSettings } from '../../types/settings';
-import { resolveConfiguredAccounts, PRIMARY_ACCOUNT_ID } from '../../utils/journalExtras';
+import {
+  resolveConfiguredAccounts,
+  resolveAccountScopedSettings,
+  filterTradesByAccount,
+  filterCapitalTransactionsByAccount,
+  PRIMARY_ACCOUNT_ID,
+} from '../../utils/journalExtras';
 import { formatCurrency } from '../../utils/calculations';
 import { useLanguage } from '../../utils/language';
 import { Briefcase, Plus, Trash2, Check, X, Layers } from 'lucide-react';
@@ -10,7 +16,12 @@ interface AccountSwitcherModalProps {
   isOpen: boolean;
   onClose: () => void;
   settings: AppSettings;
+  trades?: Trade[];
   onUpdateSettings: (next: AppSettings) => void;
+  onDeleteAccount?: (
+    accountId: string,
+    strategy: 'move_to_primary' | 'delete_data'
+  ) => Promise<void> | void;
 }
 
 const ACCOUNT_TYPES: { key: TradingAccount['accountType']; label: string }[] = [
@@ -24,13 +35,17 @@ export const AccountSwitcherModal: React.FC<AccountSwitcherModalProps> = ({
   isOpen,
   onClose,
   settings,
+  trades = [],
   onUpdateSettings,
+  onDeleteAccount,
 }) => {
   const { tr } = useLanguage();
   const accounts = resolveConfiguredAccounts(settings);
   const activeId = settings.activeAccountId || 'ALL';
 
   const [isAdding, setIsAdding] = useState(false);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [name, setName] = useState('');
   const [broker, setBroker] = useState('');
   const [accountType, setAccountType] = useState<TradingAccount['accountType']>('LIVE');
@@ -39,6 +54,7 @@ export const AccountSwitcherModal: React.FC<AccountSwitcherModalProps> = ({
   if (!isOpen) return null;
 
   const selectAccount = (id: string) => {
+    setPendingDeleteId(null);
     onUpdateSettings({
       ...settings,
       accounts,
@@ -60,6 +76,29 @@ export const AccountSwitcherModal: React.FC<AccountSwitcherModalProps> = ({
       accountType,
       startingBalance: balance,
       currency: settings.currency,
+      currencySymbol: settings.currencySymbol,
+      xauusdContractSize: settings.xauusdContractSize,
+      xauusdPointValue: settings.xauusdPointValue,
+      xauusdPipSize: settings.xauusdPipSize,
+      xauusdPipValuePer001Lot: settings.xauusdPipValuePer001Lot,
+      xauusdMinLot: settings.xauusdMinLot,
+      xauusdLotStep: settings.xauusdLotStep,
+      defaultLeverage: settings.defaultLeverage,
+      brokerCommissionPerLot: settings.brokerCommissionPerLot,
+      riskCapitalBasis: settings.riskCapitalBasis,
+      defaultRiskPercent: settings.defaultRiskPercent,
+      maxTradeRiskPercent: settings.maxTradeRiskPercent,
+      maxTradeRiskAmount: settings.maxTradeRiskAmount,
+      maxDailyLossPercent: settings.maxDailyLossPercent,
+      maxDailyLossAmount: settings.maxDailyLossAmount,
+      maxConsecutiveLossLimit: settings.maxConsecutiveLossLimit,
+      maxDrawdownLimitPercent: settings.maxDrawdownLimitPercent,
+      targetMonthlyReturnPercent: settings.targetMonthlyReturnPercent,
+      resetTimezone: settings.resetTimezone,
+      dailyLossAlertEnabled: settings.dailyLossAlertEnabled,
+      stopTradingAlertEnabled: settings.stopTradingAlertEnabled,
+      totalDeposits: 0,
+      totalWithdrawals: 0,
       createdAt: new Date().toISOString(),
     };
 
@@ -74,14 +113,41 @@ export const AccountSwitcherModal: React.FC<AccountSwitcherModalProps> = ({
     setIsAdding(false);
   };
 
-  const handleDeleteAccount = (id: string) => {
+  const executeDeleteAccount = async (
+    id: string,
+    strategy: 'move_to_primary' | 'delete_data'
+  ) => {
+    if (id === PRIMARY_ACCOUNT_ID || accounts.length <= 1 || isDeleting) return;
+    setIsDeleting(true);
+    try {
+      if (onDeleteAccount) {
+        await onDeleteAccount(id, strategy);
+      } else {
+        const nextAccounts = accounts.filter((a) => a.id !== id);
+        onUpdateSettings({
+          ...settings,
+          accounts: nextAccounts,
+          activeAccountId: activeId === id ? 'ALL' : activeId,
+        });
+      }
+      setPendingDeleteId(null);
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  const handleDeleteClick = (id: string) => {
     if (id === PRIMARY_ACCOUNT_ID || accounts.length <= 1) return;
-    const nextAccounts = accounts.filter((a) => a.id !== id);
-    onUpdateSettings({
-      ...settings,
-      accounts: nextAccounts,
-      activeAccountId: activeId === id ? 'ALL' : activeId,
-    });
+    const tradeCount = filterTradesByAccount(trades, id).length;
+    const cashflowCount = filterCapitalTransactionsByAccount(
+      settings.capitalTransactions,
+      id
+    ).length;
+    if (tradeCount === 0 && cashflowCount === 0) {
+      void executeDeleteAccount(id, 'delete_data');
+      return;
+    }
+    setPendingDeleteId((prev) => (prev === id ? null : id));
   };
 
   return (
@@ -146,44 +212,89 @@ export const AccountSwitcherModal: React.FC<AccountSwitcherModalProps> = ({
           {/* Individual Accounts */}
           {accounts.map((acc) => {
             const isSelected = activeId === acc.id;
+            const accScoped = resolveAccountScopedSettings(settings, acc.id);
+            const accTradeCount = filterTradesByAccount(trades, acc.id).length;
+            const accCashflowCount = filterCapitalTransactionsByAccount(
+              settings.capitalTransactions,
+              acc.id
+            ).length;
+            const isPendingDelete = pendingDeleteId === acc.id;
             return (
               <div
                 key={acc.id}
-                className={`flex items-center justify-between gap-2 p-3.5 rounded-xl border transition-colors ${
+                className={`rounded-xl border transition-colors ${
                   isSelected
                     ? 'border-[#0F172A] dark:border-white bg-[#FAFAFA] dark:bg-[#161A22]'
                     : 'border-[#E4E4E7] dark:border-[#20252D] hover:bg-[#FAFAFA] dark:hover:bg-[#141922]'
                 }`}
               >
-                <button
-                  type="button"
-                  onClick={() => selectAccount(acc.id)}
-                  className="flex-1 text-left min-w-0 cursor-pointer"
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold truncate">{acc.name}</span>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9]">
-                      {acc.accountType}
+                <div className="flex items-center justify-between gap-2 p-3.5">
+                  <button
+                    type="button"
+                    onClick={() => selectAccount(acc.id)}
+                    className="flex-1 text-left min-w-0 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold truncate">{acc.name}</span>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9]">
+                        {acc.accountType}
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-[#526071] dark:text-[#929BA9] block mt-0.5 font-mono-numbers">
+                      {acc.broker ? `${acc.broker} · ` : ''}
+                      {tr('Modal:', 'Balance:')} {formatCurrency(acc.startingBalance, accScoped)}
                     </span>
+                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {isSelected && <Check className="h-4 w-4 text-[#059669] dark:text-[#00A878]" />}
+                    {acc.id !== PRIMARY_ACCOUNT_ID && accounts.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteClick(acc.id)}
+                        aria-label={tr('Hapus akun', 'Delete account')}
+                        className="p-1.5 rounded-full text-[#526071] hover:text-[#E11D48] cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
-                  <span className="text-[11px] text-[#526071] dark:text-[#929BA9] block mt-0.5 font-mono-numbers">
-                    {acc.broker ? `${acc.broker} · ` : ''}
-                    {tr('Modal:', 'Balance:')} {formatCurrency(acc.startingBalance, settings)}
-                  </span>
-                </button>
-                <div className="flex items-center gap-1 shrink-0">
-                  {isSelected && <Check className="h-4 w-4 text-[#059669] dark:text-[#00A878]" />}
-                  {acc.id !== PRIMARY_ACCOUNT_ID && accounts.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteAccount(acc.id)}
-                      aria-label={tr('Hapus akun', 'Delete account')}
-                      className="p-1.5 rounded-full text-[#526071] hover:text-[#E11D48] cursor-pointer"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  )}
                 </div>
+                {isPendingDelete && (
+                  <div className="px-3.5 pb-3.5 pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-2">
+                    <p className="text-[11px] text-[#526071] dark:text-[#929BA9]">
+                      {tr(
+                        `Akun ini memiliki ${accTradeCount} transaksi dan ${accCashflowCount} mutasi modal. Pilih tindakan agar data tidak menjadi yatim:`,
+                        `This account has ${accTradeCount} trades and ${accCashflowCount} cashflow entries. Choose what to do so no data becomes orphaned:`
+                      )}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={() => void executeDeleteAccount(acc.id, 'move_to_primary')}
+                        className="px-3 py-1.5 rounded-full border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-[11px] font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#1E2430] disabled:opacity-50 cursor-pointer"
+                      >
+                        {tr('Pindahkan ke Akun Utama', 'Move to Primary')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={() => void executeDeleteAccount(acc.id, 'delete_data')}
+                        className="px-3 py-1.5 rounded-full bg-[#E11D48] hover:bg-[#BE123C] text-[11px] font-bold text-white disabled:opacity-50 cursor-pointer"
+                      >
+                        {tr('Hapus Data Akun', 'Delete Account Data')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={() => setPendingDeleteId(null)}
+                        className="px-3 py-1.5 rounded-full text-[11px] font-medium text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
+                      >
+                        {tr('Batal', 'Cancel')}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })}

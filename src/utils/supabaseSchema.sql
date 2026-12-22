@@ -38,14 +38,34 @@ CREATE TABLE IF NOT EXISTS public.user_settings (
     starting_balance NUMERIC NOT NULL DEFAULT 10000,
     xauusd_contract_size NUMERIC NOT NULL DEFAULT 100,
     xauusd_point_value NUMERIC NOT NULL DEFAULT 0.01,
+    xauusd_pip_size NUMERIC DEFAULT 0.1,
     broker_commission_per_lot NUMERIC NOT NULL DEFAULT 6,
     default_risk_percent NUMERIC NOT NULL DEFAULT 1.0,
     max_daily_loss_percent NUMERIC NOT NULL DEFAULT 3.0,
     max_daily_loss_amount NUMERIC NOT NULL DEFAULT 300,
     max_consecutive_loss_limit INTEGER NOT NULL DEFAULT 3,
     target_monthly_return_percent NUMERIC NOT NULL DEFAULT 8,
+    risk_capital_basis TEXT DEFAULT 'EQUITY',
+    accounts JSONB,
+    active_account_id TEXT,
+    capital_transactions JSONB,
+    total_deposits NUMERIC DEFAULT 0,
+    total_withdrawals NUMERIC DEFAULT 0,
+    pre_trade_checklist JSONB,
+    playbooks JSONB,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Migrasi idempoten untuk instalasi Supabase yang sudah ada sebelumnya
+ALTER TABLE public.user_settings ADD COLUMN IF NOT EXISTS xauusd_pip_size NUMERIC DEFAULT 0.1;
+ALTER TABLE public.user_settings ADD COLUMN IF NOT EXISTS risk_capital_basis TEXT DEFAULT 'EQUITY';
+ALTER TABLE public.user_settings ADD COLUMN IF NOT EXISTS accounts JSONB;
+ALTER TABLE public.user_settings ADD COLUMN IF NOT EXISTS active_account_id TEXT;
+ALTER TABLE public.user_settings ADD COLUMN IF NOT EXISTS capital_transactions JSONB;
+ALTER TABLE public.user_settings ADD COLUMN IF NOT EXISTS total_deposits NUMERIC DEFAULT 0;
+ALTER TABLE public.user_settings ADD COLUMN IF NOT EXISTS total_withdrawals NUMERIC DEFAULT 0;
+ALTER TABLE public.user_settings ADD COLUMN IF NOT EXISTS pre_trade_checklist JSONB;
+ALTER TABLE public.user_settings ADD COLUMN IF NOT EXISTS playbooks JSONB;
 
 -- ====================================================================
 -- 3. ROW LEVEL SECURITY (RLS) - KEAMANAN DATA PENGGUNA

@@ -119,6 +119,25 @@ export function encodeTradeNotesWithMetaB64(
   if (trade.closeExchangeRate && typeof trade.closeExchangeRate === 'object') {
     payload.closeExchangeRate = trade.closeExchangeRate;
   }
+  if (typeof trade.accountId === 'string' && trade.accountId.trim() !== '') {
+    payload.accountId = trade.accountId.trim();
+  }
+  if (typeof trade.playbookId === 'string' && trade.playbookId.trim() !== '') {
+    payload.playbookId = trade.playbookId.trim();
+  }
+  if (Array.isArray(trade.mistakeTags) && trade.mistakeTags.length > 0) {
+    const cleanTags = trade.mistakeTags.filter((x) => typeof x === 'string' && x.trim() !== '');
+    if (cleanTags.length > 0) payload.mistakeTags = cleanTags;
+  }
+  if (typeof trade.emotionTag === 'string' && trade.emotionTag.trim() !== '') {
+    payload.emotionTag = trade.emotionTag.trim();
+  }
+  if (typeof trade.checklistPassed === 'boolean') {
+    payload.checklistPassed = trade.checklistPassed;
+  }
+  if (typeof trade.ruleCompliant === 'boolean') {
+    payload.ruleCompliant = trade.ruleCompliant;
+  }
 
   if (extraMeta?.wallClockDateTime) payload.wallClockDateTime = extraMeta.wallClockDateTime;
   if (extraMeta?.ianaTimezone) payload.ianaTimezone = extraMeta.ianaTimezone;

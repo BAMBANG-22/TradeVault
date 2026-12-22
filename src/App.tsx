@@ -60,8 +60,12 @@ import {
   playSuccessChime,
 } from './utils/soundEngine';
 import {
+  PRIMARY_ACCOUNT_ID,
+  applyScopedSettingsToAccount,
   filterTradesByAccount,
   resolveAccountScopedSettings,
+  resolveConfiguredAccounts,
+  stampAccountIdOnTrade,
 } from './utils/journalExtras';
 import {
   isBrowserOnline,
@@ -356,8 +360,9 @@ export default function App() {
   const [batchDeleteRequest, setBatchDeleteRequest] = useState<BatchDeleteDateRequest | null>(null);
   const [screenshotModal, setScreenshotModal] = useState<{ url: string; title: string } | null>(null);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState<boolean>(false);
+  const notifScopeKey = `${currentUser?.id || 'guest'}__${settings.activeAccountId || 'ALL'}`;
   const [appNotifications, setAppNotifications] = useState<AppNotificationItem[]>(() =>
-    loadAppNotifications()
+    loadAppNotifications(notifScopeKey)
   );
   const [notification, setNotification] = useState<{
     id: number;
@@ -417,11 +422,12 @@ export default function App() {
 
   useEffect(() => {
     const syncNotifications = () => {
-      setAppNotifications(loadAppNotifications());
+      setAppNotifications(loadAppNotifications(notifScopeKey));
     };
+    syncNotifications();
     window.addEventListener(NOTIFICATIONS_UPDATED_EVENT, syncNotifications);
     return () => window.removeEventListener(NOTIFICATIONS_UPDATED_EVENT, syncNotifications);
-  }, []);
+  }, [notifScopeKey]);
 
   useEffect(() => {
     return initGlobalUiSoundFeedback();
@@ -1634,7 +1640,13 @@ export default function App() {
         if (!options?.stayOnCurrentTab && activeTabRef.current !== 'detail') {
           handleNavigateTab('trades');
         }
-        pushTradeNotification(finalTrade, isEdit ? 'updated' : 'created', existingTradeRecord, isEn);
+        pushTradeNotification(
+          finalTrade,
+          isEdit ? 'updated' : 'created',
+          existingTradeRecord,
+          isEn,
+          notifScopeKey
+        );
         if (verifiedUserId && queuedOfflineForCloud) {
           showToast(
             tr(
@@ -1686,7 +1698,13 @@ export default function App() {
       if (!options?.stayOnCurrentTab && activeTabRef.current !== 'detail') {
         handleNavigateTab('trades');
       }
-      pushTradeNotification(finalTrade, isEdit ? 'updated' : 'created', existingTradeRecord, isEn);
+      pushTradeNotification(
+        finalTrade,
+        isEdit ? 'updated' : 'created',
+        existingTradeRecord,
+        isEn,
+        notifScopeKey
+      );
       showToast(
         isEdit
           ? tr(
@@ -2173,10 +2191,16 @@ export default function App() {
     }
   };
 
-  // Load DEMO trades without deleting real trades (and sync to cloud if logged in)
+  // Load DEMO trades without deleting real trades (stamped to active account and synced to cloud if logged in)
   const handleLoadDemoTrades = async () => {
+    const targetAccountId =
+      settings.activeAccountId && settings.activeAccountId !== 'ALL'
+        ? settings.activeAccountId
+        : PRIMARY_ACCOUNT_ID;
     const nonDemo = tradesRef.current.filter((t) => !isDemoTrade(t));
-    const demoCopies = DEMO_TRADES.map((t) => ({ ...t, isDemo: true }));
+    const demoCopies = DEMO_TRADES.map((t) =>
+      stampAccountIdOnTrade({ ...t, isDemo: true }, targetAccountId, { force: true })
+    );
     const nextTrades = [...nonDemo, ...demoCopies];
 
     let verifiedUserId: string | null = null;
@@ -2234,9 +2258,18 @@ export default function App() {
     }
   };
 
-  // Clear ALL trades (both local state/storage and Supabase cloud when logged in)
+  // Clear trades scoped to the active account (or ALL trades when viewing combined portfolio)
   const handleClearAllTrades = async () => {
     const previousTrades = [...tradesRef.current];
+    const activeAccountId = settings.activeAccountId || 'ALL';
+    const isScopedClear = activeAccountId !== 'ALL';
+    const tradesToDelete = isScopedClear
+      ? filterTradesByAccount(previousTrades, activeAccountId)
+      : previousTrades;
+    const deleteIds = new Set(tradesToDelete.map((t) => t.id.toLowerCase()));
+    const remainingTrades = isScopedClear
+      ? previousTrades.filter((t) => !deleteIds.has(t.id.toLowerCase()))
+      : [];
 
     let verifiedUserId: string | null = null;
     if (currentUser) {
@@ -2247,13 +2280,17 @@ export default function App() {
     if (verifiedUserId) {
       setIsCloudSyncing(true);
       try {
-        const cloudClear = await deleteObsoleteTradesFromSupabase([], previousTrades, verifiedUserId);
+        const cloudClear = await deleteObsoleteTradesFromSupabase(
+          remainingTrades,
+          previousTrades,
+          verifiedUserId
+        );
         if (!cloudClear.success) {
           showToast(
             cloudClear.error ||
               tr(
-                'Gagal menghapus seluruh transaksi dari VLO Cloud.',
-                'Failed to delete all trades from VLO Cloud.'
+                'Gagal menghapus transaksi dari VLO Cloud.',
+                'Failed to delete trades from VLO Cloud.'
               ),
             'error'
           );
@@ -2264,16 +2301,23 @@ export default function App() {
       }
     }
 
-    const saveResult = saveStoredTrades([], verifiedUserId || currentUser?.id || null);
+    const saveResult = saveStoredTrades(remainingTrades, verifiedUserId || currentUser?.id || null);
     if (saveResult.success) {
-      tradesRef.current = [];
-      setTrades([]);
-      setTradeForDetail(null);
+      tradesRef.current = remainingTrades;
+      setTrades(remainingTrades);
+      if (tradeForDetail && deleteIds.has(tradeForDetail.id.toLowerCase())) {
+        setTradeForDetail(null);
+      }
       showToast(
-        tr(
-          'Seluruh riwayat transaksi berhasil dihapus hingga bersih.',
-          'All trade history has been completely cleared.'
-        )
+        isScopedClear
+          ? tr(
+              `${tradesToDelete.length} transaksi di akun aktif berhasil dihapus. Akun lain tetap aman.`,
+              `${tradesToDelete.length} trades in the active account were cleared. Other accounts stay safe.`
+            )
+          : tr(
+              'Seluruh riwayat transaksi berhasil dihapus hingga bersih.',
+              'All trade history has been completely cleared.'
+            )
       );
     } else {
       showToast(
@@ -2284,11 +2328,32 @@ export default function App() {
     }
   };
 
-  // Import CSV trades with canonical merge/replace and automatic Supabase cloud sync
+  // Import CSV trades with canonical merge/replace, active account stamping, and automatic Supabase cloud sync
   const handleImportCsvTrades = async (importedTrades: Trade[], mode: 'merge' | 'replace') => {
     const previousTrades = [...tradesRef.current];
     const activeOwnerScope = currentUser?.id || 'GUEST';
-    const { finalTrades } = mergeTradesDatasets(previousTrades, importedTrades, mode, activeOwnerScope);
+    const targetAccountId =
+      settings.activeAccountId && settings.activeAccountId !== 'ALL'
+        ? settings.activeAccountId
+        : PRIMARY_ACCOUNT_ID;
+    const stampedImportedTrades = importedTrades.map((t) =>
+      stampAccountIdOnTrade(t, targetAccountId)
+    );
+    let finalTrades: Trade[];
+    if (mode === 'replace' && targetAccountId && settings.activeAccountId !== 'ALL') {
+      const otherAccountsTrades = previousTrades.filter(
+        (t) =>
+          !filterTradesByAccount([t], targetAccountId).length
+      );
+      finalTrades = [...stampedImportedTrades, ...otherAccountsTrades];
+    } else {
+      finalTrades = mergeTradesDatasets(
+        previousTrades,
+        stampedImportedTrades,
+        mode,
+        activeOwnerScope
+      ).finalTrades;
+    }
 
 
     let verifiedUserId: string | null = null;
@@ -2365,6 +2430,10 @@ export default function App() {
       return { success: false, error: tr('Tidak ada transaksi untuk diimpor.', 'No trades to import.') };
     }
 
+    const targetAccountId =
+      settings.activeAccountId && settings.activeAccountId !== 'ALL'
+        ? settings.activeAccountId
+        : PRIMARY_ACCOUNT_ID;
     const existingIds = new Set(tradesRef.current.map((t) => t.id.toLowerCase()));
     const sanitizedBatch: Trade[] = [];
     for (const item of newTrades) {
@@ -2373,7 +2442,7 @@ export default function App() {
         id = `TRD-${Math.floor(100000 + Math.random() * 900000)}`;
       }
       existingIds.add(id.toLowerCase());
-      sanitizedBatch.push({ ...item, id });
+      sanitizedBatch.push(stampAccountIdOnTrade({ ...item, id }, targetAccountId));
     }
 
     const verifiedUserId = await resolveEffectiveCloudUserId();
@@ -2390,7 +2459,7 @@ export default function App() {
       }
       tradesRef.current = updatedTrades;
       setTrades(updatedTrades);
-      pushBatchTradesNotification(sanitizedBatch, isEn);
+      pushBatchTradesNotification(sanitizedBatch, isEn, notifScopeKey);
       showToast(
         tr(
           `${sanitizedBatch.length} transaksi riwayat MT5 berhasil dicatat ke Jurnal!`,
@@ -2419,7 +2488,7 @@ export default function App() {
       tradesRef.current = updatedTrades;
       setTrades(updatedTrades);
       setDataSource('local_fallback');
-      pushBatchTradesNotification(sanitizedBatch, isEn);
+      pushBatchTradesNotification(sanitizedBatch, isEn, notifScopeKey);
       showToast(
         tr(
           `${sanitizedBatch.length} transaksi MT5 tersimpan offline (${latestQueueLength} antrean sinkronisasi Cloud).`,
@@ -2467,7 +2536,7 @@ export default function App() {
           enqueueOfflineTradeUpsert(verifiedUserId, item, { isEdit: false });
         }
         setDataSource('local_fallback');
-        pushBatchTradesNotification(allImportedTrades, isEn);
+        pushBatchTradesNotification(allImportedTrades, isEn, notifScopeKey);
         showToast(
           tr(
             `${allImportedTrades.length} transaksi MT5 dicatat (${queuedOfflineTrades.length} menunggu sinkronisasi Cloud saat online).`,
@@ -2491,7 +2560,7 @@ export default function App() {
 
       setDataSource('cloud');
       setCloudLoadError(null);
-      pushBatchTradesNotification(savedCloudTrades, isEn);
+      pushBatchTradesNotification(savedCloudTrades, isEn, notifScopeKey);
       showToast(
         tr(
           `${savedCloudTrades.length} transaksi riwayat MT5 berhasil dicatat & disinkronkan ke Cloud!`,
@@ -2677,6 +2746,148 @@ export default function App() {
     }
   };
 
+  // Update settings from a scoped view (Risk Calculator, Playbook Library, etc.) without leaking across accounts
+  const handleUpdateScopedSettings = (nextScopedSettings: AppSettings) => {
+    const merged = applyScopedSettingsToAccount(
+      settings,
+      nextScopedSettings,
+      settings.activeAccountId || 'ALL'
+    );
+    handleUpdateSettings(merged);
+  };
+
+  // Delete a non-primary sub-account cleanly without leaving orphaned trades or cashflow entries
+  const handleDeleteAccount = async (
+    accountId: string,
+    strategy: 'move_to_primary' | 'delete_data'
+  ) => {
+    const currentAccounts = resolveConfiguredAccounts(settings);
+    if (accountId === PRIMARY_ACCOUNT_ID || currentAccounts.length <= 1) return;
+
+    const previousTrades = [...tradesRef.current];
+    const affectedTrades = filterTradesByAccount(previousTrades, accountId);
+    const affectedIds = new Set(affectedTrades.map((t) => t.id.toLowerCase()));
+
+    let nextTrades = previousTrades;
+    let movedTrades: Trade[] = [];
+    if (affectedTrades.length > 0) {
+      if (strategy === 'move_to_primary') {
+        nextTrades = previousTrades.map((t) => {
+          if (!affectedIds.has(t.id.toLowerCase())) return t;
+          const updated = stampAccountIdOnTrade(t, PRIMARY_ACCOUNT_ID, { force: true });
+          movedTrades.push(updated);
+          return updated;
+        });
+      } else {
+        nextTrades = previousTrades.filter((t) => !affectedIds.has(t.id.toLowerCase()));
+      }
+    }
+
+    const verifiedUserId = await resolveEffectiveCloudUserId();
+    if (verifiedUserId && affectedTrades.length > 0) {
+      setIsCloudSyncing(true);
+      try {
+        if (strategy === 'move_to_primary' && movedTrades.length > 0) {
+          const syncRes = await migrateLocalTradesToSupabase(movedTrades, verifiedUserId);
+          if (!syncRes.success) {
+            showToast(
+              syncRes.error ||
+                tr(
+                  'Gagal memindahkan transaksi ke akun utama di Cloud.',
+                  'Failed to move trades to primary account in Cloud.'
+                ),
+              'error'
+            );
+            return;
+          }
+        } else {
+          const delRes = await deleteObsoleteTradesFromSupabase(
+            nextTrades,
+            previousTrades,
+            verifiedUserId
+          );
+          if (!delRes.success) {
+            showToast(
+              delRes.error ||
+                tr(
+                  'Gagal menghapus transaksi akun dari Cloud.',
+                  'Failed to delete account trades from Cloud.'
+                ),
+              'error'
+            );
+            return;
+          }
+        }
+      } finally {
+        setIsCloudSyncing(false);
+      }
+    }
+
+    if (affectedTrades.length > 0) {
+      const saveTradesRes = saveStoredTrades(nextTrades, verifiedUserId || currentUser?.id || null);
+      if (!saveTradesRes.success) {
+        showToast(
+          saveTradesRes.error || tr('Gagal memperbarui transaksi lokal.', 'Failed to update local trades.'),
+          'error'
+        );
+        return;
+      }
+      tradesRef.current = nextTrades;
+      setTrades(nextTrades);
+      if (tradeForDetail && affectedIds.has(tradeForDetail.id.toLowerCase())) {
+        if (strategy === 'delete_data') setTradeForDetail(null);
+        else {
+          const updatedDetail = nextTrades.find(
+            (t) => t.id.toLowerCase() === tradeForDetail.id.toLowerCase()
+          );
+          if (updatedDetail) setTradeForDetail(updatedDetail);
+        }
+      }
+    }
+
+    const hasLedger = Array.isArray(settings.capitalTransactions);
+    let nextLedger = settings.capitalTransactions;
+    let nextDeposits = settings.totalDeposits;
+    let nextWithdrawals = settings.totalWithdrawals;
+    if (hasLedger) {
+      nextLedger = (settings.capitalTransactions || []).flatMap((tx) => {
+        const txAcc = tx.accountId || PRIMARY_ACCOUNT_ID;
+        if (txAcc !== accountId) return [tx];
+        return strategy === 'move_to_primary' ? [{ ...tx, accountId: PRIMARY_ACCOUNT_ID }] : [];
+      });
+      let sumDep = 0;
+      let sumWd = 0;
+      for (const tx of nextLedger) {
+        const amt = Number.isFinite(tx.amount) && tx.amount > 0 ? tx.amount : 0;
+        if (tx.type === 'DEPOSIT') sumDep += amt;
+        else if (tx.type === 'WITHDRAWAL') sumWd += amt;
+      }
+      nextDeposits = Math.round((sumDep + Number.EPSILON) * 100) / 100;
+      nextWithdrawals = Math.round((sumWd + Number.EPSILON) * 100) / 100;
+    }
+
+    const nextAccounts = currentAccounts.filter((a) => a.id !== accountId);
+    handleUpdateSettings({
+      ...settings,
+      accounts: nextAccounts,
+      activeAccountId: settings.activeAccountId === accountId ? 'ALL' : settings.activeAccountId,
+      capitalTransactions: nextLedger,
+      totalDeposits: nextDeposits,
+      totalWithdrawals: nextWithdrawals,
+    });
+    showToast(
+      strategy === 'move_to_primary'
+        ? tr(
+            'Akun dihapus & seluruh datanya dipindahkan ke Akun Utama.',
+            'Account deleted & all data moved to Primary Account.'
+          )
+        : tr(
+            'Akun dan seluruh data terkait berhasil dihapus.',
+            'Account and its associated data have been deleted.'
+          )
+    );
+  };
+
   // Open Edit in Popup Form
   const handleOpenEdit = (trade: Trade) => {
     setEditingTrade(trade);
@@ -2735,11 +2946,15 @@ export default function App() {
         swap: 0,
         outcome: 'BREAKEVEN',
         notes: tradeData.notes || 'Dari Analisis Chart TradingView',
+        accountId:
+          settings.activeAccountId && settings.activeAccountId !== 'ALL'
+            ? settings.activeAccountId
+            : PRIMARY_ACCOUNT_ID,
       };
       setEditingTrade(newTradeTemplate);
       setIsAddTradeModalOpen(true);
     },
-    [settings.defaultRiskPercent]
+    [settings.defaultRiskPercent, settings.activeAccountId]
   );
 
   return (
@@ -2907,13 +3122,13 @@ export default function App() {
             onOpenAccount={() => setIsAccountModalOpen(true)}
             notifications={appNotifications}
             onMarkAllNotificationsRead={() => {
-              setAppNotifications(markAllNotificationsRead());
+              setAppNotifications(markAllNotificationsRead(notifScopeKey));
             }}
             onClearNotifications={() => {
-              setAppNotifications(clearAppNotifications());
+              setAppNotifications(clearAppNotifications(notifScopeKey));
             }}
             onSelectNotification={(item) => {
-              setAppNotifications(markNotificationRead(item.id));
+              setAppNotifications(markNotificationRead(item.id, notifScopeKey));
               if (item.tradeId) {
                 const targetTrade = tradesRef.current.find(
                   (t) => t.id.toLowerCase() === item.tradeId?.toLowerCase()
@@ -3080,7 +3295,7 @@ export default function App() {
                   <RiskCalculatorView
                     currentEquity={currentEquity}
                     settings={scopedSettings}
-                    onUpdateSettings={handleUpdateSettings}
+                    onUpdateSettings={handleUpdateScopedSettings}
                     dailyLossToday={metrics.dailyLossToday}
                     trades={scopedTrades}
                   />
@@ -3092,6 +3307,7 @@ export default function App() {
                   <AgentDeskView
                     trades={scopedTrades}
                     settings={scopedSettings}
+                    userId={currentUser?.id || null}
                     isActive={activeTab === 'ai-desk'}
                     onNavigate={handleNavigateTab}
                   />
@@ -3139,6 +3355,8 @@ export default function App() {
                   <SmcSignalPage
                     isActive={activeTab === 'smc-signal'}
                     onNavigate={handleNavigateTab}
+                    userId={currentUser?.id || null}
+                    accountId={settings.activeAccountId || 'ALL'}
                   />
                 </div>
               )}
@@ -3385,7 +3603,9 @@ export default function App() {
         isOpen={isAccountSwitcherOpen}
         onClose={() => setIsAccountSwitcherOpen(false)}
         settings={settings}
+        trades={trades}
         onUpdateSettings={handleUpdateSettings}
+        onDeleteAccount={handleDeleteAccount}
       />
 
       {/* Deposit & Withdrawal Ledger Modal */}
@@ -3403,8 +3623,8 @@ export default function App() {
       <PlaybookLibraryModal
         isOpen={isPlaybookModalOpen}
         onClose={() => setIsPlaybookModalOpen(false)}
-        settings={settings}
-        onUpdateSettings={handleUpdateSettings}
+        settings={scopedSettings}
+        onUpdateSettings={handleUpdateScopedSettings}
         onSelectForNewTrade={(playbook) => {
           setIsPlaybookModalOpen(false);
           setEditingTrade(null);

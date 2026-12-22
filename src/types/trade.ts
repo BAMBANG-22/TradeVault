@@ -79,6 +79,31 @@ export interface TradingAccount {
   accountType: 'LIVE' | 'PROP' | 'DEMO' | 'CENT';
   startingBalance: number;
   currency?: 'USD' | 'IDR' | 'EUR';
+  currencySymbol?: string;
+  xauusdContractSize?: number;
+  xauusdPointValue?: number;
+  xauusdPipSize?: number;
+  xauusdPipValuePer001Lot?: number;
+  xauusdMinLot?: number;
+  xauusdLotStep?: number;
+  defaultLeverage?: number;
+  brokerCommissionPerLot?: number;
+  riskCapitalBasis?: 'EQUITY' | 'BALANCE';
+  defaultRiskPercent?: number;
+  maxTradeRiskPercent?: number;
+  maxTradeRiskAmount?: number;
+  maxDailyLossPercent?: number;
+  maxDailyLossAmount?: number;
+  maxConsecutiveLossLimit?: number;
+  maxDrawdownLimitPercent?: number;
+  targetMonthlyReturnPercent?: number;
+  resetTimezone?: string;
+  dailyLossAlertEnabled?: boolean;
+  stopTradingAlertEnabled?: boolean;
+  totalDeposits?: number;
+  totalWithdrawals?: number;
+  preTradeChecklist?: PreTradeChecklistItem[];
+  playbooks?: PlaybookSetup[];
   createdAt?: string;
 }
 

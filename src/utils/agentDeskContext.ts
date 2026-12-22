@@ -433,6 +433,11 @@ let inFlightSyncForcedPrice = false;
 // OFFLINE LONG-TERM MEMORY & SESSION ROLLOVER STORAGE
 // ============================================================================
 
+function resolveAgentScopedKey(baseKey: string, scopeKey?: string): string {
+  const clean = (scopeKey || '').trim();
+  return clean ? `${baseKey}_${clean}` : baseKey;
+}
+
 export function getTodayLocalDateKey(date = new Date()): string {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, '0');
@@ -440,29 +445,29 @@ export function getTodayLocalDateKey(date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
-export function loadLastSessionDayKey(): string | null {
+export function loadLastSessionDayKey(scopeKey?: string): string | null {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return null;
   try {
-    const val = window.localStorage.getItem(AGENT_SESSION_DAY_KEY);
+    const val = window.localStorage.getItem(resolveAgentScopedKey(AGENT_SESSION_DAY_KEY, scopeKey));
     return val && /^\d{4}-\d{2}-\d{2}$/.test(val.trim()) ? val.trim() : null;
   } catch {
     return null;
   }
 }
 
-export function saveLastSessionDayKey(dayKey = getTodayLocalDateKey()): void {
+export function saveLastSessionDayKey(dayKey = getTodayLocalDateKey(), scopeKey?: string): void {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
   try {
-    window.localStorage.setItem(AGENT_SESSION_DAY_KEY, dayKey);
+    window.localStorage.setItem(resolveAgentScopedKey(AGENT_SESSION_DAY_KEY, scopeKey), dayKey);
   } catch {
     // ignore storage errors
   }
 }
 
-export function loadAgentMemory(): AgentMemoryItem[] {
+export function loadAgentMemory(scopeKey?: string): AgentMemoryItem[] {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return [];
   try {
-    const raw = window.localStorage.getItem(AGENT_MEMORY_STORAGE_KEY);
+    const raw = window.localStorage.getItem(resolveAgentScopedKey(AGENT_MEMORY_STORAGE_KEY, scopeKey));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -492,7 +497,7 @@ export function loadAgentMemory(): AgentMemoryItem[] {
         };
       });
     if (mutated) {
-      saveAgentMemory(cleanedItems);
+      saveAgentMemory(cleanedItems, scopeKey);
     }
     return cleanedItems;
   } catch {
@@ -500,11 +505,11 @@ export function loadAgentMemory(): AgentMemoryItem[] {
   }
 }
 
-function saveAgentMemory(items: AgentMemoryItem[]): void {
+function saveAgentMemory(items: AgentMemoryItem[], scopeKey?: string): void {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
   try {
     window.localStorage.setItem(
-      AGENT_MEMORY_STORAGE_KEY,
+      resolveAgentScopedKey(AGENT_MEMORY_STORAGE_KEY, scopeKey),
       JSON.stringify(items.slice(0, MAX_AGENT_MEMORY_ITEMS))
     );
   } catch {
@@ -513,10 +518,11 @@ function saveAgentMemory(items: AgentMemoryItem[]): void {
 }
 
 export function addAgentMemoryNotes(
-  notes: Array<{ text: string; category?: AgentMemoryCategory }>
+  notes: Array<{ text: string; category?: AgentMemoryCategory }>,
+  scopeKey?: string
 ): AgentMemoryItem[] {
-  if (!Array.isArray(notes) || notes.length === 0) return loadAgentMemory();
-  const current = loadAgentMemory();
+  if (!Array.isArray(notes) || notes.length === 0) return loadAgentMemory(scopeKey);
+  const current = loadAgentMemory(scopeKey);
   const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 70);
 
   let updated = [...current];
@@ -548,20 +554,20 @@ export function addAgentMemoryNotes(
   }
 
   const trimmed = updated.slice(0, MAX_AGENT_MEMORY_ITEMS);
-  saveAgentMemory(trimmed);
+  saveAgentMemory(trimmed, scopeKey);
   return trimmed;
 }
 
-export function deleteAgentMemoryItem(id: string): AgentMemoryItem[] {
-  const next = loadAgentMemory().filter((item) => item.id !== id);
-  saveAgentMemory(next);
+export function deleteAgentMemoryItem(id: string, scopeKey?: string): AgentMemoryItem[] {
+  const next = loadAgentMemory(scopeKey).filter((item) => item.id !== id);
+  saveAgentMemory(next, scopeKey);
   return next;
 }
 
-export function clearAgentMemory(): AgentMemoryItem[] {
+export function clearAgentMemory(scopeKey?: string): AgentMemoryItem[] {
   if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
     try {
-      window.localStorage.removeItem(AGENT_MEMORY_STORAGE_KEY);
+      window.localStorage.removeItem(resolveAgentScopedKey(AGENT_MEMORY_STORAGE_KEY, scopeKey));
     } catch {
       // ignore
     }
@@ -569,10 +575,10 @@ export function clearAgentMemory(): AgentMemoryItem[] {
   return [];
 }
 
-export function loadAgentSessionArchive(): AgentSessionArchiveItem[] {
+export function loadAgentSessionArchive(scopeKey?: string): AgentSessionArchiveItem[] {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return [];
   try {
-    const raw = window.localStorage.getItem(AGENT_SESSION_ARCHIVE_KEY);
+    const raw = window.localStorage.getItem(resolveAgentScopedKey(AGENT_SESSION_ARCHIVE_KEY, scopeKey));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.slice(0, MAX_SESSION_ARCHIVE_ITEMS) : [];
@@ -581,10 +587,10 @@ export function loadAgentSessionArchive(): AgentSessionArchiveItem[] {
   }
 }
 
-function saveSessionArchiveEntry(summary: string, messageCount: number): void {
+function saveSessionArchiveEntry(summary: string, messageCount: number, scopeKey?: string): void {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
   try {
-    const current = loadAgentSessionArchive();
+    const current = loadAgentSessionArchive(scopeKey);
     const next: AgentSessionArchiveItem[] = [
       {
         id: `sess-${Date.now()}`,
@@ -594,7 +600,10 @@ function saveSessionArchiveEntry(summary: string, messageCount: number): void {
       },
       ...current,
     ].slice(0, MAX_SESSION_ARCHIVE_ITEMS);
-    window.localStorage.setItem(AGENT_SESSION_ARCHIVE_KEY, JSON.stringify(next));
+    window.localStorage.setItem(
+      resolveAgentScopedKey(AGENT_SESSION_ARCHIVE_KEY, scopeKey),
+      JSON.stringify(next)
+    );
   } catch {
     // ignore storage errors
   }

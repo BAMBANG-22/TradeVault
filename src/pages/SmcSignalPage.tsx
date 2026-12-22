@@ -88,11 +88,18 @@ export type {
 interface SmcSignalPageProps {
   isActive?: boolean;
   onNavigate?: (tab: string) => void;
+  userId?: string | null;
+  accountId?: string | null;
 }
 
 const OFFLINE_SIGNALS_STORAGE_KEY = 'tradevault_smc_offline_signals_v1';
 const DELETED_SIGNALS_STORAGE_KEY = 'tradevault_smc_deleted_signals_v1';
 const RESURFACE_DELETED_OPTION_STORAGE_KEY = 'tradevault_smc_resurface_deleted_v1';
+
+function resolveSignalScopedKey(baseKey: string, scopeKey?: string): string {
+  const clean = (scopeKey || '').trim();
+  return clean ? `${baseKey}_${clean}` : baseKey;
+}
 
 /**
  * Returns YYYY-MM-DD in WIB (UTC+7) so daily signal sheets follow Indonesian trading days.
@@ -152,12 +159,13 @@ function normalizeSignalRecordsForDay(
   });
 }
 
-function loadStoredOfflineSignals(): SmcStoredSignalRecord[] {
+function loadStoredOfflineSignals(scopeKey?: string): SmcStoredSignalRecord[] {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
     return [];
   }
   try {
-    const raw = window.localStorage.getItem(OFFLINE_SIGNALS_STORAGE_KEY);
+    const key = resolveSignalScopedKey(OFFLINE_SIGNALS_STORAGE_KEY, scopeKey);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -176,23 +184,28 @@ function loadStoredOfflineSignals(): SmcStoredSignalRecord[] {
   }
 }
 
-function saveStoredOfflineSignals(records: SmcStoredSignalRecord[]): void {
+function saveStoredOfflineSignals(records: SmcStoredSignalRecord[], scopeKey?: string): void {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
     return;
   }
   try {
-    window.localStorage.setItem(OFFLINE_SIGNALS_STORAGE_KEY, JSON.stringify(records));
+    window.localStorage.setItem(
+      resolveSignalScopedKey(OFFLINE_SIGNALS_STORAGE_KEY, scopeKey),
+      JSON.stringify(records)
+    );
   } catch {
     // Ignore quota errors
   }
 }
 
-function loadStoredDeletedSignals(): SmcDeletedSignalRecord[] {
+function loadStoredDeletedSignals(scopeKey?: string): SmcDeletedSignalRecord[] {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
     return [];
   }
   try {
-    const raw = window.localStorage.getItem(DELETED_SIGNALS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(
+      resolveSignalScopedKey(DELETED_SIGNALS_STORAGE_KEY, scopeKey)
+    );
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -210,35 +223,43 @@ function loadStoredDeletedSignals(): SmcDeletedSignalRecord[] {
   }
 }
 
-function saveStoredDeletedSignals(records: SmcDeletedSignalRecord[]): void {
+function saveStoredDeletedSignals(records: SmcDeletedSignalRecord[], scopeKey?: string): void {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
     return;
   }
   try {
-    window.localStorage.setItem(DELETED_SIGNALS_STORAGE_KEY, JSON.stringify(records));
+    window.localStorage.setItem(
+      resolveSignalScopedKey(DELETED_SIGNALS_STORAGE_KEY, scopeKey),
+      JSON.stringify(records)
+    );
   } catch {
     // Ignore quota errors
   }
 }
 
-function loadResurfaceDeletedOption(): boolean {
+function loadResurfaceDeletedOption(scopeKey?: string): boolean {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
     return true;
   }
   try {
-    const raw = window.localStorage.getItem(RESURFACE_DELETED_OPTION_STORAGE_KEY);
+    const raw = window.localStorage.getItem(
+      resolveSignalScopedKey(RESURFACE_DELETED_OPTION_STORAGE_KEY, scopeKey)
+    );
     return raw !== 'false';
   } catch {
     return true;
   }
 }
 
-function saveResurfaceDeletedOption(enabled: boolean): void {
+function saveResurfaceDeletedOption(enabled: boolean, scopeKey?: string): void {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
     return;
   }
   try {
-    window.localStorage.setItem(RESURFACE_DELETED_OPTION_STORAGE_KEY, enabled ? 'true' : 'false');
+    window.localStorage.setItem(
+      resolveSignalScopedKey(RESURFACE_DELETED_OPTION_STORAGE_KEY, scopeKey),
+      enabled ? 'true' : 'false'
+    );
   } catch {
     // Ignore quota errors
   }
@@ -708,8 +729,11 @@ const MemoHistorySignalCard: React.FC<MemoHistorySignalCardProps> = React.memo(
 export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
   isActive = true,
   onNavigate,
+  userId,
+  accountId,
 }) => {
   const { tr } = useLanguage();
+  const signalScopeKey = `${userId || 'guest'}__${accountId || 'ALL'}`;
 
   const todayDateKey = getCurrentWibDateKey();
 
@@ -816,13 +840,13 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
   }, [isOptionsMenuOpen]);
 
   const [storedSignals, setStoredSignals] = useState<SmcStoredSignalRecord[]>(() =>
-    loadStoredOfflineSignals()
+    loadStoredOfflineSignals(signalScopeKey)
   );
   const [deletedSignals, setDeletedSignals] = useState<SmcDeletedSignalRecord[]>(() =>
-    loadStoredDeletedSignals()
+    loadStoredDeletedSignals(signalScopeKey)
   );
   const [resurfaceDeletedSignals, setResurfaceDeletedSignals] = useState<boolean>(() =>
-    loadResurfaceDeletedOption()
+    loadResurfaceDeletedOption(signalScopeKey)
   );
 
   const storedSignalsRef = useRef<SmcStoredSignalRecord[]>(storedSignals);
@@ -831,19 +855,32 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
   deletedSignalsRef.current = deletedSignals;
   const resurfaceOptionRef = useRef<boolean>(resurfaceDeletedSignals);
   resurfaceOptionRef.current = resurfaceDeletedSignals;
+  const lastLoadedSignalScopeRef = useRef<string>(signalScopeKey);
+
+  // Reload signal cache cleanly when switching user or account without clobbering the new key
+  useEffect(() => {
+    if (lastLoadedSignalScopeRef.current === signalScopeKey) return;
+    lastLoadedSignalScopeRef.current = signalScopeKey;
+    setStoredSignals(loadStoredOfflineSignals(signalScopeKey));
+    setDeletedSignals(loadStoredDeletedSignals(signalScopeKey));
+    setResurfaceDeletedSignals(loadResurfaceDeletedOption(signalScopeKey));
+  }, [signalScopeKey]);
 
   // Persist to localStorage whenever storedSignals / deletedSignals / resurface option change
   useEffect(() => {
-    saveStoredOfflineSignals(storedSignals);
-  }, [storedSignals]);
+    if (lastLoadedSignalScopeRef.current !== signalScopeKey) return;
+    saveStoredOfflineSignals(storedSignals, signalScopeKey);
+  }, [storedSignals, signalScopeKey]);
 
   useEffect(() => {
-    saveStoredDeletedSignals(deletedSignals);
-  }, [deletedSignals]);
+    if (lastLoadedSignalScopeRef.current !== signalScopeKey) return;
+    saveStoredDeletedSignals(deletedSignals, signalScopeKey);
+  }, [deletedSignals, signalScopeKey]);
 
   useEffect(() => {
-    saveResurfaceDeletedOption(resurfaceDeletedSignals);
-  }, [resurfaceDeletedSignals]);
+    if (lastLoadedSignalScopeRef.current !== signalScopeKey) return;
+    saveResurfaceDeletedOption(resurfaceDeletedSignals, signalScopeKey);
+  }, [resurfaceDeletedSignals, signalScopeKey]);
 
   // Automatically roll selectedDateKey and archive prior days' ON_GOING signals to PREVIOUS on a new WIB calendar day
   const lastTodayRef = useRef<string>(todayDateKey);
@@ -891,12 +928,12 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
         syncAll();
       } else if (e.key === MACRO_SNAPSHOT_LOCAL_STORAGE_KEY) {
         syncMacroEvents();
-      } else if (e.key === OFFLINE_SIGNALS_STORAGE_KEY) {
-        setStoredSignals(loadStoredOfflineSignals());
-      } else if (e.key === DELETED_SIGNALS_STORAGE_KEY) {
-        setDeletedSignals(loadStoredDeletedSignals());
-      } else if (e.key === RESURFACE_DELETED_OPTION_STORAGE_KEY) {
-        setResurfaceDeletedSignals(loadResurfaceDeletedOption());
+      } else if (e.key === resolveSignalScopedKey(OFFLINE_SIGNALS_STORAGE_KEY, signalScopeKey)) {
+        setStoredSignals(loadStoredOfflineSignals(signalScopeKey));
+      } else if (e.key === resolveSignalScopedKey(DELETED_SIGNALS_STORAGE_KEY, signalScopeKey)) {
+        setDeletedSignals(loadStoredDeletedSignals(signalScopeKey));
+      } else if (e.key === resolveSignalScopedKey(RESURFACE_DELETED_OPTION_STORAGE_KEY, signalScopeKey)) {
+        setResurfaceDeletedSignals(loadResurfaceDeletedOption(signalScopeKey));
       }
     };
     window.addEventListener(MANUAL_AMD_OVERRIDE_CHANGE_EVENT, syncAll);

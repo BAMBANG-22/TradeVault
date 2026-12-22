@@ -56,16 +56,21 @@ import {
 interface AgentDeskViewProps {
   trades: Trade[];
   settings: AppSettings;
+  userId?: string | null;
   isActive?: boolean;
   onNavigate?: (tab: string) => void;
 }
 
 const MAX_STORED_MESSAGES = 60;
 
-function loadStoredMessages(): AgentDeskMessage[] {
+function resolveChatStorageKey(scopeKey: string): string {
+  return scopeKey ? `${AGENT_DESK_CHAT_STORAGE_KEY}_${scopeKey}` : AGENT_DESK_CHAT_STORAGE_KEY;
+}
+
+function loadStoredMessages(scopeKey: string): AgentDeskMessage[] {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return [];
   try {
-    const raw = window.localStorage.getItem(AGENT_DESK_CHAT_STORAGE_KEY);
+    const raw = window.localStorage.getItem(resolveChatStorageKey(scopeKey));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.slice(-MAX_STORED_MESSAGES) : [];
@@ -74,11 +79,11 @@ function loadStoredMessages(): AgentDeskMessage[] {
   }
 }
 
-function saveStoredMessages(messages: AgentDeskMessage[]) {
+function saveStoredMessages(messages: AgentDeskMessage[], scopeKey: string) {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
   try {
     window.localStorage.setItem(
-      AGENT_DESK_CHAT_STORAGE_KEY,
+      resolveChatStorageKey(scopeKey),
       JSON.stringify(messages.slice(-MAX_STORED_MESSAGES))
     );
   } catch {
@@ -128,18 +133,28 @@ function renderSafeRichText(text: string): React.ReactNode {
   });
 }
 
-export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, isActive = true }) => {
+export const AgentDeskView: React.FC<AgentDeskViewProps> = ({
+  trades,
+  settings,
+  userId,
+  isActive = true,
+}) => {
   const { language, tr } = useLanguage();
   const { theme } = useTheme();
   const isDark = theme === 'dark';
+  const agentScopeKey = `${userId || 'guest'}__${settings.activeAccountId || 'ALL'}`;
 
-  const [messages, setMessages] = useState<AgentDeskMessage[]>(() => loadStoredMessages());
+  const [messages, setMessages] = useState<AgentDeskMessage[]>(() =>
+    loadStoredMessages(agentScopeKey)
+  );
   const [input, setInput] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [isEndingSession, setIsEndingSession] = useState(false);
   const [syncStatusText, setSyncStatusText] = useState<string | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
-  const [memoryItems, setMemoryItems] = useState<AgentMemoryItem[]>(() => loadAgentMemory());
+  const [memoryItems, setMemoryItems] = useState<AgentMemoryItem[]>(() =>
+    loadAgentMemory(agentScopeKey)
+  );
   const [expandedTraceIds, setExpandedTraceIds] = useState<Record<string, boolean>>({});
   const [chatTheme, setChatTheme] = useState<AgentChatThemeConfig>(() =>
     loadAgentChatTheme(isDark)
@@ -153,6 +168,18 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
   const wallpaperInputRef = useRef<HTMLInputElement | null>(null);
   const lastBgSyncRef = useRef<number>(0);
   const rolloverCheckedRef = useRef<boolean>(false);
+  const lastLoadedScopeRef = useRef<string>(agentScopeKey);
+
+  // Reload chat history and offline memory cleanly when switching user or trading account
+  useEffect(() => {
+    if (lastLoadedScopeRef.current === agentScopeKey) return;
+    lastLoadedScopeRef.current = agentScopeKey;
+    rolloverCheckedRef.current = false;
+    setMessages(loadStoredMessages(agentScopeKey));
+    setMemoryItems(loadAgentMemory(agentScopeKey));
+    setExpandedTraceIds({});
+    setSessionNotice(null);
+  }, [agentScopeKey]);
 
   const { absorbedSummary } = useMemo(
     () => buildAgentDeskContext(trades, settings, language),
@@ -176,8 +203,9 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
   );
 
   useEffect(() => {
-    saveStoredMessages(messages);
-  }, [messages]);
+    if (lastLoadedScopeRef.current !== agentScopeKey) return;
+    saveStoredMessages(messages, agentScopeKey);
+  }, [messages, agentScopeKey]);
 
   useEffect(() => {
     if (isActive) {
@@ -207,8 +235,8 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
     rolloverCheckedRef.current = true;
 
     const today = getTodayLocalDateKey();
-    const lastDay = loadLastSessionDayKey();
-    const stored = loadStoredMessages();
+    const lastDay = loadLastSessionDayKey(agentScopeKey);
+    const stored = loadStoredMessages(agentScopeKey);
     const lastMsgDay =
       stored.length > 0 && stored[stored.length - 1]?.createdAt
         ? getTodayLocalDateKey(new Date(stored[stored.length - 1].createdAt))
@@ -224,8 +252,8 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
           const result = await endAgentDeskSession({ messages: stored, language });
           setMessages([]);
           setExpandedTraceIds({});
-          saveStoredMessages([]);
-          setMemoryItems(loadAgentMemory());
+          saveStoredMessages([], agentScopeKey);
+          setMemoryItems(loadAgentMemory(agentScopeKey));
           setSessionNotice(
             language === 'en'
               ? `New Day started · Previous session archived (${result.savedMemoriesCount} memories kept).`
@@ -236,9 +264,9 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
         }
       })();
     } else if (!lastDay) {
-      saveLastSessionDayKey(today);
+      saveLastSessionDayKey(today, agentScopeKey);
     }
-  }, [isActive, language]);
+  }, [isActive, language, agentScopeKey]);
 
   const updateChatTheme = (patch: Partial<AgentChatThemeConfig>) => {
     setChatTheme((prev) => {
@@ -322,7 +350,7 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
 
     const nextHistory = [...messages, userMsg];
     setMessages(nextHistory);
-    saveLastSessionDayKey(getTodayLocalDateKey());
+    saveLastSessionDayKey(getTodayLocalDateKey(), agentScopeKey);
     setInput('');
     setIsSending(true);
     if (textareaRef.current) {
@@ -344,7 +372,7 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
       if (reply.detectedAgentName) {
         updateChatTheme({ agentName: reply.detectedAgentName });
       }
-      setMemoryItems(loadAgentMemory());
+      setMemoryItems(loadAgentMemory(agentScopeKey));
 
       const assistantMsg: AgentDeskMessage = {
         id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -381,7 +409,7 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
   const handleClearChat = () => {
     setMessages([]);
     setExpandedTraceIds({});
-    saveStoredMessages([]);
+    saveStoredMessages([], agentScopeKey);
   };
 
   const handleEndSession = async () => {
@@ -391,8 +419,8 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
       const result = await endAgentDeskSession({ messages, language });
       setMessages([]);
       setExpandedTraceIds({});
-      saveStoredMessages([]);
-      setMemoryItems(loadAgentMemory());
+      saveStoredMessages([], agentScopeKey);
+      setMemoryItems(loadAgentMemory(agentScopeKey));
       setSessionNotice(
         tr(
           `Sesi diakhiri · Intisari disimpan ke memori offline (${result.savedMemoriesCount} catatan).`,
@@ -448,7 +476,7 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
         <button
           type="button"
           onClick={() => {
-            setMemoryItems(loadAgentMemory());
+            setMemoryItems(loadAgentMemory(agentScopeKey));
             setIsCustomizeOpen(true);
           }}
           className="flex items-center gap-3 min-w-0 text-left group cursor-pointer focus-visible:outline-none"
@@ -508,7 +536,7 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
           <button
             type="button"
             onClick={() => {
-              setMemoryItems(loadAgentMemory());
+              setMemoryItems(loadAgentMemory(agentScopeKey));
               setIsCustomizeOpen(true);
             }}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-[#E4E4E7] dark:border-[#20252D] text-[11px] font-medium text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161B24] transition-colors cursor-pointer"
@@ -1091,7 +1119,7 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
                 {memoryItems.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setMemoryItems(clearAgentMemory())}
+                    onClick={() => setMemoryItems(clearAgentMemory(agentScopeKey))}
                     className="text-[11px] text-[#E11D48] hover:underline cursor-pointer"
                   >
                     {tr('Hapus Semua', 'Clear All')}
@@ -1129,7 +1157,7 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
                       </div>
                       <button
                         type="button"
-                        onClick={() => setMemoryItems(deleteAgentMemoryItem(mem.id))}
+                        onClick={() => setMemoryItems(deleteAgentMemoryItem(mem.id, agentScopeKey))}
                         className="shrink-0 p-1 rounded-full text-[#64748B] hover:text-[#E11D48] hover:bg-[#F4F4F5] dark:hover:bg-[#161B24] cursor-pointer"
                         title={tr('Hapus memori ini', 'Delete this memory')}
                       >

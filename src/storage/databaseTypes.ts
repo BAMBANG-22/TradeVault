@@ -300,6 +300,12 @@ export interface TradeNotesMetaPayload {
   syncRevision?: number;
   lastMutationId?: string;
   closeExchangeRate?: HistoricalExchangeRateSnapshot;
+  accountId?: string;
+  playbookId?: string;
+  mistakeTags?: string[];
+  emotionTag?: string;
+  checklistPassed?: boolean;
+  ruleCompliant?: boolean;
 }
 
 export interface DecodedTradeNotesResult {

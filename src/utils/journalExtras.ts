@@ -12,6 +12,8 @@ import {
 import {
   resolveTradeLifecycle,
   isTradeClosedForRealizedMetrics,
+  decodeLifecycleMetaFromExecutionNotes,
+  encodeLifecycleMetaIntoExecutionNotes,
 } from './tradeLifecycle';
 import {
   MACRO_SNAPSHOT_LOCAL_STORAGE_KEY,
@@ -355,21 +357,45 @@ export function findNearbyMacroEventsForTrade(trade: Trade): TradeMacroNewsMatch
 
 const PERIODIC_REVIEWS_KEY_PREFIX = 'vlo_periodic_reviews_v1_';
 
-export function loadPeriodicReviews(userId?: string | null): PeriodicReview[] {
+function resolvePeriodicReviewStorageKey(userId?: string | null, accountId?: string | null): string {
+  const userPart = (userId || 'guest').trim() || 'guest';
+  const accountPart = (accountId || 'ALL').trim() || 'ALL';
+  return `${PERIODIC_REVIEWS_KEY_PREFIX}${userPart}_${accountPart}`;
+}
+
+export function loadPeriodicReviews(
+  userId?: string | null,
+  accountId?: string | null
+): PeriodicReview[] {
   try {
-    const key = `${PERIODIC_REVIEWS_KEY_PREFIX}${userId || 'guest'}`;
-    const raw = localStorage.getItem(key);
+    const cleanAccount = (accountId || 'ALL').trim() || 'ALL';
+    const key = resolvePeriodicReviewStorageKey(userId, cleanAccount);
+    let raw = localStorage.getItem(key);
+    if (!raw && (cleanAccount === 'ALL' || cleanAccount === PRIMARY_ACCOUNT_ID)) {
+      const legacyKey = `${PERIODIC_REVIEWS_KEY_PREFIX}${userId || 'guest'}`;
+      raw = localStorage.getItem(legacyKey);
+    }
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    if (cleanAccount !== 'ALL') {
+      return parsed.filter(
+        (r: PeriodicReview) => !r.accountId || r.accountId === cleanAccount
+      );
+    }
+    return parsed;
   } catch {
     return [];
   }
 }
 
-export function savePeriodicReviews(reviews: PeriodicReview[], userId?: string | null): void {
+export function savePeriodicReviews(
+  reviews: PeriodicReview[],
+  userId?: string | null,
+  accountId?: string | null
+): void {
   try {
-    const key = `${PERIODIC_REVIEWS_KEY_PREFIX}${userId || 'guest'}`;
+    const key = resolvePeriodicReviewStorageKey(userId, accountId);
     localStorage.setItem(key, JSON.stringify(reviews));
   } catch {
     // ignore storage quota errors
@@ -548,15 +574,24 @@ export function summarizeCapitalTransactions(
   // Legacy manual adjustment fallback (when ledger hasn't been initialized yet)
   const isAllOrPrimary =
     !activeAccountId || activeAccountId === 'ALL' || activeAccountId === PRIMARY_ACCOUNT_ID;
+  const matchedAccount =
+    activeAccountId && activeAccountId !== 'ALL' && Array.isArray(settings.accounts)
+      ? settings.accounts.find((a) => a.id === activeAccountId)
+      : undefined;
+  const rawLegacyDep = isAllOrPrimary
+    ? matchedAccount?.totalDeposits ?? settings.totalDeposits
+    : matchedAccount?.totalDeposits;
+  const rawLegacyWd = isAllOrPrimary
+    ? matchedAccount?.totalWithdrawals ?? settings.totalWithdrawals
+    : matchedAccount?.totalWithdrawals;
+
   const legacyDeposits =
-    isAllOrPrimary && Number.isFinite(settings.totalDeposits) && (settings.totalDeposits || 0) > 0
-      ? Math.round(((settings.totalDeposits as number) + Number.EPSILON) * 100) / 100
+    Number.isFinite(rawLegacyDep) && (rawLegacyDep || 0) > 0
+      ? Math.round(((rawLegacyDep as number) + Number.EPSILON) * 100) / 100
       : 0;
   const legacyWithdrawals =
-    isAllOrPrimary &&
-    Number.isFinite(settings.totalWithdrawals) &&
-    (settings.totalWithdrawals || 0) > 0
-      ? Math.round(((settings.totalWithdrawals as number) + Number.EPSILON) * 100) / 100
+    Number.isFinite(rawLegacyWd) && (rawLegacyWd || 0) > 0
+      ? Math.round(((rawLegacyWd as number) + Number.EPSILON) * 100) / 100
       : 0;
 
   return {
@@ -631,6 +666,45 @@ export function buildUpdatedCapitalSettings(
   };
 }
 
+export function stampAccountIdOnTrade(
+  trade: Trade,
+  targetAccountId: string,
+  options?: { force?: boolean }
+): Trade {
+  const cleanTarget = (targetAccountId || '').trim();
+  const resolvedTarget =
+    cleanTarget && cleanTarget !== 'ALL' ? cleanTarget : PRIMARY_ACCOUNT_ID;
+  const existingMeta = decodeLifecycleMetaFromExecutionNotes(trade.executionNotes);
+  const existingAccountId =
+    (typeof trade.accountId === 'string' && trade.accountId.trim()) ||
+    (typeof existingMeta.accountId === 'string' && existingMeta.accountId.trim()) ||
+    undefined;
+
+  if (!options?.force && existingAccountId) {
+    // Keep existing explicit accountId synced across both top-level and [TV_META]
+    if (trade.accountId === existingAccountId && existingMeta.accountId === existingAccountId) {
+      return trade;
+    }
+    return {
+      ...trade,
+      accountId: existingAccountId,
+      executionNotes: encodeLifecycleMetaIntoExecutionNotes(trade.executionNotes, {
+        ...existingMeta,
+        accountId: existingAccountId,
+      }),
+    };
+  }
+
+  return {
+    ...trade,
+    accountId: resolvedTarget,
+    executionNotes: encodeLifecycleMetaIntoExecutionNotes(trade.executionNotes, {
+      ...existingMeta,
+      accountId: resolvedTarget,
+    }),
+  };
+}
+
 export function resolveAccountScopedSettings(
   settings: AppSettings,
   activeAccountId?: string
@@ -657,9 +731,175 @@ export function resolveAccountScopedSettings(
   return {
     ...settings,
     startingBalance: matched.startingBalance,
+    currency: matched.currency ?? settings.currency,
+    currencySymbol: matched.currencySymbol ?? settings.currencySymbol,
+    xauusdContractSize: matched.xauusdContractSize ?? settings.xauusdContractSize,
+    xauusdPointValue: matched.xauusdPointValue ?? settings.xauusdPointValue,
+    xauusdPipSize: matched.xauusdPipSize ?? settings.xauusdPipSize,
+    xauusdPipValuePer001Lot: matched.xauusdPipValuePer001Lot ?? settings.xauusdPipValuePer001Lot,
+    xauusdMinLot: matched.xauusdMinLot ?? settings.xauusdMinLot,
+    xauusdLotStep: matched.xauusdLotStep ?? settings.xauusdLotStep,
+    defaultLeverage: matched.defaultLeverage ?? settings.defaultLeverage,
+    brokerCommissionPerLot: matched.brokerCommissionPerLot ?? settings.brokerCommissionPerLot,
+    riskCapitalBasis: matched.riskCapitalBasis ?? settings.riskCapitalBasis,
+    defaultRiskPercent: matched.defaultRiskPercent ?? settings.defaultRiskPercent,
+    maxTradeRiskPercent: matched.maxTradeRiskPercent ?? settings.maxTradeRiskPercent,
+    maxTradeRiskAmount: matched.maxTradeRiskAmount ?? settings.maxTradeRiskAmount,
+    maxDailyLossPercent: matched.maxDailyLossPercent ?? settings.maxDailyLossPercent,
+    maxDailyLossAmount: matched.maxDailyLossAmount ?? settings.maxDailyLossAmount,
+    maxConsecutiveLossLimit: matched.maxConsecutiveLossLimit ?? settings.maxConsecutiveLossLimit,
+    maxDrawdownLimitPercent: matched.maxDrawdownLimitPercent ?? settings.maxDrawdownLimitPercent,
+    targetMonthlyReturnPercent: matched.targetMonthlyReturnPercent ?? settings.targetMonthlyReturnPercent,
+    resetTimezone: matched.resetTimezone ?? settings.resetTimezone,
+    dailyLossAlertEnabled: matched.dailyLossAlertEnabled ?? settings.dailyLossAlertEnabled,
+    stopTradingAlertEnabled: matched.stopTradingAlertEnabled ?? settings.stopTradingAlertEnabled,
+    preTradeChecklist: Array.isArray(matched.preTradeChecklist)
+      ? matched.preTradeChecklist
+      : settings.preTradeChecklist,
+    playbooks: Array.isArray(matched.playbooks) ? matched.playbooks : settings.playbooks,
     capitalTransactions: cashflow.usesLedger ? cashflow.transactions : settings.capitalTransactions,
     totalDeposits: cashflow.totalDeposits,
     totalWithdrawals: cashflow.totalWithdrawals,
+  };
+}
+
+/**
+ * Applies edits made in a scoped view (preferences, risk rules, checklist, playbooks)
+ * exclusively to the target TradingAccount when activeAccountId !== 'ALL'.
+ * Root fields are preserved untouched for non-primary sub-accounts and kept synced when
+ * editing 'ALL' or PRIMARY_ACCOUNT_ID.
+ */
+export function applyScopedSettingsToAccount(
+  rootSettings: AppSettings,
+  updatedScoped: Partial<AppSettings>,
+  targetAccountId?: string
+): AppSettings {
+  const cleanTarget = (targetAccountId || rootSettings.activeAccountId || 'ALL').trim();
+  const baseAccounts = resolveConfiguredAccounts(rootSettings);
+  const hasLedger = Array.isArray(rootSettings.capitalTransactions);
+
+  if (!cleanTarget || cleanTarget === 'ALL') {
+    const merged: AppSettings = {
+      ...rootSettings,
+      ...updatedScoped,
+      accounts: Array.isArray(updatedScoped.accounts) ? updatedScoped.accounts : rootSettings.accounts,
+      activeAccountId: updatedScoped.activeAccountId ?? rootSettings.activeAccountId,
+      capitalTransactions: hasLedger
+        ? rootSettings.capitalTransactions
+        : updatedScoped.capitalTransactions,
+      totalDeposits: hasLedger
+        ? rootSettings.totalDeposits
+        : updatedScoped.totalDeposits ?? rootSettings.totalDeposits,
+      totalWithdrawals: hasLedger
+        ? rootSettings.totalWithdrawals
+        : updatedScoped.totalWithdrawals ?? rootSettings.totalWithdrawals,
+    };
+    if (merged.accounts && merged.accounts.length === 1) {
+      merged.accounts = merged.accounts.map((acc) => ({
+        ...acc,
+        startingBalance: updatedScoped.startingBalance ?? acc.startingBalance,
+        currency: updatedScoped.currency ?? acc.currency,
+        currencySymbol: updatedScoped.currencySymbol ?? acc.currencySymbol,
+        xauusdContractSize: updatedScoped.xauusdContractSize ?? acc.xauusdContractSize,
+        xauusdPointValue: updatedScoped.xauusdPointValue ?? acc.xauusdPointValue,
+        xauusdPipSize: updatedScoped.xauusdPipSize ?? acc.xauusdPipSize,
+        xauusdPipValuePer001Lot: updatedScoped.xauusdPipValuePer001Lot ?? acc.xauusdPipValuePer001Lot,
+        xauusdMinLot: updatedScoped.xauusdMinLot ?? acc.xauusdMinLot,
+        xauusdLotStep: updatedScoped.xauusdLotStep ?? acc.xauusdLotStep,
+        defaultLeverage: updatedScoped.defaultLeverage ?? acc.defaultLeverage,
+        brokerCommissionPerLot: updatedScoped.brokerCommissionPerLot ?? acc.brokerCommissionPerLot,
+        riskCapitalBasis: updatedScoped.riskCapitalBasis ?? acc.riskCapitalBasis,
+        defaultRiskPercent: updatedScoped.defaultRiskPercent ?? acc.defaultRiskPercent,
+        maxTradeRiskPercent: updatedScoped.maxTradeRiskPercent ?? acc.maxTradeRiskPercent,
+        maxTradeRiskAmount: updatedScoped.maxTradeRiskAmount ?? acc.maxTradeRiskAmount,
+        maxDailyLossPercent: updatedScoped.maxDailyLossPercent ?? acc.maxDailyLossPercent,
+        maxDailyLossAmount: updatedScoped.maxDailyLossAmount ?? acc.maxDailyLossAmount,
+        maxConsecutiveLossLimit: updatedScoped.maxConsecutiveLossLimit ?? acc.maxConsecutiveLossLimit,
+        maxDrawdownLimitPercent: updatedScoped.maxDrawdownLimitPercent ?? acc.maxDrawdownLimitPercent,
+        targetMonthlyReturnPercent: updatedScoped.targetMonthlyReturnPercent ?? acc.targetMonthlyReturnPercent,
+        resetTimezone: updatedScoped.resetTimezone ?? acc.resetTimezone,
+        dailyLossAlertEnabled: updatedScoped.dailyLossAlertEnabled ?? acc.dailyLossAlertEnabled,
+        stopTradingAlertEnabled: updatedScoped.stopTradingAlertEnabled ?? acc.stopTradingAlertEnabled,
+        preTradeChecklist: Array.isArray(updatedScoped.preTradeChecklist)
+          ? updatedScoped.preTradeChecklist
+          : acc.preTradeChecklist,
+        playbooks: Array.isArray(updatedScoped.playbooks) ? updatedScoped.playbooks : acc.playbooks,
+      }));
+    }
+    return merged;
+  }
+
+  const nextAccounts = baseAccounts.map((acc) => {
+    if (acc.id !== cleanTarget) return acc;
+    return {
+      ...acc,
+      startingBalance:
+        updatedScoped.startingBalance !== undefined
+          ? updatedScoped.startingBalance
+          : acc.startingBalance,
+      currency: updatedScoped.currency ?? acc.currency,
+      currencySymbol: updatedScoped.currencySymbol ?? acc.currencySymbol,
+      xauusdContractSize: updatedScoped.xauusdContractSize ?? acc.xauusdContractSize,
+      xauusdPointValue: updatedScoped.xauusdPointValue ?? acc.xauusdPointValue,
+      xauusdPipSize: updatedScoped.xauusdPipSize ?? acc.xauusdPipSize,
+      xauusdPipValuePer001Lot: updatedScoped.xauusdPipValuePer001Lot ?? acc.xauusdPipValuePer001Lot,
+      xauusdMinLot: updatedScoped.xauusdMinLot ?? acc.xauusdMinLot,
+      xauusdLotStep: updatedScoped.xauusdLotStep ?? acc.xauusdLotStep,
+      defaultLeverage: updatedScoped.defaultLeverage ?? acc.defaultLeverage,
+      brokerCommissionPerLot: updatedScoped.brokerCommissionPerLot ?? acc.brokerCommissionPerLot,
+      riskCapitalBasis: updatedScoped.riskCapitalBasis ?? acc.riskCapitalBasis,
+      defaultRiskPercent: updatedScoped.defaultRiskPercent ?? acc.defaultRiskPercent,
+      maxTradeRiskPercent: updatedScoped.maxTradeRiskPercent ?? acc.maxTradeRiskPercent,
+      maxTradeRiskAmount: updatedScoped.maxTradeRiskAmount ?? acc.maxTradeRiskAmount,
+      maxDailyLossPercent: updatedScoped.maxDailyLossPercent ?? acc.maxDailyLossPercent,
+      maxDailyLossAmount: updatedScoped.maxDailyLossAmount ?? acc.maxDailyLossAmount,
+      maxConsecutiveLossLimit: updatedScoped.maxConsecutiveLossLimit ?? acc.maxConsecutiveLossLimit,
+      maxDrawdownLimitPercent: updatedScoped.maxDrawdownLimitPercent ?? acc.maxDrawdownLimitPercent,
+      targetMonthlyReturnPercent: updatedScoped.targetMonthlyReturnPercent ?? acc.targetMonthlyReturnPercent,
+      resetTimezone: updatedScoped.resetTimezone ?? acc.resetTimezone,
+      dailyLossAlertEnabled: updatedScoped.dailyLossAlertEnabled ?? acc.dailyLossAlertEnabled,
+      stopTradingAlertEnabled: updatedScoped.stopTradingAlertEnabled ?? acc.stopTradingAlertEnabled,
+      totalDeposits:
+        !hasLedger && updatedScoped.totalDeposits !== undefined
+          ? updatedScoped.totalDeposits
+          : acc.totalDeposits,
+      totalWithdrawals:
+        !hasLedger && updatedScoped.totalWithdrawals !== undefined
+          ? updatedScoped.totalWithdrawals
+          : acc.totalWithdrawals,
+      preTradeChecklist: Array.isArray(updatedScoped.preTradeChecklist)
+        ? updatedScoped.preTradeChecklist
+        : acc.preTradeChecklist,
+      playbooks: Array.isArray(updatedScoped.playbooks) ? updatedScoped.playbooks : acc.playbooks,
+    };
+  });
+
+  if (cleanTarget === PRIMARY_ACCOUNT_ID) {
+    return {
+      ...rootSettings,
+      ...updatedScoped,
+      accounts: nextAccounts,
+      activeAccountId: cleanTarget,
+      capitalTransactions: hasLedger
+        ? rootSettings.capitalTransactions
+        : updatedScoped.capitalTransactions,
+      totalDeposits: hasLedger
+        ? rootSettings.totalDeposits
+        : updatedScoped.totalDeposits ?? rootSettings.totalDeposits,
+      totalWithdrawals: hasLedger
+        ? rootSettings.totalWithdrawals
+        : updatedScoped.totalWithdrawals ?? rootSettings.totalWithdrawals,
+    };
+  }
+
+  // Sub-account edit: NEVER overwrite root startingBalance, broker, risk, checklist, playbooks, or root ledger
+  return {
+    ...rootSettings,
+    accounts: nextAccounts,
+    activeAccountId: rootSettings.activeAccountId,
+    capitalTransactions: rootSettings.capitalTransactions,
+    totalDeposits: rootSettings.totalDeposits,
+    totalWithdrawals: rootSettings.totalWithdrawals,
   };
 }
 

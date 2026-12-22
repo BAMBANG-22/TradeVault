@@ -52,6 +52,7 @@ import { Trade } from '../../types/trade';
 import {
   resolveConfiguredAccounts,
   resolveAccountScopedSettings,
+  applyScopedSettingsToAccount,
   filterTradesByAccount,
   getActivePlaybooks,
   getActiveChecklist,
@@ -377,14 +378,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const effectiveAccounts = resolveConfiguredAccounts(settings);
-  const effectivePlaybooks = getActivePlaybooks(settings);
-  const effectiveChecklist = getActiveChecklist(settings);
   const activeAccountId = settings.activeAccountId || 'ALL';
+  const activeAccountObj =
+    activeAccountId !== 'ALL'
+      ? effectiveAccounts.find((a) => a.id === activeAccountId)
+      : undefined;
 
   const scopedSettings = useMemo(
     () => resolveAccountScopedSettings(settings, activeAccountId),
     [settings, activeAccountId]
   );
+
+  const effectivePlaybooks = getActivePlaybooks(scopedSettings);
+  const effectiveChecklist = getActiveChecklist(scopedSettings);
 
   const scopedTrades = useMemo(
     () => filterTradesByAccount(trades, activeAccountId),
@@ -400,7 +406,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const next = effectiveChecklist.map((item) =>
       item.id === itemId ? { ...item, enabled: !item.enabled } : item
     );
-    onSaveSettings({ ...settings, preTradeChecklist: next });
+    onSaveSettings(
+      applyScopedSettingsToAccount(settings, { preTradeChecklist: next }, activeAccountId)
+    );
   };
 
   const handleAddChecklistItem = () => {
@@ -410,14 +418,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       ...effectiveChecklist,
       { id: `chk-${Date.now()}`, labelId: trimmed, labelEn: trimmed, enabled: true },
     ];
-    onSaveSettings({ ...settings, preTradeChecklist: next });
+    onSaveSettings(
+      applyScopedSettingsToAccount(settings, { preTradeChecklist: next }, activeAccountId)
+    );
     setNewChecklistLabel('');
     showFeedback(tr('Item checklist SOP ditambahkan.', 'SOP checklist item added.'));
   };
 
   const handleDeleteChecklistItem = (itemId: string) => {
     const next = effectiveChecklist.filter((item) => item.id !== itemId);
-    onSaveSettings({ ...settings, preTradeChecklist: next });
+    onSaveSettings(
+      applyScopedSettingsToAccount(settings, { preTradeChecklist: next }, activeAccountId)
+    );
   };
 
   useEffect(() => {
@@ -528,10 +540,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setIsConfirmingClearAll(false);
     if (onClearAllTrades) {
       await onClearAllTrades();
+    } else if (activeAccountId !== 'ALL') {
+      const remaining = trades.filter(
+        (t) => !scopedTrades.some((st) => st.id === t.id)
+      );
+      onUpdateTrades(remaining);
     } else {
       onUpdateTrades([]);
     }
-    showFeedback(tr('Seluruh riwayat transaksi telah dihapus.', 'All trade history has been cleared.'));
+    showFeedback(
+      activeAccountObj
+        ? tr(
+            `Seluruh riwayat transaksi akun "${activeAccountObj.name}" telah dihapus.`,
+            `All trade history for account "${activeAccountObj.name}" has been cleared.`
+          )
+        : tr('Seluruh riwayat transaksi telah dihapus.', 'All trade history has been cleared.')
+    );
   };
 
   const handleImportCsvSuccess = async (newTrades: Trade[], mode: 'merge' | 'replace') => {
@@ -1791,13 +1815,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <Trash2 className="h-4 w-4 shrink-0 text-[#E11D48] dark:text-[#E05260] stroke-[1.75] mt-0.5" />
             <div className="min-w-0">
               <span className="text-xs font-semibold text-[#E11D48] dark:text-[#E05260] block">
-                {tr('Reset Total Jurnal', 'Full Journal Reset')}
+                {activeAccountObj
+                  ? tr(
+                      `Reset Jurnal Akun: ${activeAccountObj.name}`,
+                      `Reset Account Journal: ${activeAccountObj.name}`
+                    )
+                  : tr('Reset Total Jurnal', 'Full Journal Reset')}
               </span>
               <span className="text-[11px] text-[#526071] dark:text-[#929BA9] block mt-0.5">
-                {tr(
-                  'Hapus permanen seluruh transaksi untuk memulai jurnal baru dari nol.',
-                  'Permanently delete all trades to start a fresh journal from scratch.'
-                )}
+                {activeAccountObj
+                  ? tr(
+                      `Hapus permanen ${scopedTrades.length} transaksi hanya di akun "${activeAccountObj.name}". Data akun lain tetap aman.`,
+                      `Permanently delete ${scopedTrades.length} trades only in "${activeAccountObj.name}". Other accounts stay safe.`
+                    )
+                  : tr(
+                      'Hapus permanen seluruh transaksi untuk memulai jurnal baru dari nol.',
+                      'Permanently delete all trades to start a fresh journal from scratch.'
+                    )}
               </span>
             </div>
           </div>
@@ -1806,11 +1840,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {!isConfirmingClearAll ? (
               <button
                 type="button"
-                disabled={isCloudSyncing || trades.length === 0}
+                disabled={isCloudSyncing || scopedTrades.length === 0}
                 onClick={() => setIsConfirmingClearAll(true)}
                 className="px-4 py-1.5 rounded-full border border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#E11D48] dark:hover:text-[#E05260] hover:bg-[#FAFAFA] dark:hover:bg-[#161A22] text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
               >
-                {tr('Reset Semua', 'Reset All')}
+                {activeAccountObj ? tr('Reset Akun', 'Reset Account') : tr('Reset Semua', 'Reset All')}
               </button>
             ) : (
               <div className="flex items-center gap-2">
@@ -1828,7 +1862,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onClick={handleConfirmClearAllTrades}
                   className="px-4 py-1.5 rounded-full bg-[#E11D48] hover:bg-[#BE123C] text-white text-xs font-bold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E11D48]/50"
                 >
-                  {tr('Ya, Hapus Semua', 'Yes, Delete All')}
+                  {activeAccountObj
+                    ? tr('Ya, Hapus Akun Ini', 'Yes, Clear This Account')
+                    : tr('Ya, Hapus Semua', 'Yes, Delete All')}
                 </button>
               </div>
             )}

@@ -30,7 +30,7 @@ import {
   transitionPlannedTradeToOpen,
   transitionPlannedTradeToCancelled,
   transitionOpenTradeToClosed,
-  TradeLifecycleMeta,
+  buildPreservedLifecycleMeta,
 } from '../../utils/tradeLifecycle';
 import {
   getCachedUsdIdrRate,
@@ -761,27 +761,17 @@ export const TradeDetailModal: React.FC<TradeDetailModalProps> = ({
             }),
           ];
 
-          const nextMeta: TradeLifecycleMeta = {
-            status: resolved.status,
-            orderType: resolved.orderType,
-            plannedEntry: resolved.plannedEntry,
-            plannedLot: resolved.plannedLot,
-            plannedStopLoss: resolved.plannedStopLoss,
-            plannedTakeProfit: resolved.plannedTakeProfit,
-            plannedDateTime: resolved.plannedDateTime,
-            actualEntry: resolved.actualEntry,
-            actualLot: resolved.actualLot,
-            actualExit: resolved.actualExit,
-            entryTime: resolved.entryTime,
-            exitTime: resolved.exitTime,
-            closeType: resolved.closeType,
-            beforeScreenshotUrl: nextBeforeMeta,
-            afterScreenshotUrl:
-              slot === 'AFTER' ? compressedDataUrl : resolved.afterScreenshotUrl,
-            cancellationReason: resolved.cancellationReason,
-            cancelledAt: resolved.cancelledAt,
-            activityLog: nextLog,
-          };
+          const nextMeta = buildPreservedLifecycleMeta(
+            trade.executionNotes,
+            resolved,
+            {
+              beforeScreenshotUrl: nextBeforeMeta,
+              afterScreenshotUrl:
+                slot === 'AFTER' ? compressedDataUrl : resolved.afterScreenshotUrl,
+              activityLog: nextLog,
+            },
+            trade
+          );
 
           const updatedTrade: Trade = {
             ...trade,
@@ -829,27 +819,16 @@ export const TradeDetailModal: React.FC<TradeDetailModalProps> = ({
             ? resolved.beforeScreenshotUrl
             : undefined;
 
-      const nextMeta: TradeLifecycleMeta = {
-        status: resolved.status,
-        orderType: resolved.orderType,
-        plannedEntry: resolved.plannedEntry,
-        plannedLot: resolved.plannedLot,
-        plannedStopLoss: resolved.plannedStopLoss,
-        plannedTakeProfit: resolved.plannedTakeProfit,
-        plannedDateTime: resolved.plannedDateTime,
-        actualEntry: resolved.actualEntry,
-        actualLot: resolved.actualLot,
-        actualExit: resolved.actualExit,
-        entryTime: resolved.entryTime,
-        exitTime: resolved.exitTime,
-        closeType: resolved.closeType,
-        beforeScreenshotUrl: nextBeforeMeta,
-        afterScreenshotUrl:
-          slot === 'AFTER' ? undefined : resolved.afterScreenshotUrl,
-        cancellationReason: resolved.cancellationReason,
-        cancelledAt: resolved.cancelledAt,
-        activityLog: resolved.activityLog,
-      };
+      const nextMeta = buildPreservedLifecycleMeta(
+        trade.executionNotes,
+        resolved,
+        {
+          beforeScreenshotUrl: nextBeforeMeta,
+          afterScreenshotUrl:
+            slot === 'AFTER' ? undefined : resolved.afterScreenshotUrl,
+        },
+        trade
+      );
 
       const updatedTrade: Trade = {
         ...trade,
@@ -931,26 +910,14 @@ export const TradeDetailModal: React.FC<TradeDetailModalProps> = ({
             : tr('Catatan evaluasi diperbarui', 'Evaluation notes updated'),
         }),
       ];
-      const nextMeta: TradeLifecycleMeta = {
-        status: resolved.status,
-        orderType: resolved.orderType,
-        plannedEntry: resolved.plannedEntry,
-        plannedLot: resolved.plannedLot,
-        plannedStopLoss: resolved.plannedStopLoss,
-        plannedTakeProfit: resolved.plannedTakeProfit,
-        plannedDateTime: resolved.plannedDateTime,
-        actualEntry: resolved.actualEntry,
-        actualLot: resolved.actualLot,
-        actualExit: resolved.actualExit,
-        entryTime: resolved.entryTime,
-        exitTime: resolved.exitTime,
-        closeType: resolved.closeType,
-        beforeScreenshotUrl: resolved.beforeScreenshotUrl,
-        afterScreenshotUrl: resolved.afterScreenshotUrl,
-        cancellationReason: resolved.cancellationReason,
-        cancelledAt: resolved.cancelledAt,
-        activityLog: nextLog,
-      };
+      const nextMeta = buildPreservedLifecycleMeta(
+        trade.executionNotes,
+        resolved,
+        {
+          activityLog: nextLog,
+        },
+        trade
+      );
 
       const updatedTrade: Trade = {
         ...trade,

@@ -31,10 +31,14 @@ export const PeriodicReviewModal: React.FC<PeriodicReviewModalProps> = React.mem
   userId,
 }) => {
   const { tr, isEn } = useLanguage();
+  const activeAccountId = settings.activeAccountId || 'ALL';
+  const reviewScopeKey = `${userId || 'guest'}__${activeAccountId}`;
   const [periodType, setPeriodType] = useState<'WEEKLY' | 'MONTHLY'>('WEEKLY');
   const initialWeekKey = useMemo(() => getIsoWeekKey(new Date()), []);
   const [periodKey, setPeriodKey] = useState<string>(initialWeekKey);
-  const [reviews, setReviews] = useState<PeriodicReview[]>(() => loadPeriodicReviews(userId));
+  const [reviews, setReviews] = useState<PeriodicReview[]>(() =>
+    loadPeriodicReviews(userId, activeAccountId)
+  );
   const [viewMode, setViewMode] = useState<'EDITOR' | 'HISTORY'>('EDITOR');
 
   const initialMatched = useMemo(
@@ -53,13 +57,13 @@ export const PeriodicReviewModal: React.FC<PeriodicReviewModalProps> = React.mem
   const [rating, setRating] = useState<number>(() => initialMatched?.rating || 4);
   const [savedNotice, setSavedNotice] = useState(false);
 
-  const prevUserIdRef = useRef(userId);
+  const prevScopeRef = useRef(reviewScopeKey);
 
-  // Sync reviews ONLY if userId actually changes while mounted (avoids redundant frame-1 re-render on open)
+  // Sync reviews ONLY if userId or activeAccountId actually changes while mounted
   useEffect(() => {
-    if (!isOpen || prevUserIdRef.current === userId) return;
-    prevUserIdRef.current = userId;
-    const reloaded = loadPeriodicReviews(userId);
+    if (!isOpen || prevScopeRef.current === reviewScopeKey) return;
+    prevScopeRef.current = reviewScopeKey;
+    const reloaded = loadPeriodicReviews(userId, activeAccountId);
     setReviews(reloaded);
     const existing = reloaded.find(
       (r) => r.periodType === periodType && r.periodKey === periodKey
@@ -69,7 +73,7 @@ export const PeriodicReviewModal: React.FC<PeriodicReviewModalProps> = React.mem
     setNextPeriodFocus(existing?.nextPeriodFocus || '');
     setRating(existing?.rating || 4);
     setSavedNotice(false);
-  }, [userId, isOpen, periodType, periodKey]);
+  }, [reviewScopeKey, userId, activeAccountId, isOpen, periodType, periodKey]);
 
   // Escape key to close cleanly
   useEffect(() => {
@@ -158,13 +162,13 @@ export const PeriodicReviewModal: React.FC<PeriodicReviewModalProps> = React.mem
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    const reviewId = `${periodType}-${periodKey}`;
+    const reviewId = `${activeAccountId}-${periodType}-${periodKey}`;
     const entry: PeriodicReview = {
       id: reviewId,
       periodType,
       periodKey,
       periodLabel: activeLabel,
-      accountId: settings.activeAccountId,
+      accountId: activeAccountId,
       whatWorked: whatWorked.trim(),
       recurringMistakes: recurringMistakes.trim(),
       nextPeriodFocus: nextPeriodFocus.trim(),
@@ -175,7 +179,7 @@ export const PeriodicReviewModal: React.FC<PeriodicReviewModalProps> = React.mem
 
     const next = [entry, ...reviews.filter((r) => r.id !== reviewId)];
     setReviews(next);
-    savePeriodicReviews(next, userId);
+    savePeriodicReviews(next, userId, activeAccountId);
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2400);
   };
@@ -183,7 +187,7 @@ export const PeriodicReviewModal: React.FC<PeriodicReviewModalProps> = React.mem
   const handleDeleteReview = (id: string) => {
     const next = reviews.filter((r) => r.id !== id);
     setReviews(next);
-    savePeriodicReviews(next, userId);
+    savePeriodicReviews(next, userId, activeAccountId);
   };
 
   const modalNode = (

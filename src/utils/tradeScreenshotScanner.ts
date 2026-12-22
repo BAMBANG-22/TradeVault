@@ -4865,7 +4865,8 @@ export function computeMt5CandidateRiskPreview(
 export function buildClosedTradeFromMt5Candidate(
   candidate: Mt5HistoryTradeCandidate,
   usedIds: Set<string>,
-  settings: AppSettings
+  settings: AppSettings,
+  targetAccountId?: string
 ): Trade {
   let finalId = candidate.ticketId ? `MT5-${candidate.ticketId}` : '';
   if (!finalId || usedIds.has(finalId.toLowerCase())) {
@@ -4948,6 +4949,13 @@ export function buildClosedTradeFromMt5Candidate(
     }),
   ];
 
+  const cleanTargetAccountId =
+    (targetAccountId && targetAccountId.trim() !== 'ALL' ? targetAccountId.trim() : '') ||
+    (settings.activeAccountId && settings.activeAccountId !== 'ALL'
+      ? settings.activeAccountId
+      : '') ||
+    undefined;
+
   const lifecycleMeta: TradeLifecycleMeta = {
     status: 'CLOSED',
     orderType: 'Market',
@@ -4963,6 +4971,7 @@ export function buildClosedTradeFromMt5Candidate(
     exitTime,
     closeType: candidate.closeType,
     closeExchangeRate,
+    accountId: cleanTargetAccountId,
     activityLog,
   };
 
@@ -4996,6 +5005,7 @@ export function buildClosedTradeFromMt5Candidate(
     disciplineRating: compliance.rating !== null ? compliance.rating : undefined,
     executionNotes: finalExecutionNotes || undefined,
     closeExchangeRate,
+    accountId: cleanTargetAccountId,
     isDemo: false,
     createdAt: nowIso,
     updatedAt: nowIso,

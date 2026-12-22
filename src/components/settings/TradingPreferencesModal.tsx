@@ -7,6 +7,7 @@ import {
   PRIMARY_ACCOUNT_ID,
   filterTradesByAccount,
   resolveAccountScopedSettings,
+  applyScopedSettingsToAccount,
 } from '../../utils/journalExtras';
 import { useLanguage } from '../../utils/language';
 import { X, Check, AlertTriangle } from 'lucide-react';
@@ -63,15 +64,19 @@ export const TradingPreferencesModal: React.FC<TradingPreferencesModalProps> = (
     startingBalance: Number.isFinite(scopedSettings.startingBalance)
       ? String(scopedSettings.startingBalance)
       : '',
-    brokerCommissionPerLot: settings.brokerCommissionPerLot
-      ? String(settings.brokerCommissionPerLot)
+    brokerCommissionPerLot: scopedSettings.brokerCommissionPerLot
+      ? String(scopedSettings.brokerCommissionPerLot)
       : '',
-    defaultRiskPercent: settings.defaultRiskPercent ? String(settings.defaultRiskPercent) : '',
-    targetMonthlyReturnPercent: settings.targetMonthlyReturnPercent
-      ? String(settings.targetMonthlyReturnPercent)
+    defaultRiskPercent: scopedSettings.defaultRiskPercent
+      ? String(scopedSettings.defaultRiskPercent)
       : '',
-    totalDeposits: settings.totalDeposits ? String(settings.totalDeposits) : '',
-    totalWithdrawals: settings.totalWithdrawals ? String(settings.totalWithdrawals) : '',
+    targetMonthlyReturnPercent: scopedSettings.targetMonthlyReturnPercent
+      ? String(scopedSettings.targetMonthlyReturnPercent)
+      : '',
+    totalDeposits: scopedSettings.totalDeposits ? String(scopedSettings.totalDeposits) : '',
+    totalWithdrawals: scopedSettings.totalWithdrawals
+      ? String(scopedSettings.totalWithdrawals)
+      : '',
   });
   const [mt5CurrentBalanceInput, setMt5CurrentBalanceInput] = useState<string>(() => {
     const breakdown = calculateCapitalGrowthBreakdown(scopedSettings, journalNetSummary.netProfit);
@@ -91,15 +96,19 @@ export const TradingPreferencesModal: React.FC<TradingPreferencesModalProps> = (
       startingBalance: Number.isFinite(nextScoped.startingBalance)
         ? String(nextScoped.startingBalance)
         : '',
-      brokerCommissionPerLot: settings.brokerCommissionPerLot
-        ? String(settings.brokerCommissionPerLot)
+      brokerCommissionPerLot: nextScoped.brokerCommissionPerLot
+        ? String(nextScoped.brokerCommissionPerLot)
         : '',
-      defaultRiskPercent: settings.defaultRiskPercent ? String(settings.defaultRiskPercent) : '',
-      targetMonthlyReturnPercent: settings.targetMonthlyReturnPercent
-        ? String(settings.targetMonthlyReturnPercent)
+      defaultRiskPercent: nextScoped.defaultRiskPercent
+        ? String(nextScoped.defaultRiskPercent)
         : '',
-      totalDeposits: settings.totalDeposits ? String(settings.totalDeposits) : '',
-      totalWithdrawals: settings.totalWithdrawals ? String(settings.totalWithdrawals) : '',
+      targetMonthlyReturnPercent: nextScoped.targetMonthlyReturnPercent
+        ? String(nextScoped.targetMonthlyReturnPercent)
+        : '',
+      totalDeposits: nextScoped.totalDeposits ? String(nextScoped.totalDeposits) : '',
+      totalWithdrawals: nextScoped.totalWithdrawals
+        ? String(nextScoped.totalWithdrawals)
+        : '',
     });
     setMt5CurrentBalanceInput(String(breakdown.currentBalance));
   }, [settings, isOpen, journalNetSummary.netProfit]);
@@ -161,50 +170,50 @@ export const TradingPreferencesModal: React.FC<TradingPreferencesModalProps> = (
     const finalStartingBalance =
       Number.isFinite(parsedBalance) && parsedBalance >= 0 ? Number(parsedBalance.toFixed(2)) : 0;
 
-    let nextAccounts = formData.accounts;
-    let nextRootStartingBalance = finalStartingBalance;
-
-    if (Array.isArray(formData.accounts) && formData.accounts.length > 0) {
-      if (activeAccountId && activeAccountId !== 'ALL') {
-        nextAccounts = formData.accounts.map((acc) =>
-          acc.id === activeAccountId ? { ...acc, startingBalance: finalStartingBalance } : acc
-        );
-        // Preserve root startingBalance for non-primary sub-accounts unless editing primary account
-        if (activeAccountId !== PRIMARY_ACCOUNT_ID) {
-          nextRootStartingBalance = settings.startingBalance;
-        }
-      } else if (formData.accounts.length === 1) {
-        nextAccounts = formData.accounts.map((acc) => ({
-          ...acc,
-          startingBalance: finalStartingBalance,
-        }));
-      }
-    }
-
     const hasActiveLedger = Array.isArray(settings.capitalTransactions);
-
-    onSave({
-      ...formData,
-      startingBalance: nextRootStartingBalance,
-      accounts: nextAccounts,
+    const updatedScopedFields: Partial<AppSettings> = {
+      startingBalance: finalStartingBalance,
+      currency: formData.currency,
+      currencySymbol: formData.currencySymbol,
+      xauusdContractSize: formData.xauusdContractSize,
+      xauusdPointValue: formData.xauusdPointValue,
+      xauusdPipSize: formData.xauusdPipSize,
+      xauusdPipValuePer001Lot: formData.xauusdPipValuePer001Lot,
+      xauusdMinLot: formData.xauusdMinLot,
+      xauusdLotStep: formData.xauusdLotStep,
+      defaultLeverage: formData.defaultLeverage,
+      riskCapitalBasis: formData.riskCapitalBasis,
       brokerCommissionPerLot:
         Number.isFinite(parsedCommission) && parsedCommission >= 0 ? parsedCommission : 0,
       defaultRiskPercent:
-        Number.isFinite(parsedRisk) && parsedRisk > 0 ? parsedRisk : settings.defaultRiskPercent || 1.0,
+        Number.isFinite(parsedRisk) && parsedRisk > 0
+          ? parsedRisk
+          : scopedSettings.defaultRiskPercent || 1.0,
       targetMonthlyReturnPercent:
         Number.isFinite(parsedTarget) && parsedTarget >= 0 ? parsedTarget : 0,
-      capitalTransactions: hasActiveLedger ? settings.capitalTransactions : undefined,
       totalDeposits: hasActiveLedger
-        ? settings.totalDeposits ?? 0
+        ? undefined
         : Number.isFinite(parsedDeposits) && parsedDeposits >= 0
         ? parsedDeposits
         : 0,
       totalWithdrawals: hasActiveLedger
-        ? settings.totalWithdrawals ?? 0
+        ? undefined
         : Number.isFinite(parsedWithdrawals) && parsedWithdrawals >= 0
         ? parsedWithdrawals
         : 0,
-    });
+    };
+
+    const nextSettings = applyScopedSettingsToAccount(
+      settings,
+      updatedScopedFields,
+      activeAccountId
+    );
+    // Keep legacy root startingBalance untouched if editing a non-primary sub-account
+    if (activeAccountId && activeAccountId !== 'ALL' && activeAccountId !== PRIMARY_ACCOUNT_ID) {
+      nextSettings.startingBalance = settings.startingBalance;
+    }
+
+    onSave(nextSettings);
     onClose();
   };
 

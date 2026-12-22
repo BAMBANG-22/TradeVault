@@ -58,8 +58,10 @@ import {
 import {
   MISTAKE_TAGS_CATALOG,
   EMOTION_TAGS_CATALOG,
+  PRIMARY_ACCOUNT_ID,
   getActiveChecklist,
   getActivePlaybooks,
+  resolveConfiguredAccounts,
   resolveTradeBehavior,
 } from '../../utils/journalExtras';
 import { playErrorTone } from '../../utils/soundEngine';
@@ -340,6 +342,12 @@ export const TradeForm: React.FC<TradeFormProps> = ({
     [settings]
   );
   const effectivePlaybooks = useMemo(() => getActivePlaybooks(settings), [settings]);
+  const effectiveAccounts = useMemo(() => resolveConfiguredAccounts(settings), [settings]);
+  const defaultTargetAccountId =
+    initialBehavior?.accountId ||
+    initialTrade?.accountId ||
+    (activeAccountId && activeAccountId !== 'ALL' ? activeAccountId : PRIMARY_ACCOUNT_ID);
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(defaultTargetAccountId);
 
   const [mistakeTags, setMistakeTags] = useState<string[]>(initialBehavior?.mistakeTags || []);
   const [emotionTag, setEmotionTag] = useState<string>(initialBehavior?.emotionTag || '');
@@ -575,6 +583,11 @@ export const TradeForm: React.FC<TradeFormProps> = ({
       setMistakeTags(behav.mistakeTags);
       setEmotionTag(behav.emotionTag || '');
       setPlaybookId(behav.playbookId || '');
+      setSelectedAccountId(
+        behav.accountId ||
+          initialTrade.accountId ||
+          (activeAccountId && activeAccountId !== 'ALL' ? activeAccountId : PRIMARY_ACCOUNT_ID)
+      );
       setCheckedChecklistIds(behav.checklistPassed ? effectiveChecklist.map((c) => c.id) : []);
       setIsChecklistExpanded(false);
       setErrorMsg(null);
@@ -616,13 +629,16 @@ export const TradeForm: React.FC<TradeFormProps> = ({
       setMistakeTags([]);
       setEmotionTag('');
       setPlaybookId(initialPlaybook?.id || '');
+      setSelectedAccountId(
+        activeAccountId && activeAccountId !== 'ALL' ? activeAccountId : PRIMARY_ACCOUNT_ID
+      );
       setCheckedChecklistIds([]);
       setIsChecklistExpanded(false);
       setErrorMsg(null);
       setIsDetailViewOpen(false);
     }
     pnlInputModeRef.current = 'gross';
-  }, [initialTrade, initialPlaybook, settings.defaultRiskPercent]);
+  }, [initialTrade, initialPlaybook, settings.defaultRiskPercent, activeAccountId]);
 
   // Internal Lot-based Pip Value, SL/TP Distance, Risk Amount, Potential Profit & Dynamic RR Engine
   const numEntry = parseFloat(entryPrice);
@@ -1446,9 +1462,10 @@ export const TradeForm: React.FC<TradeFormProps> = ({
         : undefined;
 
     const resolvedAccountId =
+      (selectedAccountId && selectedAccountId !== 'ALL' ? selectedAccountId : '') ||
       initialTrade?.accountId ||
       existingResolved?.accountId ||
-      (activeAccountId && activeAccountId !== 'ALL' ? activeAccountId : undefined);
+      (activeAccountId && activeAccountId !== 'ALL' ? activeAccountId : PRIMARY_ACCOUNT_ID);
     const checklistPassed =
       effectiveChecklist.length > 0 && checkedChecklistIds.length >= effectiveChecklist.length
         ? true
@@ -2320,6 +2337,35 @@ export const TradeForm: React.FC<TradeFormProps> = ({
                   })}
                 </div>
               )}
+            </div>
+          )}
+
+          {/* 9b. Target Account Selector (only visible when user has multiple accounts) */}
+          {effectiveAccounts.length > 1 && (
+            <div className="px-5 py-2.5 flex items-center justify-between gap-3">
+              <label
+                htmlFor="trade-form-account-select"
+                className="text-xs font-semibold text-[#697586] dark:text-[#929BA9] shrink-0"
+              >
+                {tr('Akun Tujuan', 'Target Account')}
+              </label>
+              <select
+                id="trade-form-account-select"
+                value={selectedAccountId}
+                onChange={(e) => setSelectedAccountId(e.target.value)}
+                data-testid="trade-form-account-select"
+                className="max-w-[62%] bg-transparent text-right text-xs font-semibold text-[#151D2A] dark:text-[#F2F4F7] focus:outline-none cursor-pointer truncate"
+              >
+                {effectiveAccounts.map((acc) => (
+                  <option
+                    key={acc.id}
+                    value={acc.id}
+                    className="bg-white dark:bg-[#101318] text-[#151D2A] dark:text-[#F2F4F7]"
+                  >
+                    {acc.name} ({acc.accountType})
+                  </option>
+                ))}
+              </select>
             </div>
           )}
 

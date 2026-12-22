@@ -214,6 +214,73 @@ export function encodeLifecycleMetaIntoExecutionNotes(
 }
 
 /**
+ * Rebuilds a TradeLifecycleMeta object while strictly preserving all existing metadata
+ * (accountId, playbookId, mistakeTags, emotionTag, checklistPassed, ruleCompliant, closeExchangeRate, etc.)
+ * from both [TV_META] and optional top-level Trade fields.
+ */
+export function buildPreservedLifecycleMeta(
+  existingExecutionNotes: string | undefined,
+  resolved: ResolvedTradeLifecycle,
+  overrides: Partial<TradeLifecycleMeta> = {},
+  baseTrade?: Partial<Trade>
+): TradeLifecycleMeta {
+  const existing = decodeLifecycleMetaFromExecutionNotes(existingExecutionNotes);
+  return {
+    ...existing,
+    status: resolved.status,
+    orderType: resolved.orderType,
+    plannedEntry: resolved.plannedEntry,
+    plannedLot: resolved.plannedLot,
+    plannedStopLoss: resolved.plannedStopLoss,
+    plannedTakeProfit: resolved.plannedTakeProfit,
+    plannedDateTime: resolved.plannedDateTime,
+    actualEntry: resolved.actualEntry,
+    actualLot: resolved.actualLot,
+    actualExit: resolved.actualExit,
+    entryTime: resolved.entryTime,
+    exitTime: resolved.exitTime,
+    closeType: resolved.closeType,
+    beforeScreenshotUrl: resolved.beforeScreenshotUrl,
+    afterScreenshotUrl: resolved.afterScreenshotUrl,
+    cancellationReason: resolved.cancellationReason,
+    cancelledAt: resolved.cancelledAt,
+    activityLog: resolved.activityLog,
+    closeExchangeRate: existing.closeExchangeRate || baseTrade?.closeExchangeRate,
+    accountId:
+      (typeof existing.accountId === 'string' && existing.accountId.trim()) ||
+      (typeof baseTrade?.accountId === 'string' && baseTrade.accountId.trim()) ||
+      undefined,
+    playbookId:
+      (typeof existing.playbookId === 'string' && existing.playbookId.trim()) ||
+      (typeof baseTrade?.playbookId === 'string' && baseTrade.playbookId.trim()) ||
+      undefined,
+    mistakeTags:
+      Array.isArray(existing.mistakeTags) && existing.mistakeTags.length > 0
+        ? existing.mistakeTags
+        : Array.isArray(baseTrade?.mistakeTags) && baseTrade.mistakeTags.length > 0
+        ? baseTrade.mistakeTags
+        : undefined,
+    emotionTag:
+      (typeof existing.emotionTag === 'string' && existing.emotionTag.trim()) ||
+      (typeof baseTrade?.emotionTag === 'string' && baseTrade.emotionTag.trim()) ||
+      undefined,
+    checklistPassed:
+      typeof existing.checklistPassed === 'boolean'
+        ? existing.checklistPassed
+        : typeof baseTrade?.checklistPassed === 'boolean'
+        ? baseTrade.checklistPassed
+        : undefined,
+    ruleCompliant:
+      typeof existing.ruleCompliant === 'boolean'
+        ? existing.ruleCompliant
+        : typeof baseTrade?.ruleCompliant === 'boolean'
+        ? baseTrade.ruleCompliant
+        : undefined,
+    ...overrides,
+  };
+}
+
+/**
  * Resolves the authoritative lifecycle status of any trade.
  * - Legacy trades without explicit [TV_META:...] status are always 'CLOSED' (preserving 100% backward compatibility).
  * - Never fabricates status from WIN/LOSS/BREAKEVEN.
