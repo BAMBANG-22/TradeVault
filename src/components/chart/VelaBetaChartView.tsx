@@ -7,6 +7,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReplayState, Vela } from '@luxalgo/vela';
 import { VelaWorkspace, type VelaWorkspaceOptions } from '@luxalgo/vela/workspace';
 import {
+  Activity,
   AlertTriangle,
   Clock,
   CloudDownload,
@@ -20,6 +21,7 @@ import {
   RotateCcw,
   Scissors,
   Settings2,
+  Sigma,
   SkipForward,
   SlidersHorizontal,
   Square,
@@ -97,8 +99,37 @@ import {
   type VelaFeedPreference,
   type VelaFeedStatus,
 } from '../../utils/velaTradeVaultProvider';
+import {
+  convertVelaSnrSignalToDrawing,
+  DEFAULT_VELA_SNR_SND_SETTINGS,
+  ensureVelaSnrSndIndicatorRegistered,
+  evaluateAndPublishBackgroundM5SnrSnapshot,
+  getLatestM5VelaSnrSnapshot,
+  getLatestVelaSnrSndSnapshot,
+  loadDismissedVelaSnrSignalIds,
+  loadVelaSnrSndEnabled,
+  loadVelaSnrSndSettings,
+  normalizeVelaSnrSndSettings,
+  saveDismissedVelaSnrSignalIds,
+  saveVelaSnrSndEnabled,
+  saveVelaSnrSndSettings,
+  snrSndSettingsToVelaInputs,
+  subscribeM5VelaSnrSnapshot,
+  subscribeVelaSnrSndSnapshot,
+  VELA_SNR_SND_INDICATOR_TYPE,
+  type VelaSnrSignal,
+  type VelaSnrSndSettings,
+  type VelaSnrSndSnapshot,
+} from '../../utils/velaSnrSndIndicator';
+import {
+  loadCombinedHudEnabled,
+  saveCombinedHudEnabled,
+  VelaCombinedProfitHud,
+} from './VelaCombinedProfitHud';
 import { VelaSessionSettingsPopover } from './VelaSessionSettingsPopover';
 import { VelaSmcSnrSettingsPopover } from './VelaSmcSnrSettingsPopover';
+import { VelaSnrSndSettingsPopover } from './VelaSnrSndSettingsPopover';
+import { VelaSnrWinRateHud } from './VelaSnrWinRateHud';
 import { VelaWinRateHud } from './VelaWinRateHud';
 
 const VELA_BACKEND_STORAGE_KEY = 'tradevault_vela_beta_backend_v1';
@@ -317,6 +348,40 @@ function syncSessionIndicatorOnChart(
   }
 }
 
+function syncSnrSndIndicatorOnChart(
+  chart: Vela,
+  enabled: boolean,
+  settings: VelaSnrSndSettings,
+  dismissedIds: string[],
+  syncRevision: number
+): void {
+  try {
+    const existing = chart
+      .indicators()
+      .filter((h) => h.nativeType === VELA_SNR_SND_INDICATOR_TYPE);
+    const inputMap = snrSndSettingsToVelaInputs(settings, dismissedIds, syncRevision);
+
+    if (enabled) {
+      if (existing.length === 0) {
+        chart.addNativeIndicator(VELA_SNR_SND_INDICATOR_TYPE, { inputs: inputMap });
+      } else {
+        for (const handle of existing) {
+          if (!handle.visible) {
+            handle.setVisible(true);
+          }
+          handle.setInputs(inputMap);
+        }
+      }
+    } else {
+      for (const handle of existing) {
+        handle.remove();
+      }
+    }
+  } catch (err) {
+    console.warn('[VelaReplay] syncSnrSndIndicatorOnChart error:', err);
+  }
+}
+
 function formatReplayCursorWib(epochMs: number | null, isEn: boolean): string {
   if (epochMs === null || !Number.isFinite(epochMs)) return '—';
   try {
@@ -393,6 +458,39 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   smcSnrSettingsRef.current = smcSnrSettings;
   const dismissedSignalIdsRef = useRef<string[]>(dismissedSignalIds);
   dismissedSignalIdsRef.current = dismissedSignalIds;
+
+  // Standalone SNR / SND indicator state (100% isolated from SMC)
+  const [snrSndEnabled, setSnrSndEnabled] = useState<boolean>(() => loadVelaSnrSndEnabled());
+  const [snrSndSettings, setSnrSndSettings] = useState<VelaSnrSndSettings>(() =>
+    loadVelaSnrSndSettings()
+  );
+  const [snrDismissedIds, setSnrDismissedIds] = useState<string[]>(() =>
+    loadDismissedVelaSnrSignalIds()
+  );
+  const [snrSndSettingsOpen, setSnrSndSettingsOpen] = useState<boolean>(false);
+  const [snrSndSnapshot, setSnrSndSnapshot] = useState<VelaSnrSndSnapshot | null>(() =>
+    getLatestVelaSnrSndSnapshot(initialCleanTicker)
+  );
+  const [snrM5Snapshot, setSnrM5Snapshot] = useState<VelaSnrSndSnapshot | null>(() =>
+    getLatestM5VelaSnrSnapshot(initialCleanTicker)
+  );
+  const snrSndRevisionRef = useRef<number>(0);
+  const snrSndEnabledRef = useRef<boolean>(snrSndEnabled);
+  snrSndEnabledRef.current = snrSndEnabled;
+  const snrSndSettingsRef = useRef<VelaSnrSndSettings>(snrSndSettings);
+  snrSndSettingsRef.current = snrSndSettings;
+  const snrDismissedIdsRef = useRef<string[]>(snrDismissedIds);
+  snrDismissedIdsRef.current = snrDismissedIds;
+
+  // Standalone read-only Combined Profit HUD toggle (SMC + SNR)
+  const [combinedHudEnabled, setCombinedHudEnabled] = useState<boolean>(() =>
+    loadCombinedHudEnabled()
+  );
+  const handleToggleCombinedHud = () => {
+    const next = !combinedHudEnabled;
+    saveCombinedHudEnabled(next);
+    setCombinedHudEnabled(next);
+  };
 
   // 6-Month IndexedDB Archive state
   const [historySummary, setHistorySummary] = useState<VelaHistorySummary | null>(null);
@@ -592,6 +690,110 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     if (ok) {
       // Hide the auto-rendered copy so the user's new draggable drawing stands cleanly on its own
       handleDismissSignal(sig.id);
+    }
+  };
+
+  // Standalone SNR/SND handlers
+  const pushSnrSndToAllCells = useCallback(
+    (enabled: boolean, settings: VelaSnrSndSettings, dismissed: string[]) => {
+      const ws = workspaceRef.current;
+      if (!ws) return;
+      ensureVelaSnrSndIndicatorRegistered();
+      snrSndRevisionRef.current += 1;
+      for (const cell of ws.cells()) {
+        syncSnrSndIndicatorOnChart(
+          cell.chart,
+          enabled,
+          settings,
+          dismissed,
+          snrSndRevisionRef.current
+        );
+      }
+
+      const activeChart = ws.active?.chart;
+      const activeTf = activeChart?.market?.timeframe ?? '5';
+      if (enabled && activeTf !== '5' && !ws.replay.state.active) {
+        const cleanTicker = normalizeVelaTickerKey(
+          activeChart?.market?.symbol || initialVelaSymbol || 'XAUUSD'
+        );
+        void readVelaHistoryBars(cleanTicker, '5', Date.now(), feedPreference)
+          .then(async (m5Bars) => {
+            const barsToEval =
+              m5Bars.length >= 45 || !providerRef.current
+                ? m5Bars
+                : await providerRef.current.ensureTimeframeHistoryHydrated(cleanTicker, '5', false);
+            if (barsToEval.length >= 45) {
+              evaluateAndPublishBackgroundM5SnrSnapshot({
+                bars: barsToEval,
+                ticker: cleanTicker,
+                settings,
+                dismissedIds: new Set(dismissed),
+              });
+            }
+          })
+          .catch(() => {
+            // background evaluation failure is non-fatal
+          });
+      }
+    },
+    [initialVelaSymbol, feedPreference]
+  );
+
+  const handleToggleSnrSnd = () => {
+    const next = !snrSndEnabled;
+    saveVelaSnrSndEnabled(next);
+    setSnrSndEnabled(next);
+    if (!next) setSnrSndSettingsOpen(false);
+    pushSnrSndToAllCells(next, snrSndSettingsRef.current, snrDismissedIdsRef.current);
+  };
+
+  const handleSnrSndSettingsChange = (next: VelaSnrSndSettings) => {
+    const normalized = normalizeVelaSnrSndSettings(next);
+    saveVelaSnrSndSettings(normalized);
+    setSnrSndSettings(normalized);
+    if (!snrSndEnabledRef.current) {
+      saveVelaSnrSndEnabled(true);
+      setSnrSndEnabled(true);
+    }
+    pushSnrSndToAllCells(true, normalized, snrDismissedIdsRef.current);
+  };
+
+  const handleResetSnrSndSettings = () => {
+    handleSnrSndSettingsChange(DEFAULT_VELA_SNR_SND_SETTINGS);
+  };
+
+  const handleDismissSnrSignal = (signalId: string) => {
+    const next = Array.from(new Set([...snrDismissedIdsRef.current, signalId]));
+    saveDismissedVelaSnrSignalIds(next);
+    setSnrDismissedIds(next);
+    pushSnrSndToAllCells(snrSndEnabledRef.current, snrSndSettingsRef.current, next);
+  };
+
+  const handleRestoreSnrSignal = (signalId: string) => {
+    const next = snrDismissedIdsRef.current.filter((id) => id !== signalId);
+    saveDismissedVelaSnrSignalIds(next);
+    setSnrDismissedIds(next);
+    pushSnrSndToAllCells(snrSndEnabledRef.current, snrSndSettingsRef.current, next);
+  };
+
+  const handleRestoreAllSnrSignals = () => {
+    saveDismissedVelaSnrSignalIds([]);
+    setSnrDismissedIds([]);
+    pushSnrSndToAllCells(snrSndEnabledRef.current, snrSndSettingsRef.current, []);
+  };
+
+  const handleConvertSnrSignalToDrawing = (sig: VelaSnrSignal) => {
+    const ws = workspaceRef.current;
+    if (!ws) return;
+    const targetCell = ws.cells()[0];
+    if (!targetCell) return;
+    const ok = convertVelaSnrSignalToDrawing(
+      targetCell.chart,
+      sig,
+      snrSndSettingsRef.current
+    );
+    if (ok) {
+      handleDismissSnrSignal(sig.id);
     }
   };
 
@@ -1004,6 +1206,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
 
     ensureVelaSessionsIndicatorRegistered();
     ensureVelaSmcSnrIndicatorRegistered();
+    ensureVelaSnrSndIndicatorRegistered();
 
     let disposed = false;
     let resizeObserver: ResizeObserver | null = null;
@@ -1056,6 +1259,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           setChartTicker(nextSym);
           setSmcSnrSnapshot(getLatestVelaSmcSnrSnapshot(nextSym));
           setM5Snapshot(getLatestM5VelaSnapshot(nextSym));
+          setSnrSndSnapshot(getLatestVelaSnrSndSnapshot(nextSym));
+          setSnrM5Snapshot(getLatestM5VelaSnrSnapshot(nextSym));
         }
       };
 
@@ -1074,6 +1279,14 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               settings: smcSnrSettingsRef.current,
               dismissedIds: new Set(dismissedSignalIdsRef.current),
             });
+            if (snrSndEnabledRef.current) {
+              evaluateAndPublishBackgroundM5SnrSnapshot({
+                bars: m5Bars,
+                ticker: cleanTicker,
+                settings: snrSndSettingsRef.current,
+                dismissedIds: new Set(snrDismissedIdsRef.current),
+              });
+            }
           })
           .catch(() => {
             // background hydration errors are non-fatal
@@ -1104,6 +1317,45 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           smcSnrSettingsRef.current,
           dismissedSignalIdsRef.current,
           smcSnrRevisionRef.current
+        );
+        syncSnrSndIndicatorOnChart(
+          cellChart,
+          snrSndEnabledRef.current,
+          snrSndSettingsRef.current,
+          snrDismissedIdsRef.current,
+          snrSndRevisionRef.current
+        );
+
+        const syncToolbarStatesFromChart = () => {
+          if (disposed) return;
+          try {
+            const types = new Set(cellChart.indicators().map((h) => h.nativeType));
+            const hasSmc = types.has(VELA_SMC_SNR_INDICATOR_TYPE);
+            if (hasSmc !== smcSnrEnabledRef.current) {
+              saveVelaSmcSnrEnabled(hasSmc);
+              setSmcSnrEnabled(hasSmc);
+              if (!hasSmc) setSmcSnrSettingsOpen(false);
+            }
+            const hasSnr = types.has(VELA_SNR_SND_INDICATOR_TYPE);
+            if (hasSnr !== snrSndEnabledRef.current) {
+              saveVelaSnrSndEnabled(hasSnr);
+              setSnrSndEnabled(hasSnr);
+              if (!hasSnr) setSnrSndSettingsOpen(false);
+            }
+            const hasSess = types.has(VELA_SESSIONS_INDICATOR_TYPE);
+            if (hasSess !== sessionsEnabledRef.current) {
+              saveSessionsEnabled(hasSess);
+              setSessionsEnabled(hasSess);
+              if (!hasSess) setSessionSettingsOpen(false);
+            }
+          } catch {
+            // ignore mid-teardown reads
+          }
+        };
+
+        unsubs.push(
+          cellChart.on('indicator:added', syncToolbarStatesFromChart),
+          cellChart.on('indicator:removed', syncToolbarStatesFromChart)
         );
 
         unsubs.push(
@@ -1250,9 +1502,19 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
       setM5Snapshot(snap);
     });
+    const unsubSnrMain = subscribeVelaSnrSndSnapshot((snap) => {
+      if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
+      setSnrSndSnapshot(snap);
+    });
+    const unsubSnrM5 = subscribeM5VelaSnrSnapshot((snap) => {
+      if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
+      setSnrM5Snapshot(snap);
+    });
     return () => {
       unsubMain();
       unsubM5();
+      unsubSnrMain();
+      unsubSnrM5();
     };
   }, []);
 
@@ -1270,6 +1532,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       setChartTicker(nextSym);
       setSmcSnrSnapshot(getLatestVelaSmcSnrSnapshot(nextSym));
       setM5Snapshot(getLatestM5VelaSnapshot(nextSym));
+      setSnrSndSnapshot(getLatestVelaSnrSndSnapshot(nextSym));
+      setSnrM5Snapshot(getLatestM5VelaSnrSnapshot(nextSym));
     }
 
     const activeChart = workspaceRef.current?.active?.chart;
@@ -1558,9 +1822,9 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
         </div>
 
         {/* Right: Focused Monochrome Action Controls */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0 max-w-[78%] overflow-x-auto no-scrollbar">
           {/* SMC Indicator Split Toggle + Settings */}
-          <div className="inline-flex items-center h-7 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden">
+          <div className="inline-flex items-center h-7 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden shrink-0">
             <button
               type="button"
               data-testid="vela-smc-snr-toggle"
@@ -1569,7 +1833,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 'Tampilkan atau sembunyikan indikator SMC (OB M15/M5 & FVG), kotak posisi RR & Win Rate',
                 'Toggle Pure SMC (M15/M5 OB & FVG), RR position boxes & Win Rate overlay'
               )}
-              className={`inline-flex items-center gap-1.5 h-full px-2.5 text-[11px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
+              className={`inline-flex items-center gap-1 h-full px-2 text-[11px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
                 smcSnrEnabled
                   ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
                   : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
@@ -1584,6 +1848,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               onClick={() => {
                 setWorkspaceOptionsOpen(false);
                 setSessionSettingsOpen(false);
+                setSnrSndSettingsOpen(false);
                 setSmcSnrSettingsOpen((prev) => !prev);
               }}
               aria-label={tr('Pengaturan SMC & kelola sinyal', 'SMC settings & signal manager')}
@@ -1591,7 +1856,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 'Filter Tier A+/B/HR, warna, target TP2, Replay WR & hapus sinyal manual',
                 'Filter A+/B/HR tiers, colors, TP2 target, Replay WR & delete signals'
               )}
-              className={`inline-flex items-center justify-center h-full w-7 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
+              className={`inline-flex items-center justify-center h-full w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
                 smcSnrSettingsOpen
                   ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
                   : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
@@ -1601,8 +1866,51 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
             </button>
           </div>
 
+          {/* Standalone SNR/SND Indicator Split Toggle + Settings */}
+          <div className="inline-flex items-center h-7 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden shrink-0">
+            <button
+              type="button"
+              data-testid="vela-snr-snd-toggle"
+              onClick={handleToggleSnrSnd}
+              title={tr(
+                'Indikator SNR/SND terpisah (Support/Resistance, RBS/SBR, SFP & WR sendiri)',
+                'Standalone SNR/SND indicator (S/R zones, RBS/SBR flips, SFP & separate WR)'
+              )}
+              className={`inline-flex items-center gap-1 h-full px-2 text-[11px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
+                snrSndEnabled
+                  ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
+                  : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+              }`}
+            >
+              <Activity className="h-3 w-3 stroke-[1.75] shrink-0" />
+              <span>SNR</span>
+            </button>
+            <button
+              type="button"
+              data-testid="vela-snr-snd-settings-button"
+              onClick={() => {
+                setWorkspaceOptionsOpen(false);
+                setSessionSettingsOpen(false);
+                setSmcSnrSettingsOpen(false);
+                setSnrSndSettingsOpen((prev) => !prev);
+              }}
+              aria-label={tr('Pengaturan SNR/SND & kelola sinyal', 'SNR/SND settings & signal manager')}
+              title={tr(
+                'Atur Bounce/Flip/SFP, minimal sentuhan, filter sideways & WR SNR',
+                'Configure Bounce/Flip/SFP, min touches, sideways filter & SNR WR'
+              )}
+              className={`inline-flex items-center justify-center h-full w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
+                snrSndSettingsOpen
+                  ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
+                  : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
+              }`}
+            >
+              <Settings2 className="h-3 w-3 stroke-[1.75]" />
+            </button>
+          </div>
+
           {/* Trading Sessions Split Toggle + Settings */}
-          <div className="inline-flex items-center h-7 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden">
+          <div className="inline-flex items-center h-7 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden shrink-0">
             <button
               type="button"
               data-testid="vela-sessions-toggle"
@@ -1611,7 +1919,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 'Tampilkan atau sembunyikan kotak sesi Asia, London & New York',
                 'Toggle Asia, London & New York session boxes'
               )}
-              className={`inline-flex items-center gap-1.5 h-full px-2.5 text-[11px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
+              className={`inline-flex items-center gap-1 h-full px-2 text-[11px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
                 sessionsEnabled
                   ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
                   : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
@@ -1626,6 +1934,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               onClick={() => {
                 setWorkspaceOptionsOpen(false);
                 setSmcSnrSettingsOpen(false);
+                setSnrSndSettingsOpen(false);
                 setSessionSettingsOpen((prev) => !prev);
               }}
               aria-label={tr('Pengaturan kotak sesi', 'Session box settings')}
@@ -1633,7 +1942,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 'Atur warna, opacity, garis tepi & jam WIB kotak sesi',
                 'Customize session box colors, opacity, borders & WIB hours'
               )}
-              className={`inline-flex items-center justify-center h-full w-7 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
+              className={`inline-flex items-center justify-center h-full w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
                 sessionSettingsOpen
                   ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
                   : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
@@ -1642,6 +1951,25 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               <Settings2 className="h-3 w-3 stroke-[1.75]" />
             </button>
           </div>
+
+          {/* Standalone Combined Profit HUD Toggle */}
+          <button
+            type="button"
+            data-testid="vela-combined-hud-toggle"
+            onClick={handleToggleCombinedHud}
+            title={tr(
+              'Tampilkan atau sembunyikan HUD Profit Gabungan (SMC + SNR)',
+              'Toggle standalone Combined Profit HUD (SMC + SNR)'
+            )}
+            className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
+              combinedHudEnabled
+                ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+                : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+            }`}
+          >
+            <Sigma className="h-3 w-3 stroke-[1.75] shrink-0" />
+            <span>Total</span>
+          </button>
 
           {/* Bar Replay Toggle */}
           <button
@@ -2238,7 +2566,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           </div>
         )}
 
-        {/* Collapsible Floating Win Rate HUD */}
+        {/* Collapsible Floating Win Rate HUDs (SMC, SNR, and Standalone Combined Profit HUD) */}
         {(() => {
           const hudSnapshot =
             smcSnrSnapshot &&
@@ -2248,6 +2576,29 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
             normalizeVelaTickerKey(m5Snapshot.ticker) === normalizeVelaTickerKey(smcSnrSnapshot.ticker)
               ? m5Snapshot
               : smcSnrSnapshot;
+
+          const snrHudSnapshot =
+            snrSndSnapshot &&
+            !snrSndSnapshot.isScalpingTf &&
+            !snrSndSnapshot.isReplay &&
+            snrM5Snapshot &&
+            normalizeVelaTickerKey(snrM5Snapshot.ticker) === normalizeVelaTickerKey(snrSndSnapshot.ticker)
+              ? snrM5Snapshot
+              : snrSndSnapshot;
+
+          const smcTargetLabel =
+            smcSnrSettings.defaultTarget === 'TP1'
+              ? 'TP1'
+              : smcSnrSettings.defaultTarget === 'TP_MAX'
+                ? 'TP Max'
+                : 'TP2 1:2';
+
+          const snrTargetLabel =
+            snrSndSettings.defaultTarget === 'TP1'
+              ? 'TP1'
+              : snrSndSettings.defaultTarget === 'TP_MAX'
+                ? 'TP Max'
+                : 'TP2';
 
           return (
             <>
@@ -2259,13 +2610,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   activeChartTimeframe={smcSnrSnapshot?.timeframe}
                   lotSize={smcSnrSettings.lotSize}
                   showProfitUsd={smcSnrSettings.showProfitUsd}
-                  defaultTargetLabel={
-                    smcSnrSettings.defaultTarget === 'TP1'
-                      ? 'TP1'
-                      : smcSnrSettings.defaultTarget === 'TP_MAX'
-                        ? 'TP Max'
-                        : 'TP2 1:2'
-                  }
+                  defaultTargetLabel={smcTargetLabel}
                   isEn={isEn}
                   onChangeWrSource={(mode) =>
                     handleSmcSnrSettingsChange({ ...smcSnrSettings, wrSourceMode: mode })
@@ -2279,6 +2624,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   onOpenSignalManager={() => {
                     setWorkspaceOptionsOpen(false);
                     setSessionSettingsOpen(false);
+                    setSnrSndSettingsOpen(false);
                     setSmcSnrSettingsOpen(true);
                   }}
                 />
@@ -2297,6 +2643,58 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   onRestoreAllSignals={handleRestoreAllSignals}
                   onConvertToDrawing={handleConvertSignalToDrawing}
                   onClose={() => setSmcSnrSettingsOpen(false)}
+                />
+              )}
+
+              {snrSndEnabled && snrSndSettings.showWrHud && snrHudSnapshot && !initError && (
+                <VelaSnrWinRateHud
+                  snapshot={snrHudSnapshot}
+                  defaultTargetLabel={snrTargetLabel}
+                  lotSize={snrSndSettings.lotSize}
+                  showProfitUsd={snrSndSettings.showProfitUsd}
+                  defaultCollapsed={Boolean(smcSnrEnabled && smcSnrSettings.showWrHud)}
+                  isEn={isEn}
+                  onChangeLotSize={(lot) =>
+                    handleSnrSndSettingsChange({ ...snrSndSettings, lotSize: lot })
+                  }
+                  onOpenSignalManager={() => {
+                    setWorkspaceOptionsOpen(false);
+                    setSessionSettingsOpen(false);
+                    setSmcSnrSettingsOpen(false);
+                    setSnrSndSettingsOpen(true);
+                  }}
+                />
+              )}
+
+              {snrSndSettingsOpen && (
+                <VelaSnrSndSettingsPopover
+                  settings={snrSndSettings}
+                  snapshot={snrHudSnapshot}
+                  activeTicker={activeTicker}
+                  isEn={isEn}
+                  onChange={handleSnrSndSettingsChange}
+                  onReset={handleResetSnrSndSettings}
+                  onDismissSignal={handleDismissSnrSignal}
+                  onRestoreSignal={handleRestoreSnrSignal}
+                  onRestoreAllSignals={handleRestoreAllSnrSignals}
+                  onConvertToDrawing={handleConvertSnrSignalToDrawing}
+                  onClose={() => setSnrSndSettingsOpen(false)}
+                />
+              )}
+
+              {combinedHudEnabled && (smcSnrEnabled || snrSndEnabled) && !initError && (
+                <VelaCombinedProfitHud
+                  activeTicker={activeTicker}
+                  smcEnabled={smcSnrEnabled}
+                  smcSnapshot={hudSnapshot}
+                  smcWrSourceMode={smcSnrSettings.wrSourceMode}
+                  smcTargetLabel={smcTargetLabel}
+                  smcLotSize={smcSnrSettings.lotSize}
+                  snrEnabled={snrSndEnabled}
+                  snrSnapshot={snrHudSnapshot}
+                  snrTargetLabel={snrTargetLabel}
+                  snrLotSize={snrSndSettings.lotSize}
+                  isEn={isEn}
                 />
               )}
             </>

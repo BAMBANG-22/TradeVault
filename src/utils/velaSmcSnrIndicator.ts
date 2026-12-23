@@ -82,7 +82,7 @@ export interface VelaSmcSnrSettings {
   maxSlPips: number; // 40..90 pips (default 70p for XAUUSD M5 scalping)
   lotSize: number; // Custom standard lot size (0.01..100, default 0.10)
   showProfitUsd: boolean; // Show estimated profit/loss in USD alongside pips
-  autoBreakevenAt1R: boolean; // Move SL to entry once price reaches +1R
+  autoBreakevenAt1R: boolean; // Move SL to entry once price reaches +1.5R (legacy key kept for storage compat)
   filterDeadSession: boolean; // Skip low-liquidity rollover spread hours & choppy Asia session
   showSmcZones: boolean;
   showSnrZones: boolean;
@@ -111,7 +111,7 @@ export const DEFAULT_VELA_SMC_SNR_SETTINGS: VelaSmcSnrSettings = {
   maxSlPips: 70, // Scalping SL ceiling: 50-70 pips (slider 40-90p) -> healthy ~100-140p 1:2 TP2
   lotSize: 0.1, // Default 0.10 lot ($1.00/pip on XAUUSD/EURUSD)
   showProfitUsd: true,
-  autoBreakevenAt1R: true, // Protects +1R gains against Gold mid-move reversals
+  autoBreakevenAt1R: true, // Move SL to entry at +1.5R to protect runners without choking +1R pullbacks
   filterDeadSession: true,
   showSmcZones: true,
   showSnrZones: false,
@@ -2668,8 +2668,9 @@ export function evaluateSignalLifecycleOnBars(
           break;
         }
         if (autoBreakevenAt1R && targetMode !== 'TP1') {
-          const hit1R = isBuy ? bar.high >= cand.tp1 : bar.low <= cand.tp1;
-          if (hit1R) breakevenArmed = true;
+          const beTrigger = isBuy ? cand.entry + risk * 1.5 : cand.entry - risk * 1.5;
+          const hitBeTrigger = isBuy ? bar.high >= beTrigger : bar.low <= beTrigger;
+          if (hitBeTrigger) breakevenArmed = true;
         }
         continue;
       }
@@ -2753,10 +2754,11 @@ export function evaluateSignalLifecycleOnBars(
         break;
       }
 
-      // Arm Auto-Breakeven once +1R (TP1) has been reached cleanly
+      // Arm Auto-Breakeven once +1.5R has been reached cleanly so normal +1R pullbacks breathe
       if (autoBreakevenAt1R && !breakevenArmed && targetMode !== 'TP1') {
-        const hit1R = isBuy ? bar.high >= cand.tp1 : bar.low <= cand.tp1;
-        if (hit1R) {
+        const beTrigger = isBuy ? cand.entry + risk * 1.5 : cand.entry - risk * 1.5;
+        const hitBeTrigger = isBuy ? bar.high >= beTrigger : bar.low <= beTrigger;
+        if (hitBeTrigger) {
           breakevenArmed = true;
         }
       }
@@ -3048,13 +3050,21 @@ export function evaluateVelaSmcSnrWalkForward(params: {
         break;
       }
     }
-    offsetIndex = snapIndexToUtcDayBoundary(Math.max(0, vpStartIdx - 600));
-    evalEndExclusive = Math.min(
-      bars.length,
-      Math.max(vpEndIdx + 400, offsetIndex + MAX_EVAL_BARS)
-    );
-    if (evalEndExclusive - offsetIndex > MAX_EVAL_BARS) {
-      evalEndExclusive = Math.min(bars.length, offsetIndex + MAX_EVAL_BARS);
+    const desiredEnd = Math.min(bars.length, vpEndIdx + 400);
+    const desiredStart = snapIndexToUtcDayBoundary(Math.max(0, vpStartIdx - 600));
+    if (desiredEnd - desiredStart > MAX_EVAL_BARS) {
+      // Right-anchor to the newest visible candles so wide zoom-outs never clip the latest market action.
+      evalEndExclusive = desiredEnd;
+      offsetIndex = snapIndexToUtcDayBoundary(Math.max(0, evalEndExclusive - MAX_EVAL_BARS));
+    } else {
+      offsetIndex = desiredStart;
+      evalEndExclusive = Math.min(
+        bars.length,
+        Math.max(desiredEnd, offsetIndex + MAX_EVAL_BARS)
+      );
+      if (evalEndExclusive - offsetIndex > MAX_EVAL_BARS) {
+        offsetIndex = snapIndexToUtcDayBoundary(Math.max(0, evalEndExclusive - MAX_EVAL_BARS));
+      }
     }
   }
 
@@ -3278,7 +3288,11 @@ export function evaluateVelaSmcSnrWalkForward(params: {
       }
       const utcHour = new Date(bar.time).getUTCHours();
       const isAsiaHours =
-        !pairProfile.is24x7 && settings.filterDeadSession && utcHour >= 1 && utcHour <= 6;
+        !pairProfile.is24x7 && settings.filterDeadSession && utcHour >= 0 && utcHour <= 6;
+      // Focus FX/Metals executions strictly on London & New York institutional liquidity when enabled.
+      if (isAsiaHours) {
+        continue;
+      }
 
       const atr = atrArr[globalIdx];
       if (atr < minHealthyAtrUsd || atr > maxStormAtrUsd) continue;
@@ -3297,16 +3311,11 @@ export function evaluateVelaSmcSnrWalkForward(params: {
       const ema200 = ema200Arr[globalIdx];
 
       const m15 = getSharedM15Context(m15Data, closedM15Idx);
-      const m15IsTrending = m15.bias !== 'FLAT' && m15.adx14 >= 18;
-      const m15PineAlignedWithM5 =
-        m15.pineBias !== 'FLAT' &&
-        (m15.pineBias === 'BULLISH' ? ema20 > ema50 : ema20 < ema50);
-      if (
-        isAsiaHours &&
-        ((!m15IsTrending && !m15PineAlignedWithM5) || atr < minHealthyAtrUsd * 1.45)
-      ) {
+      // Skip premature unconfirmed M15 CHoCH transitions until confirmed by follow-through BOS.
+      if (m15.structureSignal === 'CHOCH_BULL' || m15.structureSignal === 'CHOCH_BEAR') {
         continue;
       }
+      const m15IsTrending = m15.bias !== 'FLAT' && m15.adx14 >= 18;
 
       const candidateDirs: Array<'BUY' | 'SELL'> = m15IsTrending
         ? [m15.bias === 'BULLISH' ? 'BUY' : 'SELL']
@@ -4680,7 +4689,7 @@ const SMC_SNR_INPUT_SCHEMA: InputSchema[] = [
   { key: 'maxSlPips', title: 'Max Scalping SL (Pips)', type: 'int', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.maxSlPips, min: 40, max: 90, step: 5 },
   { key: 'lotSize', title: 'Lot Size', type: 'float', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.lotSize, min: 0.01, max: 100, step: 0.01 },
   { key: 'showProfitUsd', title: 'Show Profit ($)', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.showProfitUsd },
-  { key: 'autoBreakevenAt1R', title: 'Auto Breakeven at +1R', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.autoBreakevenAt1R },
+  { key: 'autoBreakevenAt1R', title: 'Auto Breakeven at +1.5R', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.autoBreakevenAt1R },
   { key: 'filterDeadSession', title: 'Skip Rollover Spread Hours', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.filterDeadSession },
   { key: 'showSmcZones', title: 'Show SMC Zones', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.showSmcZones },
   { key: 'showSnrZones', title: 'Show SNR Zones', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.showSnrZones },

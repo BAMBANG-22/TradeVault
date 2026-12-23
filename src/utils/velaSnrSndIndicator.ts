@@ -1,0 +1,2170 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Standalone native LuxAlgo Vela indicator for pure Multi-Touch SNR / SND
+ * (Support & Resistance, Supply & Demand, RBS/SBR Zone Flips, and SFP Fakeouts).
+ *
+ * Completely independent from `TradeVault EA Scalping SMC`:
+ * - Own native indicator type (`tradevault-snr-snd`) appearing separately in Vela's Indicators modal.
+ * - Own localStorage keys, settings, dismissed signals, cooldowns, trade lock, and WR/PnL snapshot.
+ * - Strictly zero-lookahead walk-forward evaluation: at bar `i`, only uses candles `0..i` and
+ *   confirmed fractal swings (`pivotIdx = i - 2`). Confirmation entries execute at bar `i + 1`.
+ */
+
+import {
+  getNativeIndicator,
+  registerNativeIndicator,
+  type DrawingBox,
+  type DrawingLabel,
+  type DrawingLine,
+  type InputSchema,
+  type InputValue,
+  type NativeIndicator,
+  type NativeIndicatorContext,
+  type NativeIndicatorDescriptor,
+  type OHLCV,
+  type PriceLine,
+  type Vela,
+} from '@luxalgo/vela';
+import {
+  classifyMarketRegime,
+  type MarketRegimeType,
+  type RegimeCandle,
+} from './snrRegimeEngine';
+import { getTimeframeDurationMs } from './velaCandleHistoryDb';
+import {
+  calcUsdProfitForLot,
+  clampLotSize,
+  formatUsdProfit,
+  getPairDollarSpec,
+  getPairScalpingProfile,
+  isScalpingTimeframe,
+  normalizeVelaTickerKey,
+  resolvePairSlLimits,
+  type VelaPositionTargetMode,
+  type VelaReplayWrMode,
+  type VelaSignalLifecycleStatus,
+  type VelaWrStatsBucket,
+} from './velaSmcSnrIndicator';
+
+export const VELA_SNR_SND_INDICATOR_TYPE = 'tradevault-snr-snd';
+
+export const VELA_SNR_SND_ENABLED_STORAGE_KEY = 'tradevault_vela_snr_snd_enabled_v1';
+export const VELA_SNR_SND_CONFIG_STORAGE_KEY = 'tradevault_vela_snr_snd_config_v1';
+export const VELA_SNR_SND_DISMISSED_STORAGE_KEY = 'tradevault_vela_snr_snd_dismissed_v1';
+
+const MAX_EVAL_BARS = 5000;
+const CONFIRM_SWING_LAG = 2;
+const ZONE_COOLDOWN_BARS = 8;
+const POST_SL_COOLDOWN_BARS = 6;
+
+export type SnrSetupType = 'BOUNCE' | 'FLIP' | 'SFP';
+export type SnrRegimeFilterMode = 'ALL' | 'SIDEWAYS_ONLY';
+export type SnrSessionFilterMode = 'OFF' | 'ROLLOVER_ONLY' | 'SKIP_ASIA';
+
+export interface VelaSnrSndSettings {
+  defaultTarget: VelaPositionTargetMode;
+  replayWrMode: VelaReplayWrMode;
+  regimeFilter: SnrRegimeFilterMode;
+  sessionFilter: SnrSessionFilterMode;
+  minTouches: number; // 2..5
+  showBounce: boolean;
+  showFlip: boolean; // RBS / SBR zone flip retests
+  showSfp: boolean; // Liquidity sweep / fakeout rejections
+  maxSlPips: number; // 40..90
+  lotSize: number; // 0.01..100
+  showProfitUsd: boolean;
+  autoBreakeven: boolean; // Move SL to entry at +1.5R (non-TP1 targets)
+  showSnrZones: boolean;
+  showPositionBoxes: boolean;
+  showHistoricalClosedBoxes: boolean;
+  showWrHud: boolean;
+  maxVisibleSignals: number; // 5..60
+  supportColor: string;
+  resistanceColor: string;
+  tpColor: string;
+  slColor: string;
+  tpUnfilledOpacity: number;
+  tpFilledOpacity: number;
+  slUnfilledOpacity: number;
+  slFilledOpacity: number;
+}
+
+export const DEFAULT_VELA_SNR_SND_SETTINGS: VelaSnrSndSettings = {
+  defaultTarget: 'TP1', // 1:1 sideways mean-reversion (~54.5% WR consistent across both real XAUUSD halves)
+  replayWrMode: 'SESSION_RESET',
+  regimeFilter: 'ALL',
+  sessionFilter: 'ROLLOVER_ONLY', // Keeps Asia sideways active; skips 21-22 UTC rollover spread
+  minTouches: 4, // 4+ non-adjacent respected touches filters out M5 noise clusters
+  showBounce: true,
+  showFlip: true,
+  showSfp: true,
+  maxSlPips: 70,
+  lotSize: 0.1,
+  showProfitUsd: true,
+  autoBreakeven: true,
+  showSnrZones: true,
+  showPositionBoxes: true,
+  showHistoricalClosedBoxes: true,
+  showWrHud: true,
+  maxVisibleSignals: 25,
+  supportColor: '#94A3B8', // Monochrome slate zone (matches SMC zone restraint)
+  resistanceColor: '#CBD5E1', // Soft silver-slate zone
+  tpColor: '#00A878', // TradeVault semantic emerald accent (distinguished from SMC blue)
+  slColor: '#6B7280', // TradeVault monochrome charcoal gray
+  tpUnfilledOpacity: 20,
+  tpFilledOpacity: 50,
+  slUnfilledOpacity: 16,
+  slFilledOpacity: 42,
+};
+
+export interface VelaSnrZone {
+  id: string;
+  kind: 'SUPPORT' | 'RESISTANCE';
+  roleLabel: 'SUP' | 'RES' | 'RBS' | 'SBR';
+  isFlipped: boolean;
+  low: number;
+  high: number;
+  center: number;
+  touchCount: number;
+  rejectionCount: number;
+  createdBarIndex: number;
+  lastTouchBarIndex: number;
+  breakCloseCount: number;
+  label: string;
+}
+
+export interface VelaSnrSignal {
+  id: string;
+  setupType: SnrSetupType;
+  direction: 'BUY' | 'SELL';
+  label: string;
+  zoneRole: 'SUP' | 'RES' | 'RBS' | 'SBR';
+  touchCount: number;
+  regime: MarketRegimeType;
+  sourceTfLabel: string;
+  createdBarIndex: number;
+  createdTimeMs: number;
+  filledBarIndex: number | null;
+  filledTimeMs: number | null;
+  closedBarIndex: number | null;
+  closedTimeMs: number | null;
+  entry: number;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  tpMax: number;
+  activeTarget: number;
+  targetLabel: string;
+  rr: number;
+  slPips: number;
+  zoneLow: number;
+  zoneHigh: number;
+  zoneStartBarIndex: number;
+  status: VelaSignalLifecycleStatus;
+  filledReachPrice: number | null;
+  rMultiple: number | null;
+  pips: number | null;
+  profitUsdPerLot: number | null;
+  isDismissed: boolean;
+}
+
+export interface VelaSnrStatsByType {
+  all: VelaWrStatsBucket;
+  bounce: VelaWrStatsBucket;
+  flip: VelaWrStatsBucket;
+  sfp: VelaWrStatsBucket;
+}
+
+export interface VelaSnrSndSnapshot {
+  ticker: string;
+  timeframe: string;
+  isScalpingTf: boolean;
+  barCount: number;
+  lastBarTimeMs: number | null;
+  lastPrice: number | null;
+  pipValuePerStdLotUsd: number;
+  isReplay: boolean;
+  replayAnchorTimeMs: number | null;
+  replayWrMode: VelaReplayWrMode;
+  activeRegime: MarketRegimeType;
+  adx14: number;
+  efficiencyRatio: number;
+  activeZoneCount: number;
+  signals: VelaSnrSignal[];
+  dismissedCount: number;
+  stats: VelaSnrStatsByType;
+  filteredStats: VelaSnrStatsByType;
+  updatedAt: number;
+}
+
+export interface VelaSnrWalkForwardEvaluation {
+  snapshot: VelaSnrSndSnapshot;
+  activeZones: VelaSnrZone[];
+  evaluatedStartTimeMs: number;
+  evaluatedEndTimeMs: number;
+}
+
+type SnrSnapshotListener = (snapshot: VelaSnrSndSnapshot) => void;
+const snrSnapshotListeners = new Set<SnrSnapshotListener>();
+const snrM5SnapshotListeners = new Set<SnrSnapshotListener>();
+let latestSnrSnapshot: VelaSnrSndSnapshot | null = null;
+let latestSnrM5Snapshot: VelaSnrSndSnapshot | null = null;
+const snrSnapshotsByTicker = new Map<string, VelaSnrSndSnapshot>();
+const snrM5SnapshotsByTicker = new Map<string, VelaSnrSndSnapshot>();
+
+export function getLatestVelaSnrSndSnapshot(ticker?: string): VelaSnrSndSnapshot | null {
+  if (ticker) {
+    return snrSnapshotsByTicker.get(normalizeVelaTickerKey(ticker)) ?? null;
+  }
+  return latestSnrSnapshot;
+}
+
+export function getLatestM5VelaSnrSnapshot(ticker?: string): VelaSnrSndSnapshot | null {
+  if (ticker) {
+    return snrM5SnapshotsByTicker.get(normalizeVelaTickerKey(ticker)) ?? null;
+  }
+  return latestSnrM5Snapshot;
+}
+
+export function subscribeVelaSnrSndSnapshot(listener: SnrSnapshotListener): () => void {
+  snrSnapshotListeners.add(listener);
+  return () => {
+    snrSnapshotListeners.delete(listener);
+  };
+}
+
+export function subscribeM5VelaSnrSnapshot(listener: SnrSnapshotListener): () => void {
+  snrM5SnapshotListeners.add(listener);
+  return () => {
+    snrM5SnapshotListeners.delete(listener);
+  };
+}
+
+function publishSnrSnapshot(snapshot: VelaSnrSndSnapshot): void {
+  const key = normalizeVelaTickerKey(snapshot.ticker);
+  latestSnrSnapshot = snapshot;
+  snrSnapshotsByTicker.set(key, snapshot);
+  for (const listener of snrSnapshotListeners) {
+    try {
+      listener(snapshot);
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+  if (snapshot.isScalpingTf && !snapshot.isReplay) {
+    latestSnrM5Snapshot = snapshot;
+    snrM5SnapshotsByTicker.set(key, snapshot);
+    for (const listener of snrM5SnapshotListeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // ignore subscriber errors
+      }
+    }
+  }
+}
+
+function sanitizeHexColor(val: unknown, fallback: string): string {
+  if (typeof val === 'string' && /^#[0-9a-f]{6}$/i.test(val.trim())) {
+    return val.trim().toUpperCase();
+  }
+  return fallback;
+}
+
+function hexToRgba(hex: string, alphaPct: number): string {
+  const clean = sanitizeHexColor(hex, '#00A878').slice(1);
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  const a = Math.min(1, Math.max(0, alphaPct / 100));
+  return `rgba(${r}, ${g}, ${b}, ${a.toFixed(2)})`;
+}
+
+function clampInt(val: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function getLocalPipUnit(ticker: string, price: number): number {
+  const upper = normalizeVelaTickerKey(ticker);
+  if (upper.includes('XAU') || upper.includes('GOLD')) return 0.1;
+  if (upper.includes('XAG') || upper.includes('SILVER')) return 0.01;
+  if (upper.includes('JPY')) return 0.01;
+  if (
+    upper.includes('BTC') ||
+    upper.includes('ETH') ||
+    upper.includes('US30') ||
+    upper.includes('NAS') ||
+    upper.includes('SPX')
+  ) {
+    return price >= 1000 ? 1.0 : 0.1;
+  }
+  return 0.0001;
+}
+
+export function normalizeVelaSnrSndSettings(
+  partial?: Partial<VelaSnrSndSettings> | Record<string, unknown> | null
+): VelaSnrSndSettings {
+  const src = (partial ?? {}) as Record<string, unknown>;
+  const targetRaw = src.defaultTarget;
+  const defaultTarget: VelaPositionTargetMode =
+    targetRaw === 'TP1' || targetRaw === 'TP2' || targetRaw === 'TP_MAX'
+      ? targetRaw
+      : DEFAULT_VELA_SNR_SND_SETTINGS.defaultTarget;
+
+  const replayRaw = src.replayWrMode;
+  const replayWrMode: VelaReplayWrMode =
+    replayRaw === 'SESSION_RESET' || replayRaw === 'CUMULATIVE'
+      ? replayRaw
+      : DEFAULT_VELA_SNR_SND_SETTINGS.replayWrMode;
+
+  const regimeRaw = src.regimeFilter;
+  const regimeFilter: SnrRegimeFilterMode =
+    regimeRaw === 'ALL' || regimeRaw === 'SIDEWAYS_ONLY'
+      ? regimeRaw
+      : DEFAULT_VELA_SNR_SND_SETTINGS.regimeFilter;
+
+  const sessRaw = src.sessionFilter;
+  const sessionFilter: SnrSessionFilterMode =
+    sessRaw === 'OFF' || sessRaw === 'ROLLOVER_ONLY' || sessRaw === 'SKIP_ASIA'
+      ? sessRaw
+      : DEFAULT_VELA_SNR_SND_SETTINGS.sessionFilter;
+
+  return {
+    defaultTarget,
+    replayWrMode,
+    regimeFilter,
+    sessionFilter,
+    minTouches: clampInt(src.minTouches, DEFAULT_VELA_SNR_SND_SETTINGS.minTouches, 2, 5),
+    showBounce:
+      src.showBounce !== undefined ? Boolean(src.showBounce) : DEFAULT_VELA_SNR_SND_SETTINGS.showBounce,
+    showFlip:
+      src.showFlip !== undefined ? Boolean(src.showFlip) : DEFAULT_VELA_SNR_SND_SETTINGS.showFlip,
+    showSfp:
+      src.showSfp !== undefined ? Boolean(src.showSfp) : DEFAULT_VELA_SNR_SND_SETTINGS.showSfp,
+    maxSlPips: clampInt(src.maxSlPips, DEFAULT_VELA_SNR_SND_SETTINGS.maxSlPips, 40, 90),
+    lotSize: clampLotSize(src.lotSize, DEFAULT_VELA_SNR_SND_SETTINGS.lotSize),
+    showProfitUsd:
+      src.showProfitUsd !== undefined
+        ? Boolean(src.showProfitUsd)
+        : DEFAULT_VELA_SNR_SND_SETTINGS.showProfitUsd,
+    autoBreakeven:
+      src.autoBreakeven !== undefined
+        ? Boolean(src.autoBreakeven)
+        : DEFAULT_VELA_SNR_SND_SETTINGS.autoBreakeven,
+    showSnrZones:
+      src.showSnrZones !== undefined
+        ? Boolean(src.showSnrZones)
+        : DEFAULT_VELA_SNR_SND_SETTINGS.showSnrZones,
+    showPositionBoxes:
+      src.showPositionBoxes !== undefined
+        ? Boolean(src.showPositionBoxes)
+        : DEFAULT_VELA_SNR_SND_SETTINGS.showPositionBoxes,
+    showHistoricalClosedBoxes:
+      src.showHistoricalClosedBoxes !== undefined
+        ? Boolean(src.showHistoricalClosedBoxes)
+        : DEFAULT_VELA_SNR_SND_SETTINGS.showHistoricalClosedBoxes,
+    showWrHud:
+      src.showWrHud !== undefined ? Boolean(src.showWrHud) : DEFAULT_VELA_SNR_SND_SETTINGS.showWrHud,
+    maxVisibleSignals: clampInt(
+      src.maxVisibleSignals,
+      DEFAULT_VELA_SNR_SND_SETTINGS.maxVisibleSignals,
+      5,
+      60
+    ),
+    supportColor: sanitizeHexColor(src.supportColor, DEFAULT_VELA_SNR_SND_SETTINGS.supportColor),
+    resistanceColor: sanitizeHexColor(
+      src.resistanceColor,
+      DEFAULT_VELA_SNR_SND_SETTINGS.resistanceColor
+    ),
+    tpColor: sanitizeHexColor(src.tpColor, DEFAULT_VELA_SNR_SND_SETTINGS.tpColor),
+    slColor: sanitizeHexColor(src.slColor, DEFAULT_VELA_SNR_SND_SETTINGS.slColor),
+    tpUnfilledOpacity: clampInt(
+      src.tpUnfilledOpacity,
+      DEFAULT_VELA_SNR_SND_SETTINGS.tpUnfilledOpacity,
+      8,
+      45
+    ),
+    tpFilledOpacity: clampInt(
+      src.tpFilledOpacity,
+      DEFAULT_VELA_SNR_SND_SETTINGS.tpFilledOpacity,
+      30,
+      85
+    ),
+    slUnfilledOpacity: clampInt(
+      src.slUnfilledOpacity,
+      DEFAULT_VELA_SNR_SND_SETTINGS.slUnfilledOpacity,
+      8,
+      45
+    ),
+    slFilledOpacity: clampInt(
+      src.slFilledOpacity,
+      DEFAULT_VELA_SNR_SND_SETTINGS.slFilledOpacity,
+      30,
+      85
+    ),
+  };
+}
+
+export function loadVelaSnrSndSettings(): VelaSnrSndSettings {
+  if (typeof window === 'undefined') return { ...DEFAULT_VELA_SNR_SND_SETTINGS };
+  try {
+    const raw = window.localStorage.getItem(VELA_SNR_SND_CONFIG_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_VELA_SNR_SND_SETTINGS };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    // One-time visual migration from old loud v1 defaults (#0D9488 / #D97706 / #E11D48) to TradeVault monochrome ledger theme
+    if (!parsed.themeV2) {
+      if (String(parsed.supportColor || '').toUpperCase() === '#0D9488') {
+        parsed.supportColor = DEFAULT_VELA_SNR_SND_SETTINGS.supportColor;
+      }
+      if (String(parsed.resistanceColor || '').toUpperCase() === '#D97706') {
+        parsed.resistanceColor = DEFAULT_VELA_SNR_SND_SETTINGS.resistanceColor;
+      }
+      if (String(parsed.tpColor || '').toUpperCase() === '#0D9488') {
+        parsed.tpColor = DEFAULT_VELA_SNR_SND_SETTINGS.tpColor;
+      }
+      if (String(parsed.slColor || '').toUpperCase() === '#E11D48') {
+        parsed.slColor = DEFAULT_VELA_SNR_SND_SETTINGS.slColor;
+      }
+      parsed.tpUnfilledOpacity = DEFAULT_VELA_SNR_SND_SETTINGS.tpUnfilledOpacity;
+      parsed.slUnfilledOpacity = DEFAULT_VELA_SNR_SND_SETTINGS.slUnfilledOpacity;
+      parsed.slFilledOpacity = DEFAULT_VELA_SNR_SND_SETTINGS.slFilledOpacity;
+    }
+    return normalizeVelaSnrSndSettings(parsed);
+  } catch {
+    return { ...DEFAULT_VELA_SNR_SND_SETTINGS };
+  }
+}
+
+export function saveVelaSnrSndSettings(settings: VelaSnrSndSettings): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      VELA_SNR_SND_CONFIG_STORAGE_KEY,
+      JSON.stringify({ ...settings, themeV2: true })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadVelaSnrSndEnabled(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(VELA_SNR_SND_ENABLED_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function saveVelaSnrSndEnabled(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(VELA_SNR_SND_ENABLED_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadDismissedVelaSnrSignalIds(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(VELA_SNR_SND_DISMISSED_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((s) => typeof s === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveDismissedVelaSnrSignalIds(ids: string[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(VELA_SNR_SND_DISMISSED_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function snrSndSettingsToVelaInputs(
+  settings: VelaSnrSndSettings,
+  dismissedIds: string[],
+  syncRevision: number
+): Record<string, InputValue> {
+  return {
+    defaultTarget: settings.defaultTarget,
+    replayWrMode: settings.replayWrMode,
+    regimeFilter: settings.regimeFilter,
+    sessionFilter: settings.sessionFilter,
+    minTouches: settings.minTouches,
+    showBounce: settings.showBounce,
+    showFlip: settings.showFlip,
+    showSfp: settings.showSfp,
+    maxSlPips: settings.maxSlPips,
+    lotSize: settings.lotSize,
+    showProfitUsd: settings.showProfitUsd,
+    autoBreakeven: settings.autoBreakeven,
+    showSnrZones: settings.showSnrZones,
+    showPositionBoxes: settings.showPositionBoxes,
+    showHistoricalClosedBoxes: settings.showHistoricalClosedBoxes,
+    showWrHud: settings.showWrHud,
+    maxVisibleSignals: settings.maxVisibleSignals,
+    supportColor: settings.supportColor,
+    resistanceColor: settings.resistanceColor,
+    tpColor: settings.tpColor,
+    slColor: settings.slColor,
+    tpUnfilledOpacity: settings.tpUnfilledOpacity,
+    tpFilledOpacity: settings.tpFilledOpacity,
+    slUnfilledOpacity: settings.slUnfilledOpacity,
+    slFilledOpacity: settings.slFilledOpacity,
+    dismissedCsv: dismissedIds.join(','),
+    syncRevision,
+  };
+}
+
+function emptyStatsBucket(): VelaWrStatsBucket {
+  return {
+    totalDetected: 0,
+    filled: 0,
+    wins: 0,
+    losses: 0,
+    breakevens: 0,
+    running: 0,
+    pending: 0,
+    expired: 0,
+    winRatePct: null,
+    netR: 0,
+    netPips: 0,
+    netProfitUsdPerLot: 0,
+  };
+}
+
+function computeStatsBucket(signals: VelaSnrSignal[]): VelaWrStatsBucket {
+  const b = emptyStatsBucket();
+  b.totalDetected = signals.length;
+  for (const s of signals) {
+    if (s.status === 'WIN') {
+      b.filled++;
+      b.wins++;
+      b.netR += s.rMultiple ?? 0;
+      b.netPips += s.pips ?? 0;
+      b.netProfitUsdPerLot += s.profitUsdPerLot ?? 0;
+    } else if (s.status === 'LOSS') {
+      b.filled++;
+      b.losses++;
+      b.netR += s.rMultiple ?? -1;
+      b.netPips += s.pips ?? -s.slPips;
+      b.netProfitUsdPerLot += s.profitUsdPerLot ?? 0;
+    } else if (s.status === 'BREAKEVEN') {
+      b.filled++;
+      b.breakevens++;
+      b.netR += s.rMultiple ?? 0;
+      b.netPips += s.pips ?? 0;
+      b.netProfitUsdPerLot += s.profitUsdPerLot ?? 0;
+    } else if (s.status === 'RUNNING') {
+      b.filled++;
+      b.running++;
+    } else if (s.status === 'PENDING') {
+      b.pending++;
+    } else if (s.status === 'EXPIRED' || s.status === 'INVALIDATED') {
+      b.expired++;
+    }
+  }
+  const decisive = b.wins + b.losses;
+  b.winRatePct = decisive > 0 ? Number(((b.wins / decisive) * 100).toFixed(1)) : null;
+  b.netR = Number(b.netR.toFixed(2));
+  b.netPips = Math.round(b.netPips);
+  b.netProfitUsdPerLot = Number(b.netProfitUsdPerLot.toFixed(2));
+  return b;
+}
+
+function buildStatsByType(signals: VelaSnrSignal[]): VelaSnrStatsByType {
+  return {
+    all: computeStatsBucket(signals),
+    bounce: computeStatsBucket(signals.filter((s) => s.setupType === 'BOUNCE')),
+    flip: computeStatsBucket(signals.filter((s) => s.setupType === 'FLIP')),
+    sfp: computeStatsBucket(signals.filter((s) => s.setupType === 'SFP')),
+  };
+}
+
+function pickSnrTarget(
+  cand: { tp1: number; tp2: number; tpMax: number },
+  targetMode: VelaPositionTargetMode
+): { price: number; label: string } {
+  if (targetMode === 'TP1') return { price: cand.tp1, label: 'TP1' };
+  if (targetMode === 'TP_MAX') return { price: cand.tpMax, label: 'TP Max' };
+  return { price: cand.tp2, label: 'TP2' };
+}
+
+function isCrypto24x7Symbol(ticker: string): boolean {
+  const upper = normalizeVelaTickerKey(ticker);
+  return (
+    upper.includes('BTC') ||
+    upper.includes('ETH') ||
+    upper.includes('SOL') ||
+    upper.includes('BNB') ||
+    upper.includes('XRP') ||
+    upper.includes('PAXG') ||
+    upper.includes('USDT')
+  );
+}
+
+function isBarBlockedBySession(
+  timeMs: number,
+  ticker: string,
+  sessionFilter: SnrSessionFilterMode
+): boolean {
+  if (sessionFilter === 'OFF') return false;
+  if (isCrypto24x7Symbol(ticker)) return false;
+  const hourUtc = new Date(timeMs).getUTCHours();
+  // Dead rollover / wide-spread window: 21:00..22:59 UTC
+  if (hourUtc === 21 || hourUtc === 22) return true;
+  if (sessionFilter === 'SKIP_ASIA' && hourUtc >= 0 && hourUtc <= 6) {
+    return true;
+  }
+  return false;
+}
+
+function resampleM5ToM15RegimeCandles(
+  bars: readonly OHLCV[],
+  upToIdx: number,
+  maxM15Bars = 80
+): RegimeCandle[] {
+  const m15Ms = 15 * 60 * 1000;
+  const startIdx = Math.max(0, upToIdx - maxM15Bars * 3 - 6);
+  const out: RegimeCandle[] = [];
+  let curBucket = -1;
+  let cur: RegimeCandle | null = null;
+
+  for (let i = startIdx; i <= upToIdx; i++) {
+    const b = bars[i];
+    const bucket = Math.floor(b.time / m15Ms) * m15Ms;
+    if (bucket !== curBucket) {
+      if (cur) out.push(cur);
+      curBucket = bucket;
+      cur = {
+        time: bucket,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        volume: b.volume ?? 0,
+      };
+    } else if (cur) {
+      if (b.high > cur.high) cur.high = b.high;
+      if (b.low < cur.low) cur.low = b.low;
+      cur.close = b.close;
+      cur.volume = (cur.volume ?? 0) + (b.volume ?? 0);
+    }
+  }
+  if (cur) out.push(cur);
+  return out.length > maxM15Bars ? out.slice(-maxM15Bars) : out;
+}
+
+interface InternalZone {
+  id: string;
+  kind: 'SUPPORT' | 'RESISTANCE';
+  isFlipped: boolean;
+  low: number;
+  high: number;
+  center: number;
+  touchCount: number;
+  rejectionCount: number;
+  createdBarIndex: number;
+  lastTouchBarIndex: number;
+  lastSignalBarIndex: number;
+  breakCloseCount: number;
+  alive: boolean;
+}
+
+interface RawSnrCandidate {
+  id: string;
+  setupType: SnrSetupType;
+  direction: 'BUY' | 'SELL';
+  label: string;
+  zoneRole: 'SUP' | 'RES' | 'RBS' | 'SBR';
+  zoneId: string;
+  touchCount: number;
+  regime: MarketRegimeType;
+  sourceTfLabel: string;
+  createdBarIndex: number;
+  createdTimeMs: number;
+  entry: number;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  tpMax: number;
+  zoneLow: number;
+  zoneHigh: number;
+  zoneStartBarIndex: number;
+}
+
+function evaluateSnrConfirmationLifecycle(
+  cand: RawSnrCandidate,
+  bars: readonly OHLCV[],
+  targetMode: VelaPositionTargetMode,
+  ticker: string,
+  autoBreakeven: boolean,
+  isDismissed: boolean,
+  pipValuePerStdLotUsd: number
+): VelaSnrSignal {
+  const { price: activeTarget, label: targetLabel } = pickSnrTarget(cand, targetMode);
+  const risk = Math.max(1e-6, Math.abs(cand.entry - cand.stopLoss));
+  const reward = Math.max(1e-6, Math.abs(activeTarget - cand.entry));
+  const rr = Number((reward / risk).toFixed(2));
+  const pipUnit = getLocalPipUnit(ticker, cand.entry);
+  const slPips = Math.round(risk / pipUnit);
+
+  let status: VelaSignalLifecycleStatus = 'PENDING';
+  let filledBarIndex: number | null = null;
+  let filledTimeMs: number | null = null;
+  let closedBarIndex: number | null = null;
+  let closedTimeMs: number | null = null;
+  let filledReachPrice: number | null = null;
+  let rMultiple: number | null = null;
+  let pips: number | null = null;
+  let breakevenArmed = false;
+
+  const isBuy = cand.direction === 'BUY';
+  const startScan = cand.createdBarIndex + 1;
+
+  for (let j = startScan; j < bars.length; j++) {
+    const bar = bars[j];
+    if (filledBarIndex === null) {
+      // Confirmation candle closed at createdBarIndex -> enter at next bar open
+      filledBarIndex = j;
+      filledTimeMs = bar.time;
+      status = 'RUNNING';
+      filledReachPrice = bar.close;
+
+      const hitSlFill = isBuy ? bar.low <= cand.stopLoss : bar.high >= cand.stopLoss;
+      const hitTpFill = isBuy ? bar.high >= activeTarget : bar.low <= activeTarget;
+      if (hitSlFill) {
+        status = 'LOSS';
+        closedBarIndex = j;
+        closedTimeMs = bar.time;
+        filledReachPrice = cand.stopLoss;
+        rMultiple = -1.0;
+        pips = -slPips;
+        break;
+      }
+      if (hitTpFill) {
+        status = 'WIN';
+        closedBarIndex = j;
+        closedTimeMs = bar.time;
+        filledReachPrice = activeTarget;
+        rMultiple = rr;
+        pips = Math.round(reward / pipUnit);
+        break;
+      }
+      if (autoBreakeven && targetMode !== 'TP1') {
+        const beTrigger = isBuy ? cand.entry + risk * 1.5 : cand.entry - risk * 1.5;
+        if (isBuy ? bar.high >= beTrigger : bar.low <= beTrigger) {
+          breakevenArmed = true;
+        }
+      }
+      continue;
+    }
+
+    const effectiveStop = breakevenArmed ? cand.entry : cand.stopLoss;
+    const hitStop = isBuy ? bar.low <= effectiveStop : bar.high >= effectiveStop;
+    const hitTp = isBuy ? bar.high >= activeTarget : bar.low <= activeTarget;
+
+    // Conservative same-candle rule: stop always takes precedence over TP
+    if (hitStop) {
+      if (breakevenArmed) {
+        status = 'BREAKEVEN';
+        rMultiple = 0;
+        pips = 0;
+        filledReachPrice = cand.entry;
+      } else {
+        status = 'LOSS';
+        rMultiple = -1.0;
+        pips = -slPips;
+        filledReachPrice = cand.stopLoss;
+      }
+      closedBarIndex = j;
+      closedTimeMs = bar.time;
+      break;
+    }
+
+    if (hitTp) {
+      status = 'WIN';
+      closedBarIndex = j;
+      closedTimeMs = bar.time;
+      filledReachPrice = activeTarget;
+      rMultiple = rr;
+      pips = Math.round(reward / pipUnit);
+      break;
+    }
+
+    if (isBuy) {
+      if (filledReachPrice === null || bar.high > filledReachPrice) {
+        filledReachPrice = bar.high;
+      }
+    } else if (filledReachPrice === null || bar.low < filledReachPrice) {
+      filledReachPrice = bar.low;
+    }
+
+    if (autoBreakeven && !breakevenArmed && targetMode !== 'TP1') {
+      const beTrigger = isBuy ? cand.entry + risk * 1.5 : cand.entry - risk * 1.5;
+      if (isBuy ? bar.high >= beTrigger : bar.low <= beTrigger) {
+        breakevenArmed = true;
+      }
+    }
+  }
+
+  const profitUsdPerLot =
+    pips !== null ? Number((pips * pipValuePerStdLotUsd).toFixed(2)) : null;
+
+  return {
+    id: cand.id,
+    setupType: cand.setupType,
+    direction: cand.direction,
+    label: cand.label,
+    zoneRole: cand.zoneRole,
+    touchCount: cand.touchCount,
+    regime: cand.regime,
+    sourceTfLabel: cand.sourceTfLabel,
+    createdBarIndex: cand.createdBarIndex,
+    createdTimeMs: cand.createdTimeMs,
+    filledBarIndex,
+    filledTimeMs,
+    closedBarIndex,
+    closedTimeMs,
+    entry: cand.entry,
+    stopLoss: cand.stopLoss,
+    tp1: cand.tp1,
+    tp2: cand.tp2,
+    tpMax: cand.tpMax,
+    activeTarget,
+    targetLabel,
+    rr,
+    slPips,
+    zoneLow: cand.zoneLow,
+    zoneHigh: cand.zoneHigh,
+    zoneStartBarIndex: cand.zoneStartBarIndex,
+    status,
+    filledReachPrice,
+    rMultiple,
+    pips,
+    profitUsdPerLot,
+    isDismissed,
+  };
+}
+
+function resolveEvalWindow(
+  bars: readonly OHLCV[],
+  viewportRange?: { from: number; to: number } | null
+): { startIdx: number; endIdx: number } {
+  const n = bars.length;
+  if (n <= MAX_EVAL_BARS) {
+    return { startIdx: 0, endIdx: n - 1 };
+  }
+  if (viewportRange && Number.isFinite(viewportRange.from) && Number.isFinite(viewportRange.to)) {
+    const firstTime = bars[0].time;
+    const lastTime = bars[n - 1].time;
+    // If zoomed out or near the live/replay right edge, right-anchor so newest candles are never clipped
+    if (viewportRange.to >= lastTime - 6 * 3600_000 || viewportRange.to - viewportRange.from >= (lastTime - firstTime) * 0.7) {
+      return { startIdx: n - MAX_EVAL_BARS, endIdx: n - 1 };
+    }
+    let rightIdx = n - 1;
+    while (rightIdx > 0 && bars[rightIdx].time > viewportRange.to) {
+      rightIdx--;
+    }
+    const endIdx = Math.min(n - 1, rightIdx + 120);
+    const startIdx = Math.max(0, endIdx - MAX_EVAL_BARS + 1);
+    return { startIdx, endIdx };
+  }
+  return { startIdx: n - MAX_EVAL_BARS, endIdx: n - 1 };
+}
+
+function roundToTicker(ticker: string, price: number): number {
+  const upper = normalizeVelaTickerKey(ticker);
+  if (upper.includes('XAU') || upper.includes('GOLD') || upper.includes('JPY')) {
+    return Number(price.toFixed(2));
+  }
+  if (upper.includes('BTC') || upper.includes('US30') || upper.includes('NAS')) {
+    return Number(price.toFixed(1));
+  }
+  return Number(price.toFixed(5));
+}
+
+function computeCausalAtrSeries(bars: readonly OHLCV[], period = 14): number[] {
+  const n = bars.length;
+  const out = new Array<number>(n).fill(0);
+  if (n === 0) return out;
+  let trSum = 0;
+  let prevAtr = Math.max(1e-6, bars[0].high - bars[0].low);
+  out[0] = prevAtr;
+  for (let i = 1; i < n; i++) {
+    const tr = Math.max(
+      bars[i].high - bars[i].low,
+      Math.abs(bars[i].high - bars[i - 1].close),
+      Math.abs(bars[i].low - bars[i - 1].close)
+    );
+    if (i < period) {
+      trSum += tr;
+      prevAtr = (trSum + (bars[0].high - bars[0].low)) / (i + 1);
+    } else if (i === period) {
+      trSum += tr;
+      prevAtr = trSum / period;
+    } else {
+      prevAtr = (prevAtr * (period - 1) + tr) / period;
+    }
+    out[i] = Math.max(1e-6, prevAtr);
+  }
+  return out;
+}
+
+/**
+ * Pure zero-lookahead walk-forward evaluator for Multi-Touch SNR/SND, RBS/SBR flips, and SFP sweeps.
+ */
+export function evaluateVelaSnrSndWalkForward(params: {
+  bars: readonly OHLCV[];
+  ticker: string;
+  timeframe: string;
+  isReplay: boolean;
+  replayAnchorTimeMs: number | null;
+  settings: VelaSnrSndSettings;
+  dismissedIds: Set<string>;
+  viewportRange?: { from: number; to: number } | null;
+  allowOppositeZoneTp?: boolean;
+}): VelaSnrWalkForwardEvaluation {
+  const {
+    bars,
+    ticker,
+    timeframe,
+    isReplay,
+    replayAnchorTimeMs,
+    settings,
+    dismissedIds,
+    viewportRange,
+  } = params;
+
+  const cleanTicker = normalizeVelaTickerKey(ticker);
+  const lastPrice = bars.length > 0 ? bars[bars.length - 1].close : null;
+  const pipUnit = getLocalPipUnit(cleanTicker, lastPrice ?? 3000);
+  const dollarSpec = getPairDollarSpec(cleanTicker, lastPrice);
+  const pipValuePerStdLotUsd = dollarSpec.pipValuePerStdLotUsd;
+  const pairProfile = getPairScalpingProfile(cleanTicker, lastPrice ?? undefined);
+  const slLimits = resolvePairSlLimits(pairProfile, settings.maxSlPips);
+  const scalpingTf = isScalpingTimeframe(timeframe);
+
+  if (bars.length < 40) {
+    const emptyStats = buildStatsByType([]);
+    return {
+      snapshot: {
+        ticker: cleanTicker,
+        timeframe,
+        isScalpingTf: scalpingTf,
+        barCount: bars.length,
+        lastBarTimeMs: bars.length > 0 ? bars[bars.length - 1].time : null,
+        lastPrice,
+        pipValuePerStdLotUsd,
+        isReplay,
+        replayAnchorTimeMs,
+        replayWrMode: settings.replayWrMode,
+        activeRegime: 'TRANSITION',
+        adx14: 0,
+        efficiencyRatio: 0,
+        activeZoneCount: 0,
+        signals: [],
+        dismissedCount: 0,
+        stats: emptyStats,
+        filteredStats: emptyStats,
+        updatedAt: Date.now(),
+      },
+      activeZones: [],
+      evaluatedStartTimeMs: bars.length > 0 ? bars[0].time : 0,
+      evaluatedEndTimeMs: bars.length > 0 ? bars[bars.length - 1].time : 0,
+    };
+  }
+
+  const { startIdx, endIdx } = resolveEvalWindow(bars, viewportRange);
+  const winBars = bars.slice(startIdx, endIdx + 1);
+  const atrSeries = computeCausalAtrSeries(winBars, 14);
+  const n = winBars.length;
+  const tfLabel = String(timeframe || '5').toUpperCase().replace(/^(\d+)$/, 'M$1');
+
+  // Track active SNR/SND zones incrementally (zero lookahead!)
+  const zones: InternalZone[] = [];
+  let zoneSeq = 0;
+
+  const acceptedSignals: VelaSnrSignal[] = [];
+  let activeTradeEndIdx = -1;
+  let lastLossBuyIdx = -999;
+  let lastLossSellIdx = -999;
+
+  // Cache regime classification every 3 M5 bars (1 M15 bar) for speed + causality
+  let cachedRegime: MarketRegimeType = 'TRANSITION';
+  let cachedAdx14 = 0;
+  let cachedEr = 0;
+  let lastRegimeBar = -10;
+
+  const updateZoneWithPivot = (
+    kind: 'SUPPORT' | 'RESISTANCE',
+    pivotPrice: number,
+    pivotBarIdx: number,
+    hasRejectionWick: boolean,
+    atr: number
+  ) => {
+    const clusterTol = Math.max(pipUnit * 10, Math.min(atr * 0.65, pipUnit * 40));
+    const halfPad = Math.max(pipUnit * 4, Math.min(atr * 0.24, pipUnit * 18));
+
+    let matched: InternalZone | null = null;
+    let bestDist = Infinity;
+    for (const z of zones) {
+      if (!z.alive || z.kind !== kind) continue;
+      const dist = Math.abs(pivotPrice - z.center);
+      if (dist <= clusterTol && dist < bestDist) {
+        bestDist = dist;
+        matched = z;
+      }
+    }
+
+    if (matched) {
+      if (pivotBarIdx - matched.lastTouchBarIndex >= 4) {
+        matched.touchCount += 1;
+        matched.lastTouchBarIndex = pivotBarIdx;
+        if (hasRejectionWick) matched.rejectionCount += 1;
+      }
+      // Refine bounds conservatively without blowing out zone width
+      const nextLow = Math.min(matched.low, pivotPrice - halfPad * 0.6);
+      const nextHigh = Math.max(matched.high, pivotPrice + halfPad * 0.6);
+      const maxWidth = Math.max(pipUnit * 14, atr * 1.15);
+      if (nextHigh - nextLow <= maxWidth) {
+        matched.low = nextLow;
+        matched.high = nextHigh;
+        matched.center = (nextLow + nextHigh) / 2;
+      }
+      return;
+    }
+
+    zoneSeq += 1;
+    zones.push({
+      id: `z_${zoneSeq}`,
+      kind,
+      isFlipped: false,
+      low: pivotPrice - halfPad,
+      high: pivotPrice + halfPad,
+      center: pivotPrice,
+      touchCount: 1,
+      rejectionCount: hasRejectionWick ? 1 : 0,
+      createdBarIndex: pivotBarIdx,
+      lastTouchBarIndex: pivotBarIdx,
+      lastSignalBarIndex: -999,
+      breakCloseCount: 0,
+      alive: true,
+    });
+
+    // Cap live zone pool cleanly so memory/CPU stay O(1)
+    if (zones.length > 48) {
+      const aliveZones = zones.filter((z) => z.alive);
+      if (aliveZones.length > 36) {
+        aliveZones.sort((a, b) => a.lastTouchBarIndex - b.lastTouchBarIndex);
+        aliveZones[0].alive = false;
+      }
+      for (let k = zones.length - 1; k >= 0; k--) {
+        if (!zones[k].alive) zones.splice(k, 1);
+      }
+    }
+  };
+
+  for (let i = 15; i < n; i++) {
+    const bar = winBars[i];
+    const prev = winBars[i - 1];
+    const atr = atrSeries[i];
+
+    // 1. Confirm fractal swing at pivotIdx = i - 2 (strictly causal — bar i already closed!)
+    const p = i - CONFIRM_SWING_LAG;
+    if (p >= 2) {
+      const pb = winBars[p];
+      const pSpan = Math.max(1e-6, pb.high - pb.low);
+      const pBodyHi = Math.max(pb.open, pb.close);
+      const pBodyLo = Math.min(pb.open, pb.close);
+
+      const isSwingHigh =
+        pb.high >= winBars[p - 1].high &&
+        pb.high >= winBars[p - 2].high &&
+        pb.high >= winBars[p + 1].high &&
+        pb.high >= winBars[p + 2].high;
+      const isSwingLow =
+        pb.low <= winBars[p - 1].low &&
+        pb.low <= winBars[p - 2].low &&
+        pb.low <= winBars[p + 1].low &&
+        pb.low <= winBars[p + 2].low;
+
+      if (isSwingHigh) {
+        const hasWick = (pb.high - pBodyHi) / pSpan >= 0.30;
+        updateZoneWithPivot('RESISTANCE', pb.high, p, hasWick, atr);
+      }
+      if (isSwingLow) {
+        const hasWick = (pBodyLo - pb.low) / pSpan >= 0.30;
+        updateZoneWithPivot('SUPPORT', pb.low, p, hasWick, atr);
+      }
+    }
+
+    // 2. Maintain non-adjacent touches & break/flip states on all alive zones
+    const breakBuf = atr * 0.42;
+    const touchMargin = atr * 0.22;
+    for (const z of zones) {
+      if (!z.alive) continue;
+      // Expire very stale zones older than 420 bars (~35h on M5) with zero recent touch
+      if (i - z.lastTouchBarIndex > 420) {
+        z.alive = false;
+        continue;
+      }
+
+      if (z.kind === 'SUPPORT') {
+        if (bar.close < z.low - breakBuf) {
+          z.breakCloseCount += 1;
+          if (z.breakCloseCount >= 2) {
+            if (!z.isFlipped && z.touchCount >= 2) {
+              // Flip Support -> Resistance (SBR)
+              z.kind = 'RESISTANCE';
+              z.isFlipped = true;
+              z.breakCloseCount = 0;
+              z.lastTouchBarIndex = i;
+              z.lastSignalBarIndex = -999;
+            } else {
+              z.alive = false;
+            }
+            continue;
+          }
+        } else {
+          z.breakCloseCount = 0;
+          if (
+            bar.low <= z.high + touchMargin &&
+            bar.low >= z.low - touchMargin * 1.6 &&
+            bar.close >= z.low - atr * 0.15 &&
+            i - z.lastTouchBarIndex >= 4
+          ) {
+            z.touchCount += 1;
+            z.lastTouchBarIndex = i;
+            const span = Math.max(1e-6, bar.high - bar.low);
+            if ((Math.min(bar.open, bar.close) - bar.low) / span >= 0.30) {
+              z.rejectionCount += 1;
+            }
+          }
+        }
+      } else {
+        if (bar.close > z.high + breakBuf) {
+          z.breakCloseCount += 1;
+          if (z.breakCloseCount >= 2) {
+            if (!z.isFlipped && z.touchCount >= 2) {
+              // Flip Resistance -> Support (RBS)
+              z.kind = 'SUPPORT';
+              z.isFlipped = true;
+              z.breakCloseCount = 0;
+              z.lastTouchBarIndex = i;
+              z.lastSignalBarIndex = -999;
+            } else {
+              z.alive = false;
+            }
+            continue;
+          }
+        } else {
+          z.breakCloseCount = 0;
+          if (
+            bar.high >= z.low - touchMargin &&
+            bar.high <= z.high + touchMargin * 1.6 &&
+            bar.close <= z.high + atr * 0.15 &&
+            i - z.lastTouchBarIndex >= 4
+          ) {
+            z.touchCount += 1;
+            z.lastTouchBarIndex = i;
+            const span = Math.max(1e-6, bar.high - bar.low);
+            if ((bar.high - Math.max(bar.open, bar.close)) / span >= 0.30) {
+              z.rejectionCount += 1;
+            }
+          }
+        }
+      }
+    }
+
+    // Update causal M15 regime periodically (or on final bar for live HUD display)
+    if (i >= 45 && (i - lastRegimeBar >= 3 || i === n - 1)) {
+      const m15Candles = resampleM5ToM15RegimeCandles(winBars, i, 70);
+      if (m15Candles.length >= 18) {
+        const reg = classifyMarketRegime({
+          primaryCandles: m15Candles,
+          timeframeLabel: '15min',
+          requestedStrategy: 'SNR',
+        });
+        cachedRegime = reg.regime;
+        cachedAdx14 = reg.adx14;
+        cachedEr = reg.efficiencyRatio;
+        lastRegimeBar = i;
+      }
+    }
+
+    // Skip signal generation on higher non-scalping TFs (still display zones!) or on last unclosed bar
+    if (!scalpingTf || i < 45 || i >= n - 1) continue;
+
+    // Sequential single-trade lock (independent of SMC!)
+    if (i <= activeTradeEndIdx) continue;
+
+    // Session filter
+    if (isBarBlockedBySession(bar.time, cleanTicker, settings.sessionFilter)) continue;
+
+    // Optional sideways-only regime filter
+    const isSidewaysRegime = cachedRegime === 'RANGING' || cachedRegime === 'TRANSITION';
+    if (settings.regimeFilter === 'SIDEWAYS_ONLY' && !isSidewaysRegime) continue;
+
+    const span = Math.max(1e-6, bar.high - bar.low);
+    const bodyHi = Math.max(bar.open, bar.close);
+    const bodyLo = Math.min(bar.open, bar.close);
+    const lowerWickRatio = (bodyLo - bar.low) / span;
+    const upperWickRatio = (bar.high - bodyHi) / span;
+    const isBullBar = bar.close > bar.open;
+    const isBearBar = bar.close < bar.open;
+    const isBullEngulf = isBullBar && prev.close < prev.open && bar.close >= prev.open;
+    const isBearEngulf = isBearBar && prev.close > prev.open && bar.close <= prev.open;
+    const minCandleRange = atr * 0.45;
+    if (span < minCandleRange) continue;
+
+    // Score candidate zones touched by bar `i`
+    let bestCand: { zone: InternalZone; setupType: SnrSetupType; score: number } | null = null;
+
+    for (const z of zones) {
+      if (!z.alive) continue;
+      if (z.touchCount < settings.minTouches) continue;
+      if (i - z.createdBarIndex < 6) continue;
+      if (i - z.lastSignalBarIndex < ZONE_COOLDOWN_BARS) continue;
+
+      if (z.kind === 'SUPPORT') {
+        if (i - lastLossBuyIdx < POST_SL_COOLDOWN_BARS) continue;
+        const sweptBelow = bar.low < z.low - pipUnit * 2 && bar.close > z.high - atr * 0.1;
+        const touchedZone =
+          bar.low <= z.high + touchMargin &&
+          bar.low >= z.low - atr * 0.35 &&
+          bar.close > z.center;
+
+        let setupType: SnrSetupType | null = null;
+        if (
+          sweptBelow &&
+          lowerWickRatio >= 0.38 &&
+          isBullBar &&
+          settings.showSfp
+        ) {
+          setupType = 'SFP';
+        } else if (
+          z.isFlipped &&
+          touchedZone &&
+          (lowerWickRatio >= 0.32 || isBullEngulf) &&
+          bar.close >= z.high &&
+          settings.showFlip
+        ) {
+          setupType = 'FLIP';
+        } else if (
+          !z.isFlipped &&
+          touchedZone &&
+          ((lowerWickRatio >= 0.36 && isBullBar) || (isBullEngulf && bar.close > z.high)) &&
+          settings.showBounce
+        ) {
+          setupType = 'BOUNCE';
+        }
+
+        if (setupType) {
+          const score =
+            z.touchCount * 10 +
+            z.rejectionCount * 4 +
+            (setupType === 'SFP' ? 12 : setupType === 'FLIP' ? 8 : 5);
+          if (!bestCand || score > bestCand.score) {
+            bestCand = { zone: z, setupType, score };
+          }
+        }
+      } else {
+        if (i - lastLossSellIdx < POST_SL_COOLDOWN_BARS) continue;
+        const sweptAbove = bar.high > z.high + pipUnit * 2 && bar.close < z.low + atr * 0.1;
+        const touchedZone =
+          bar.high >= z.low - touchMargin &&
+          bar.high <= z.high + atr * 0.35 &&
+          bar.close < z.center;
+
+        let setupType: SnrSetupType | null = null;
+        if (
+          sweptAbove &&
+          upperWickRatio >= 0.38 &&
+          isBearBar &&
+          settings.showSfp
+        ) {
+          setupType = 'SFP';
+        } else if (
+          z.isFlipped &&
+          touchedZone &&
+          (upperWickRatio >= 0.32 || isBearEngulf) &&
+          bar.close <= z.low &&
+          settings.showFlip
+        ) {
+          setupType = 'FLIP';
+        } else if (
+          !z.isFlipped &&
+          touchedZone &&
+          ((upperWickRatio >= 0.36 && isBearBar) || (isBearEngulf && bar.close < z.low)) &&
+          settings.showBounce
+        ) {
+          setupType = 'BOUNCE';
+        }
+
+        if (setupType) {
+          const score =
+            z.touchCount * 10 +
+            z.rejectionCount * 4 +
+            (setupType === 'SFP' ? 12 : setupType === 'FLIP' ? 8 : 5);
+          if (!bestCand || score > bestCand.score) {
+            bestCand = { zone: z, setupType, score };
+          }
+        }
+      }
+    }
+
+    if (!bestCand) continue;
+
+    const { zone, setupType } = bestCand;
+    const isBuy = zone.kind === 'SUPPORT';
+    const entry = roundToTicker(cleanTicker, bar.close);
+    const slBuffer = Math.max(pipUnit * 5, atr * 0.28);
+    const rawSl = isBuy
+      ? Math.min(zone.low, bar.low) - slBuffer
+      : Math.max(zone.high, bar.high) + slBuffer;
+    const rawRisk = Math.abs(entry - rawSl);
+    const rawSlPips = rawRisk / pipUnit;
+
+    // Disciplined SL envelope: skip setups whose structural SL is too tiny or exceeds pair cap
+    const minSlPips = Math.max(12, Math.min(slLimits.minSlPips, slLimits.requestedMaxSlPips * 0.45));
+    const maxSlPips = slLimits.requestedMaxSlPips;
+    if (rawSlPips > maxSlPips) continue;
+    const clampedRisk = rawSlPips < minSlPips ? minSlPips * pipUnit : rawRisk;
+    const stopLoss = roundToTicker(cleanTicker, isBuy ? entry - clampedRisk : entry + clampedRisk);
+
+    const tp1 = roundToTicker(cleanTicker, isBuy ? entry + clampedRisk * 1.0 : entry - clampedRisk * 1.0);
+    let tp2Dist = clampedRisk * 2.0;
+    if (params.allowOppositeZoneTp) {
+      // Optional cap inside opposite S/R wall when at least 1.5R away
+      let nearestOppDist = Infinity;
+      for (const oz of zones) {
+        if (!oz.alive || oz.kind === zone.kind || oz.touchCount < 2) continue;
+        const dist = isBuy ? oz.low - entry : entry - oz.high;
+        if (dist >= clampedRisk * 1.5 && dist < nearestOppDist) {
+          nearestOppDist = dist;
+        }
+      }
+      if (Number.isFinite(nearestOppDist) && nearestOppDist < tp2Dist) {
+        tp2Dist = nearestOppDist;
+      }
+    }
+    const tp2 = roundToTicker(cleanTicker, isBuy ? entry + tp2Dist : entry - tp2Dist);
+    const tpMax = roundToTicker(cleanTicker, isBuy ? entry + clampedRisk * 3.0 : entry - clampedRisk * 3.0);
+
+    const zoneRole: 'SUP' | 'RES' | 'RBS' | 'SBR' = zone.isFlipped
+      ? isBuy
+        ? 'RBS'
+        : 'SBR'
+      : isBuy
+        ? 'SUP'
+        : 'RES';
+
+    const label =
+      setupType === 'SFP'
+        ? `SFP ${zoneRole} ${zone.touchCount}x`
+        : setupType === 'FLIP'
+          ? `${zoneRole} Retest ${zone.touchCount}x`
+          : `${zoneRole} Bounce ${zone.touchCount}x`;
+
+    const sigId = `snr_${cleanTicker}_${bar.time}_${isBuy ? 'B' : 'S'}_${setupType}`;
+    const cand: RawSnrCandidate = {
+      id: sigId,
+      setupType,
+      direction: isBuy ? 'BUY' : 'SELL',
+      label,
+      zoneRole,
+      zoneId: zone.id,
+      touchCount: zone.touchCount,
+      regime: cachedRegime,
+      sourceTfLabel: tfLabel,
+      createdBarIndex: startIdx + i,
+      createdTimeMs: bar.time,
+      entry,
+      stopLoss,
+      tp1,
+      tp2,
+      tpMax,
+      zoneLow: roundToTicker(cleanTicker, zone.low),
+      zoneHigh: roundToTicker(cleanTicker, zone.high),
+      zoneStartBarIndex: startIdx + zone.createdBarIndex,
+    };
+
+    const evaluated = evaluateSnrConfirmationLifecycle(
+      cand,
+      bars,
+      settings.defaultTarget,
+      cleanTicker,
+      settings.autoBreakeven,
+      dismissedIds.has(sigId),
+      pipValuePerStdLotUsd
+    );
+
+    acceptedSignals.push(evaluated);
+    zone.lastSignalBarIndex = i;
+
+    if (evaluated.closedBarIndex !== null) {
+      activeTradeEndIdx = evaluated.closedBarIndex - startIdx;
+      if (evaluated.status === 'LOSS') {
+        if (isBuy) lastLossBuyIdx = activeTradeEndIdx;
+        else lastLossSellIdx = activeTradeEndIdx;
+      }
+    } else {
+      // Still running at the right edge of bars
+      activeTradeEndIdx = n;
+    }
+  }
+
+  // Sort newest first (matches SMC panel ordering)
+  const orderedSignals = [...acceptedSignals].sort((a, b) => b.createdTimeMs - a.createdTimeMs);
+
+  // Replay session WR reset option: only count trades created or closed from replay anchor forward
+  const forWr =
+    isReplay && settings.replayWrMode === 'SESSION_RESET' && replayAnchorTimeMs !== null
+      ? orderedSignals.filter(
+          (s) =>
+            s.createdTimeMs >= replayAnchorTimeMs ||
+            (s.closedTimeMs !== null && s.closedTimeMs >= replayAnchorTimeMs)
+        )
+      : orderedSignals;
+
+  const nonDismissedForWr = forWr.filter((s) => !s.isDismissed);
+  const dismissedCount = orderedSignals.filter((s) => s.isDismissed).length;
+
+  // Build cleanest active zones (nearest above/below current price, multi-touch first)
+  const curPrice = lastPrice ?? winBars[n - 1].close;
+  const activeZones: VelaSnrZone[] = zones
+    .filter((z) => z.alive && z.touchCount >= settings.minTouches)
+    .map((z) => {
+      const roleLabel: 'SUP' | 'RES' | 'RBS' | 'SBR' = z.isFlipped
+        ? z.kind === 'SUPPORT'
+          ? 'RBS'
+          : 'SBR'
+        : z.kind === 'SUPPORT'
+          ? 'SUP'
+          : 'RES';
+      return {
+        id: z.id,
+        kind: z.kind,
+        roleLabel,
+        isFlipped: z.isFlipped,
+        low: roundToTicker(cleanTicker, z.low),
+        high: roundToTicker(cleanTicker, z.high),
+        center: roundToTicker(cleanTicker, z.center),
+        touchCount: z.touchCount,
+        rejectionCount: z.rejectionCount,
+        createdBarIndex: startIdx + z.createdBarIndex,
+        lastTouchBarIndex: startIdx + z.lastTouchBarIndex,
+        breakCloseCount: z.breakCloseCount,
+        label: `${roleLabel} · ${z.touchCount}x`,
+      };
+    })
+    .sort((a, b) => {
+      const distA = Math.abs(a.center - curPrice);
+      const distB = Math.abs(b.center - curPrice);
+      return distA - distB;
+    })
+    .slice(0, 8);
+
+  return {
+    snapshot: {
+      ticker: cleanTicker,
+      timeframe,
+      isScalpingTf: scalpingTf,
+      barCount: bars.length,
+      lastBarTimeMs: bars[bars.length - 1].time,
+      lastPrice,
+      pipValuePerStdLotUsd,
+      isReplay,
+      replayAnchorTimeMs,
+      replayWrMode: settings.replayWrMode,
+      activeRegime: cachedRegime,
+      adx14: Number(cachedAdx14.toFixed(1)),
+      efficiencyRatio: Number(cachedEr.toFixed(2)),
+      activeZoneCount: activeZones.length,
+      signals: orderedSignals,
+      dismissedCount,
+      stats: buildStatsByType(forWr),
+      filteredStats: buildStatsByType(nonDismissedForWr),
+      updatedAt: Date.now(),
+    },
+    activeZones,
+    evaluatedStartTimeMs: winBars[0].time,
+    evaluatedEndTimeMs: winBars[n - 1].time,
+  };
+}
+
+export function evaluateAndPublishBackgroundM5SnrSnapshot(params: {
+  bars: readonly OHLCV[];
+  ticker: string;
+  settings: VelaSnrSndSettings;
+  dismissedIds: Set<string>;
+}): VelaSnrSndSnapshot {
+  const evaluation = evaluateVelaSnrSndWalkForward({
+    bars: params.bars,
+    ticker: params.ticker,
+    timeframe: '5',
+    isReplay: false,
+    replayAnchorTimeMs: null,
+    settings: params.settings,
+    dismissedIds: params.dismissedIds,
+  });
+  publishSnrSnapshot(evaluation.snapshot);
+  return evaluation.snapshot;
+}
+
+export function convertVelaSnrSignalToDrawing(
+  chart: Vela,
+  signal: VelaSnrSignal,
+  settings: VelaSnrSndSettings
+): boolean {
+  try {
+    if (!chart.drawings?.supported) return false;
+    const barStepMs = getTimeframeDurationMs(signal.sourceTfLabel || '5');
+    const startTime = signal.createdTimeMs || Date.now() - barStepMs * 12;
+    const endTime =
+      signal.closedTimeMs ?? Math.max(Date.now() + barStepMs * 12, startTime + barStepMs * 18);
+
+    const created = chart.drawings.add('position', {
+      anchors: [
+        { time: startTime, price: signal.entry },
+        { time: endTime, price: signal.stopLoss },
+        { time: endTime, price: signal.activeTarget },
+      ],
+      props: {
+        direction: signal.direction === 'BUY' ? 'long' : 'short',
+        profitColor: settings.tpColor,
+        lossColor: settings.slColor,
+        showProgress: true,
+        showHeader: true,
+        showPrices: true,
+        showTargetLabel: true,
+        showStopLabel: true,
+      },
+    });
+    return Boolean(created);
+  } catch (err) {
+    console.warn('[VelaSnrSnd] convertVelaSnrSignalToDrawing failed:', err);
+    return false;
+  }
+}
+
+export function buildVelaSnrPrimitives(
+  evaluation: VelaSnrWalkForwardEvaluation,
+  bars: readonly OHLCV[],
+  settings: VelaSnrSndSettings,
+  viewportRange?: { from: number; to: number } | null
+): {
+  boxes: DrawingBox[];
+  lines: DrawingLine[];
+  labels: DrawingLabel[];
+  priceLines: PriceLine[];
+} {
+  const boxes: DrawingBox[] = [];
+  const lines: DrawingLine[] = [];
+  const labels: DrawingLabel[] = [];
+  const priceLines: PriceLine[] = [];
+
+  if (bars.length === 0) {
+    return { boxes, lines, labels, priceLines };
+  }
+
+  const lastBarIdx = bars.length - 1;
+  const effectiveLot = clampLotSize(settings.lotSize, 0.1);
+
+  // 1. Render subtle multi-touch SNR / SND / RBS / SBR zones (matches SMC monochrome zone restraint)
+  if (settings.showSnrZones) {
+    for (const z of evaluation.activeZones) {
+      const hex = z.kind === 'SUPPORT' ? settings.supportColor : settings.resistanceColor;
+      const rightIdx = lastBarIdx + 8;
+      const leftIdx = Math.max(0, z.createdBarIndex);
+      boxes.push({
+        id: `snr_only_zone_${z.id}`,
+        paneId: 'price',
+        xloc: 'bar_index',
+        left: leftIdx,
+        right: rightIdx,
+        top: z.high,
+        bottom: z.low,
+        extend: 'none',
+        bgColor: hexToRgba(hex, z.isFlipped ? 9 : 6),
+        borderColor: hexToRgba(hex, z.isFlipped ? 48 : 38),
+        borderWidth: 1,
+        borderStyle: z.isFlipped ? 'dashed' : 'solid',
+        text: z.label,
+        textColor: hexToRgba('#CBD5E1', 78),
+        textSize: 'tiny',
+        hAlign: 'right',
+        vAlign: 'center',
+        wrap: false,
+        fontFamily: 'default',
+        bold: false,
+        italic: false,
+        overlay: true,
+      });
+
+      lines.push({
+        id: `snr_only_mid_${z.id}`,
+        paneId: 'price',
+        xloc: 'bar_index',
+        x1: leftIdx,
+        y1: z.center,
+        x2: rightIdx,
+        y2: z.center,
+        extend: 'none',
+        color: hexToRgba(hex, 46),
+        invisible: false,
+        width: 1,
+        style: 'dashed',
+        arrowLeft: false,
+        arrowRight: false,
+        overlay: true,
+      });
+    }
+  }
+
+  // 2. Render clean SMC-style Position Boxes (no cluttered floating DrawingLabel bubbles!)
+  if (settings.showPositionBoxes) {
+    const eligible = evaluation.snapshot.signals
+      .filter((s) => !s.isDismissed)
+      .filter(
+        (s) =>
+          settings.showHistoricalClosedBoxes ||
+          s.status === 'PENDING' ||
+          s.status === 'RUNNING'
+      );
+
+    let selected: VelaSnrSignal[];
+    if (
+      viewportRange &&
+      Number.isFinite(viewportRange.from) &&
+      Number.isFinite(viewportRange.to) &&
+      eligible.length > settings.maxVisibleSignals
+    ) {
+      const spanMs = Math.max(3600_000, viewportRange.to - viewportRange.from);
+      const padMs = Math.min(spanMs * 0.35, 24 * 3600_000);
+      const vpLeft = viewportRange.from - padMs;
+      const vpRight = viewportRange.to + padMs;
+      const lastBarTime = bars[lastBarIdx].time;
+      const inVp: VelaSnrSignal[] = [];
+      const outVp: VelaSnrSignal[] = [];
+      for (const s of eligible) {
+        const sigEnd = s.closedTimeMs ?? lastBarTime;
+        if (s.createdTimeMs <= vpRight && sigEnd >= vpLeft) inVp.push(s);
+        else outVp.push(s);
+      }
+      selected = [...inVp, ...outVp].slice(0, settings.maxVisibleSignals);
+    } else {
+      selected = eligible.slice(0, settings.maxVisibleSignals);
+    }
+
+    const visibleSignals = selected.reverse();
+    const occupiedSpans: Array<{ left: number; right: number; slot: number }> = [];
+    const slotBorderPalette = ['#94A3B8', '#CBD5E1', '#64748B'];
+    let activePriceLines = 0;
+
+    for (let idx = 0; idx < visibleSignals.length; idx++) {
+      const sig = visibleSignals[idx];
+      const isClosed = sig.status === 'WIN' || sig.status === 'LOSS' || sig.status === 'BREAKEVEN';
+      const isFilled = sig.status === 'RUNNING' || isClosed;
+
+      let baseLeft = Math.max(0, sig.createdBarIndex);
+      let baseRight = isClosed
+        ? Math.max(sig.closedBarIndex ?? baseLeft + 8, baseLeft + 5)
+        : lastBarIdx + 14;
+
+      let staggerSlot = 0;
+      for (const prev of occupiedSpans) {
+        const overlaps = baseLeft <= prev.right && baseRight >= prev.left;
+        if (overlaps && prev.slot >= staggerSlot) {
+          staggerSlot = (prev.slot + 1) % 3;
+        }
+      }
+
+      if (staggerSlot > 0) {
+        const shiftLeft = Math.min(staggerSlot * 3, Math.max(0, lastBarIdx - baseLeft));
+        baseLeft = Math.min(baseLeft + shiftLeft, lastBarIdx);
+        if (!isClosed) {
+          baseRight = lastBarIdx + 14 + staggerSlot * 5;
+        } else {
+          baseRight = Math.max(baseRight, baseLeft + 5);
+        }
+      }
+
+      occupiedSpans.push({ left: baseLeft, right: baseRight, slot: staggerSlot });
+
+      const tpTop = Math.max(sig.entry, sig.activeTarget);
+      const tpBottom = Math.min(sig.entry, sig.activeTarget);
+      const slTop = Math.max(sig.entry, sig.stopLoss);
+      const slBottom = Math.min(sig.entry, sig.stopLoss);
+      const slotAccent = slotBorderPalette[staggerSlot % slotBorderPalette.length];
+
+      const tpBaseBg = hexToRgba(settings.tpColor, settings.tpUnfilledOpacity);
+      const slBaseBg = hexToRgba(settings.slColor, settings.slUnfilledOpacity);
+
+      const usdTag =
+        settings.showProfitUsd && sig.profitUsdPerLot !== null
+          ? ` · ${formatUsdProfit(calcUsdProfitForLot(sig.profitUsdPerLot, effectiveLot))}`
+          : '';
+      const statusBadge =
+        sig.status === 'WIN'
+          ? `WIN ${sig.targetLabel} +${sig.pips ?? 0}p (+${sig.rr}R${usdTag})`
+          : sig.status === 'LOSS'
+            ? `SL -${sig.slPips}p (-1R${usdTag})`
+            : sig.status === 'BREAKEVEN'
+              ? `BE 0p (0R${usdTag})`
+              : sig.status === 'RUNNING'
+                ? `FILLED · ${sig.zoneRole} · SL ${sig.slPips}p · 1:${sig.rr}`
+                : `#${idx + 1} ${sig.label} · SL ${sig.slPips}p · 1:${sig.rr}`;
+
+      // Layer 1A: Base Unfilled TP Box (inline crisp text when non-LOSS)
+      boxes.push({
+        id: `snr_tp_base_${sig.id}`,
+        paneId: 'price',
+        xloc: 'bar_index',
+        left: baseLeft,
+        right: baseRight,
+        top: tpTop,
+        bottom: tpBottom,
+        extend: 'none',
+        bgColor: tpBaseBg,
+        borderColor: staggerSlot > 0 ? hexToRgba(slotAccent, 40) : undefined,
+        borderWidth: staggerSlot > 0 ? 1 : 0,
+        borderStyle: 'solid',
+        text: sig.status === 'LOSS' ? undefined : statusBadge,
+        textColor: hexToRgba('#E2E8F0', sig.status === 'WIN' ? 96 : 82),
+        textSize: 'tiny',
+        hAlign: 'right',
+        vAlign: sig.direction === 'BUY' ? 'top' : 'bottom',
+        wrap: false,
+        fontFamily: 'default',
+        bold: sig.status === 'WIN' || sig.status === 'RUNNING',
+        italic: false,
+        overlay: true,
+      });
+
+      // Layer 1B: Base Unfilled SL Box (inline crisp text when LOSS)
+      boxes.push({
+        id: `snr_sl_base_${sig.id}`,
+        paneId: 'price',
+        xloc: 'bar_index',
+        left: baseLeft,
+        right: baseRight,
+        top: slTop,
+        bottom: slBottom,
+        extend: 'none',
+        bgColor: slBaseBg,
+        borderColor: staggerSlot > 0 ? hexToRgba(settings.slColor, 46) : undefined,
+        borderWidth: staggerSlot > 0 ? 1 : 0,
+        borderStyle: 'solid',
+        text: sig.status === 'LOSS' ? statusBadge : undefined,
+        textColor: hexToRgba('#F8FAFC', 88),
+        textSize: 'tiny',
+        hAlign: 'right',
+        vAlign: sig.direction === 'BUY' ? 'bottom' : 'top',
+        wrap: false,
+        fontFamily: 'default',
+        bold: sig.status === 'LOSS',
+        italic: false,
+        overlay: true,
+      });
+
+      // Layer 2: Dynamic "Filled" Progress Shading once Entry triggers (matches SMC detail box)
+      if (isFilled && sig.filledBarIndex !== null && sig.filledReachPrice !== null) {
+        const fillLeft = Math.max(baseLeft, Math.min(sig.filledBarIndex, baseRight - 1));
+        const fillRight = isClosed ? baseRight : Math.max(fillLeft + 2, lastBarIdx);
+        const isInProfitDirection =
+          sig.status === 'WIN' ||
+          sig.status === 'BREAKEVEN' ||
+          (sig.status === 'RUNNING' &&
+            (sig.direction === 'BUY'
+              ? sig.filledReachPrice >= sig.entry
+              : sig.filledReachPrice <= sig.entry));
+
+        const fillTop = Math.max(sig.entry, sig.filledReachPrice);
+        const fillBottom = Math.min(sig.entry, sig.filledReachPrice);
+
+        if (fillTop > fillBottom) {
+          boxes.push({
+            id: `snr_filled_${sig.id}`,
+            paneId: 'price',
+            xloc: 'bar_index',
+            left: fillLeft,
+            right: fillRight,
+            top: fillTop,
+            bottom: fillBottom,
+            extend: 'none',
+            bgColor: isInProfitDirection
+              ? hexToRgba(settings.tpColor, settings.tpFilledOpacity)
+              : hexToRgba(settings.slColor, settings.slFilledOpacity),
+            borderColor: isInProfitDirection
+              ? hexToRgba(settings.tpColor, 82)
+              : hexToRgba(settings.slColor, 74),
+            borderWidth: 1,
+            borderStyle: 'solid',
+            textSize: 'tiny',
+            hAlign: 'right',
+            vAlign: 'center',
+            wrap: false,
+            fontFamily: 'default',
+            bold: false,
+            italic: false,
+            overlay: true,
+          });
+        }
+      }
+
+      // Clean horizontal Entry anchor line
+      lines.push({
+        id: `snr_entry_${sig.id}`,
+        paneId: 'price',
+        xloc: 'bar_index',
+        x1: baseLeft,
+        y1: sig.entry,
+        x2: baseRight,
+        y2: sig.entry,
+        extend: 'none',
+        color: isFilled ? hexToRgba('#F8FAFC', 76) : hexToRgba('#CBD5E1', 42),
+        invisible: false,
+        width: 1,
+        style: isFilled ? 'solid' : 'dotted',
+        arrowLeft: false,
+        arrowRight: false,
+        overlay: true,
+      });
+
+      if (!isClosed) {
+        lines.push({
+          id: `snr_target_line_${sig.id}`,
+          paneId: 'price',
+          xloc: 'bar_index',
+          x1: baseLeft,
+          y1: sig.activeTarget,
+          x2: baseRight,
+          y2: sig.activeTarget,
+          extend: 'none',
+          color: hexToRgba('#E2E8F0', 72),
+          invisible: false,
+          width: 1,
+          style: 'solid',
+          arrowLeft: false,
+          arrowRight: false,
+          overlay: true,
+        });
+
+        if (activePriceLines < 2) {
+          activePriceLines++;
+          const rankTag = `#${idx + 1}`;
+          priceLines.push(
+            {
+              id: `snr_pl_tp_${sig.id}`,
+              paneId: 'price',
+              price: sig.activeTarget,
+              color: settings.tpColor,
+              lineStyle: 'dotted',
+              width: 1,
+              title: `${rankTag} ${sig.targetLabel}`,
+            },
+            {
+              id: `snr_pl_entry_${sig.id}`,
+              paneId: 'price',
+              price: sig.entry,
+              color: '#94A3B8',
+              lineStyle: 'dotted',
+              width: 1,
+              title: `${rankTag} Entry`,
+            },
+            {
+              id: `snr_pl_sl_${sig.id}`,
+              paneId: 'price',
+              price: sig.stopLoss,
+              color: settings.slColor,
+              lineStyle: 'dotted',
+              width: 1,
+              title: `${rankTag} SL`,
+            }
+          );
+        }
+      }
+    }
+  }
+
+  return { boxes, lines, labels, priceLines };
+}
+
+const SNR_SND_INPUT_SCHEMA: InputSchema[] = [
+  { key: 'defaultTarget', title: 'Default Target', type: 'string', defval: DEFAULT_VELA_SNR_SND_SETTINGS.defaultTarget },
+  { key: 'replayWrMode', title: 'Replay WR Mode', type: 'string', defval: DEFAULT_VELA_SNR_SND_SETTINGS.replayWrMode },
+  { key: 'regimeFilter', title: 'Regime Filter', type: 'string', defval: DEFAULT_VELA_SNR_SND_SETTINGS.regimeFilter },
+  { key: 'sessionFilter', title: 'Session Filter', type: 'string', defval: DEFAULT_VELA_SNR_SND_SETTINGS.sessionFilter },
+  { key: 'minTouches', title: 'Min Zone Touches', type: 'int', defval: DEFAULT_VELA_SNR_SND_SETTINGS.minTouches, min: 2, max: 5, step: 1 },
+  { key: 'showBounce', title: 'Enable Bounce Setups', type: 'bool', defval: DEFAULT_VELA_SNR_SND_SETTINGS.showBounce },
+  { key: 'showFlip', title: 'Enable RBS/SBR Flip', type: 'bool', defval: DEFAULT_VELA_SNR_SND_SETTINGS.showFlip },
+  { key: 'showSfp', title: 'Enable SFP Fakeouts', type: 'bool', defval: DEFAULT_VELA_SNR_SND_SETTINGS.showSfp },
+  { key: 'maxSlPips', title: 'Max Scalping SL (Pips)', type: 'int', defval: DEFAULT_VELA_SNR_SND_SETTINGS.maxSlPips, min: 40, max: 90, step: 5 },
+  { key: 'lotSize', title: 'Lot Size', type: 'float', defval: DEFAULT_VELA_SNR_SND_SETTINGS.lotSize, min: 0.01, max: 100, step: 0.01 },
+  { key: 'showProfitUsd', title: 'Show Profit ($)', type: 'bool', defval: DEFAULT_VELA_SNR_SND_SETTINGS.showProfitUsd },
+  { key: 'autoBreakeven', title: 'Auto Breakeven at +1.5R', type: 'bool', defval: DEFAULT_VELA_SNR_SND_SETTINGS.autoBreakeven },
+  { key: 'showSnrZones', title: 'Show SNR/SND Zones', type: 'bool', defval: DEFAULT_VELA_SNR_SND_SETTINGS.showSnrZones },
+  { key: 'showPositionBoxes', title: 'Show Position Boxes', type: 'bool', defval: DEFAULT_VELA_SNR_SND_SETTINGS.showPositionBoxes },
+  { key: 'showHistoricalClosedBoxes', title: 'Show Historical Boxes', type: 'bool', defval: DEFAULT_VELA_SNR_SND_SETTINGS.showHistoricalClosedBoxes },
+  { key: 'showWrHud', title: 'Show WR HUD', type: 'bool', defval: DEFAULT_VELA_SNR_SND_SETTINGS.showWrHud },
+  { key: 'maxVisibleSignals', title: 'Max Visible Signals', type: 'int', defval: DEFAULT_VELA_SNR_SND_SETTINGS.maxVisibleSignals, min: 5, max: 60, step: 1 },
+  { key: 'supportColor', title: 'Support / RBS Color', type: 'color', defval: DEFAULT_VELA_SNR_SND_SETTINGS.supportColor },
+  { key: 'resistanceColor', title: 'Resistance / SBR Color', type: 'color', defval: DEFAULT_VELA_SNR_SND_SETTINGS.resistanceColor },
+  { key: 'tpColor', title: 'TP Area Color', type: 'color', defval: DEFAULT_VELA_SNR_SND_SETTINGS.tpColor },
+  { key: 'slColor', title: 'SL Area Color', type: 'color', defval: DEFAULT_VELA_SNR_SND_SETTINGS.slColor },
+  { key: 'tpUnfilledOpacity', title: 'TP Pending Opacity', type: 'int', defval: DEFAULT_VELA_SNR_SND_SETTINGS.tpUnfilledOpacity, min: 8, max: 45, step: 1 },
+  { key: 'tpFilledOpacity', title: 'TP Filled Opacity', type: 'int', defval: DEFAULT_VELA_SNR_SND_SETTINGS.tpFilledOpacity, min: 30, max: 85, step: 1 },
+  { key: 'slUnfilledOpacity', title: 'SL Pending Opacity', type: 'int', defval: DEFAULT_VELA_SNR_SND_SETTINGS.slUnfilledOpacity, min: 8, max: 45, step: 1 },
+  { key: 'slFilledOpacity', title: 'SL Filled Opacity', type: 'int', defval: DEFAULT_VELA_SNR_SND_SETTINGS.slFilledOpacity, min: 30, max: 85, step: 1 },
+  { key: 'dismissedCsv', title: 'Dismissed Signals', type: 'string', defval: '' },
+  { key: 'syncRevision', title: 'Sync Revision', type: 'int', defval: 0 },
+];
+
+class TradeVaultSnrSndNativeIndicator implements NativeIndicator {
+  private ctx: NativeIndicatorContext | null = null;
+  private settings: VelaSnrSndSettings = loadVelaSnrSndSettings();
+  private dismissedIds = new Set<string>(loadDismissedVelaSnrSignalIds());
+  private replayAnchorTimeMs: number | null = null;
+  private lastViewport: { from: number; to: number } | null = null;
+  private lastEvaluation: VelaSnrWalkForwardEvaluation | null = null;
+  private lastComputedBarCount = 0;
+  private lastComputedLastTimeMs = 0;
+  private lastComputeWallMs = 0;
+  private replayTimer: ReturnType<typeof setTimeout> | null = null;
+  private viewportTimer: ReturnType<typeof setTimeout> | null = null;
+  private suspended = false;
+
+  private clearTimers(): void {
+    if (this.replayTimer !== null) {
+      clearTimeout(this.replayTimer);
+      this.replayTimer = null;
+    }
+    if (this.viewportTimer !== null) {
+      clearTimeout(this.viewportTimer);
+      this.viewportTimer = null;
+    }
+  }
+
+  private parseDismissed(csv: unknown): Set<string> {
+    if (typeof csv !== 'string' || !csv.trim()) return new Set<string>();
+    return new Set(
+      csv
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
+  }
+
+  start(ctx: NativeIndicatorContext, initialInputs: Record<string, InputValue>): void {
+    this.ctx = ctx;
+    this.suspended = false;
+    this.replayAnchorTimeMs = null;
+    this.lastViewport = null;
+    this.lastEvaluation = null;
+    this.lastComputedBarCount = 0;
+    this.lastComputedLastTimeMs = 0;
+    this.lastComputeWallMs = 0;
+    this.clearTimers();
+    this.settings = normalizeVelaSnrSndSettings(initialInputs);
+    if (typeof initialInputs.dismissedCsv === 'string') {
+      this.dismissedIds = this.parseDismissed(initialInputs.dismissedCsv);
+    }
+    this.recompute();
+  }
+
+  onBars(): void {
+    if (this.suspended || !this.ctx) return;
+    const bars = this.ctx.bars();
+    const lastTime = bars.length > 0 ? bars[bars.length - 1].time : 0;
+    const isSameLiveBar =
+      this.ctx.live &&
+      bars.length === this.lastComputedBarCount &&
+      lastTime === this.lastComputedLastTimeMs;
+
+    if (isSameLiveBar && Date.now() - this.lastComputeWallMs < 1500) {
+      return;
+    }
+
+    if (!this.ctx.live && this.lastComputeWallMs > 0) {
+      const elapsed = Date.now() - this.lastComputeWallMs;
+      if (elapsed < 120) {
+        if (this.replayTimer === null) {
+          this.replayTimer = setTimeout(() => {
+            this.replayTimer = null;
+            if (!this.suspended && this.ctx) {
+              this.recompute();
+            }
+          }, Math.max(16, 120 - elapsed));
+        }
+        return;
+      }
+    }
+
+    this.recompute();
+  }
+
+  onViewport(range: { from: number; to: number }): void {
+    if (this.suspended || !this.ctx || !range) return;
+    if (!Number.isFinite(range.from) || !Number.isFinite(range.to)) return;
+    this.lastViewport = { from: range.from, to: range.to };
+    const bars = this.ctx.bars();
+    const ev = this.lastEvaluation;
+    if (!ev || bars.length < 40) return;
+
+    const needsLeft = range.from < ev.evaluatedStartTimeMs && bars[0].time < ev.evaluatedStartTimeMs;
+    const needsRight =
+      range.to > ev.evaluatedEndTimeMs && bars[bars.length - 1].time > ev.evaluatedEndTimeMs;
+
+    if (needsLeft || needsRight) {
+      if (this.viewportTimer !== null) clearTimeout(this.viewportTimer);
+      this.viewportTimer = setTimeout(() => {
+        this.viewportTimer = null;
+        if (!this.suspended) this.recompute();
+      }, 180);
+      return;
+    }
+
+    if (ev.snapshot.signals.length > this.settings.maxVisibleSignals) {
+      this.emitFromEvaluation(ev, bars);
+    }
+  }
+
+  setInputs(nextInputs: Record<string, InputValue>): void {
+    const prev = this.settings;
+    const prevDismissedCsv = Array.from(this.dismissedIds).sort().join(',');
+    const next = normalizeVelaSnrSndSettings({ ...this.settings, ...nextInputs });
+    this.settings = next;
+    if (typeof nextInputs.dismissedCsv === 'string') {
+      this.dismissedIds = this.parseDismissed(nextInputs.dismissedCsv);
+    }
+    const nextDismissedCsv = Array.from(this.dismissedIds).sort().join(',');
+    if (this.suspended) return;
+
+    const engineChanged =
+      prev.defaultTarget !== next.defaultTarget ||
+      prev.replayWrMode !== next.replayWrMode ||
+      prev.regimeFilter !== next.regimeFilter ||
+      prev.sessionFilter !== next.sessionFilter ||
+      prev.minTouches !== next.minTouches ||
+      prev.showBounce !== next.showBounce ||
+      prev.showFlip !== next.showFlip ||
+      prev.showSfp !== next.showSfp ||
+      prev.maxSlPips !== next.maxSlPips ||
+      prev.autoBreakeven !== next.autoBreakeven ||
+      prevDismissedCsv !== nextDismissedCsv;
+
+    if (!engineChanged && this.lastEvaluation && this.ctx) {
+      this.emitFromEvaluation(this.lastEvaluation, this.ctx.bars());
+      return;
+    }
+
+    this.recompute();
+  }
+
+  suspend(): void {
+    this.suspended = true;
+    this.clearTimers();
+  }
+
+  resume(): void {
+    this.suspended = false;
+    this.recompute();
+  }
+
+  stop(): void {
+    this.suspended = true;
+    this.clearTimers();
+    this.ctx = null;
+    this.replayAnchorTimeMs = null;
+    this.lastViewport = null;
+    this.lastEvaluation = null;
+  }
+
+  private emitFromEvaluation(evaluation: VelaSnrWalkForwardEvaluation, bars: readonly OHLCV[]): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const { boxes, lines, labels, priceLines } = buildVelaSnrPrimitives(
+      evaluation,
+      bars,
+      this.settings,
+      this.lastViewport
+    );
+    ctx.emit({
+      title: 'TradeVault Scalping SNR/SND',
+      shortTitle: 'SNR',
+      paneHint: 'price',
+      boxes,
+      lines,
+      labels,
+      priceLines,
+    });
+    ctx.setStatus(ctx.live ? 'live' : 'idle');
+  }
+
+  private recompute(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this.clearTimers();
+
+    const bars = ctx.bars();
+    const isReplay = !ctx.live;
+
+    if (isReplay && bars.length > 0) {
+      const curLastTime = bars[bars.length - 1].time;
+      if (this.replayAnchorTimeMs === null || curLastTime < this.replayAnchorTimeMs) {
+        this.replayAnchorTimeMs = curLastTime;
+      }
+    } else if (!isReplay) {
+      this.replayAnchorTimeMs = null;
+    }
+
+    const evaluation = evaluateVelaSnrSndWalkForward({
+      bars,
+      ticker: ctx.symbol,
+      timeframe: ctx.timeframe,
+      isReplay,
+      replayAnchorTimeMs: this.replayAnchorTimeMs,
+      settings: this.settings,
+      dismissedIds: this.dismissedIds,
+      viewportRange: this.lastViewport,
+    });
+
+    this.lastEvaluation = evaluation;
+    this.lastComputedBarCount = bars.length;
+    this.lastComputedLastTimeMs = bars.length > 0 ? bars[bars.length - 1].time : 0;
+    this.lastComputeWallMs = Date.now();
+    publishSnrSnapshot(evaluation.snapshot);
+    this.emitFromEvaluation(evaluation, bars);
+  }
+}
+
+const TRADEVAULT_SNR_SND_DESCRIPTOR: NativeIndicatorDescriptor = {
+  type: VELA_SNR_SND_INDICATOR_TYPE,
+  title: 'TradeVault Scalping SNR/SND',
+  shortTitle: 'SNR',
+  paneHint: 'price',
+  overlay: true,
+  reactsToViewport: true,
+  catalog: true,
+  inputsSchema: () => SNR_SND_INPUT_SCHEMA,
+  defaultInputs: () => snrSndSettingsToVelaInputs(DEFAULT_VELA_SNR_SND_SETTINGS, [], 0),
+  create: () => new TradeVaultSnrSndNativeIndicator(),
+};
+
+export function ensureVelaSnrSndIndicatorRegistered(): void {
+  if (!getNativeIndicator(VELA_SNR_SND_INDICATOR_TYPE)) {
+    registerNativeIndicator(TRADEVAULT_SNR_SND_DESCRIPTOR);
+  }
+}

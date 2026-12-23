@@ -354,7 +354,7 @@ export const VelaSmcSnrSettingsPopover: React.FC<VelaSmcSnrSettingsPopoverProps>
 
               <label className="flex items-center justify-between gap-2 py-0.5 cursor-pointer">
                 <span className="text-[11px] text-[#0F172A] dark:text-[#F2F4F7]">
-                  {tr('Auto-Breakeven (+1R → Entry)', 'Auto-Breakeven (+1R → Entry)')}
+                  {tr('Auto-Breakeven (+1.5R → Entry)', 'Auto-Breakeven (+1.5R → Entry)')}
                 </span>
                 <input
                   type="checkbox"
