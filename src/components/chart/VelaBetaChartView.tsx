@@ -126,6 +126,13 @@ import {
   type VelaSnrSndSnapshot,
 } from '../../utils/velaSnrSndIndicator';
 import {
+  clampInitialCapitalUsd,
+  clampRiskPercent,
+  loadVelaCapitalConfig,
+  saveVelaCapitalConfig,
+  type VelaCapitalConfig,
+} from '../../utils/velaCapitalSimulation';
+import {
   loadCombinedHudEnabled,
   saveCombinedHudEnabled,
   VelaCombinedProfitHud,
@@ -533,7 +540,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   const snrDismissedIdsRef = useRef<string[]>(snrDismissedIds);
   snrDismissedIdsRef.current = snrDismissedIds;
 
-  // Standalone read-only Combined Profit HUD toggle (SMC + SNR)
+  // Standalone read-only Combined Profit HUD toggle & Capital/Dynamic Lot Simulation state
   const [combinedHudEnabled, setCombinedHudEnabled] = useState<boolean>(() =>
     loadCombinedHudEnabled()
   );
@@ -542,6 +549,13 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     saveCombinedHudEnabled(next);
     setCombinedHudEnabled(next);
   };
+  const [capitalConfig, setCapitalConfig] = useState<VelaCapitalConfig>(() =>
+    loadVelaCapitalConfig()
+  );
+  const handleCapitalConfigChange = useCallback((next: VelaCapitalConfig) => {
+    saveVelaCapitalConfig(next);
+    setCapitalConfig(next);
+  }, []);
   const [activeHudDetail, setActiveHudDetail] = useState<'smc' | 'snr' | 'total' | null>(null);
   const [hudDockPos, setHudDockPos] = useState<HudDockPosition | null>(() => loadSavedHudDockPos());
   const [isHudDockDragging, setIsHudDockDragging] = useState<boolean>(false);
@@ -2711,7 +2725,143 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               </button>
             </div>
 
-            <div className="p-4 space-y-4">
+            <div className="p-4 space-y-4 max-h-[75vh] overflow-y-auto">
+              {/* Simulasi Modal Awal & Lot Otomatis */}
+              <div className="space-y-2 pb-3 border-b border-[#E4E4E7] dark:border-[#20252D]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-[#526071] dark:text-[#929BA9]">
+                    {tr('Simulasi Modal & Lot', 'Capital & Lot Simulation')}
+                  </span>
+                  <span className="font-mono-numbers tabular-nums text-[10.5px] font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                    ${capitalConfig.initialCapitalUsd.toLocaleString('en-US')}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <div className="flex-1 flex items-center h-7 px-2 rounded-lg bg-[#FAFAFA] dark:bg-[#050607] border border-[#E4E4E7] dark:border-[#20252D]">
+                    <span className="text-[10.5px] text-[#64748B] dark:text-[#929BA9] mr-1">$</span>
+                    <input
+                      type="number"
+                      aria-label={tr('Modal Awal Simulasi ($)', 'Simulation Initial Capital ($)')}
+                      value={capitalConfig.initialCapitalUsd}
+                      min={10}
+                      max={10000000}
+                      step={100}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        if (!Number.isFinite(raw) || raw < 10) return;
+                        handleCapitalConfigChange({
+                          ...capitalConfig,
+                          initialCapitalUsd: clampInitialCapitalUsd(raw, capitalConfig.initialCapitalUsd),
+                        });
+                      }}
+                      className="w-full bg-transparent text-[11px] font-mono-numbers tabular-nums font-medium text-[#0F172A] dark:text-[#F2F4F7] focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {[100, 500, 1000, 5000].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() =>
+                          handleCapitalConfigChange({
+                            ...capitalConfig,
+                            initialCapitalUsd: preset,
+                          })
+                        }
+                        className={`h-7 px-1.5 rounded-md text-[10px] font-mono-numbers tabular-nums border transition-colors cursor-pointer ${
+                          capitalConfig.initialCapitalUsd === preset
+                            ? 'bg-[#0F172A] text-white border-[#0F172A] dark:bg-[#F2F4F7] dark:text-[#050607] dark:border-[#F2F4F7]'
+                            : 'bg-[#FAFAFA] dark:bg-[#0B0D11] text-[#526071] dark:text-[#929BA9] border-[#E4E4E7] dark:border-[#20252D] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                        }`}
+                      >
+                        {preset >= 1000 ? `${preset / 1000}k` : preset}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 p-0.5 rounded-lg bg-[#F4F4F5] dark:bg-[#050607] border border-[#E4E4E7] dark:border-[#20252D]">
+                  {(
+                    [
+                      { id: 'FIXED_LOT', label: tr('Lot Tetap', 'Fixed Lot') },
+                      { id: 'RISK_PERCENT', label: tr('Sesuai Modal', 'Auto Equity') },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`vela-workspace-lot-mode-${opt.id.toLowerCase()}`}
+                      onClick={() =>
+                        handleCapitalConfigChange({
+                          ...capitalConfig,
+                          lotSizingMode: opt.id,
+                        })
+                      }
+                      className={`h-7 rounded-md text-[10.5px] font-medium transition-colors cursor-pointer ${
+                        capitalConfig.lotSizingMode === opt.id
+                          ? 'bg-white dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7] shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none'
+                          : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {capitalConfig.lotSizingMode === 'RISK_PERCENT' && (
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <span className="text-[10.5px] text-[#526071] dark:text-[#929BA9]">
+                      {tr('Risiko per Trade', 'Risk per Trade')}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {[0.5, 1, 2].map((rPreset) => (
+                        <button
+                          key={rPreset}
+                          type="button"
+                          onClick={() =>
+                            handleCapitalConfigChange({
+                              ...capitalConfig,
+                              riskPercentPerTrade: rPreset,
+                            })
+                          }
+                          className={`h-6 px-1.5 rounded text-[10px] font-mono-numbers tabular-nums border transition-colors cursor-pointer ${
+                            Math.abs(capitalConfig.riskPercentPerTrade - rPreset) < 0.05
+                              ? 'bg-[#0F172A] text-white border-[#0F172A] dark:bg-[#F2F4F7] dark:text-[#050607] dark:border-[#F2F4F7]'
+                              : 'bg-[#FAFAFA] dark:bg-[#0B0D11] text-[#526071] dark:text-[#929BA9] border-[#E4E4E7] dark:border-[#20252D]'
+                          }`}
+                        >
+                          {rPreset}%
+                        </button>
+                      ))}
+                      <div className="flex items-center h-6 w-14 px-1.5 rounded bg-[#FAFAFA] dark:bg-[#050607] border border-[#E4E4E7] dark:border-[#20252D]">
+                        <input
+                          type="number"
+                          aria-label={tr('Persentase risiko per trade', 'Risk percentage per trade')}
+                          value={capitalConfig.riskPercentPerTrade}
+                          min={0.1}
+                          max={25}
+                          step={0.1}
+                          onChange={(e) => {
+                            const raw = Number(e.target.value);
+                            if (!Number.isFinite(raw) || raw < 0.1) return;
+                            handleCapitalConfigChange({
+                              ...capitalConfig,
+                              riskPercentPerTrade: clampRiskPercent(
+                                raw,
+                                capitalConfig.riskPercentPerTrade
+                              ),
+                            });
+                          }}
+                          className="w-full bg-transparent text-[10.5px] font-mono-numbers tabular-nums font-medium text-[#0F172A] dark:text-[#F2F4F7] focus:outline-none text-right"
+                        />
+                        <span className="text-[9.5px] text-[#64748B] ml-0.5">%</span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Data Feed */}
               <div className="space-y-1.5">
                 <span className="text-[11px] font-medium text-[#526071] dark:text-[#929BA9] block">
@@ -3044,6 +3194,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     lotSize={smcSnrSettings.lotSize}
                     showProfitUsd={smcSnrSettings.showProfitUsd}
                     defaultTargetLabel={smcTargetLabel}
+                    capitalConfig={capitalConfig}
+                    onChangeCapitalConfig={handleCapitalConfigChange}
                     isEn={isEn}
                     onChangeWrSource={(mode) =>
                       handleSmcSnrSettingsChange({ ...smcSnrSettings, wrSourceMode: mode })
@@ -3075,6 +3227,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     lotSize={snrSndSettings.lotSize}
                     showProfitUsd={snrSndSettings.showProfitUsd}
                     replayWrMode={snrSndSettings.replayWrMode}
+                    capitalConfig={capitalConfig}
+                    onChangeCapitalConfig={handleCapitalConfigChange}
                     isEn={isEn}
                     onChangeReplayWrMode={(mode) =>
                       handleSnrSndSettingsChange({ ...snrSndSettings, replayWrMode: mode })
@@ -3102,12 +3256,16 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     smcEnabled={smcSnrEnabled}
                     smcSnapshot={hudSnapshot}
                     smcWrSourceMode={smcSnrSettings.wrSourceMode}
+                    smcReplayWrMode={smcSnrSettings.replayWrMode}
                     smcTargetLabel={smcTargetLabel}
                     smcLotSize={smcSnrSettings.lotSize}
                     snrEnabled={snrSndEnabled}
                     snrSnapshot={snrHudSnapshot}
+                    snrReplayWrMode={snrSndSettings.replayWrMode}
                     snrTargetLabel={snrTargetLabel}
                     snrLotSize={snrSndSettings.lotSize}
+                    capitalConfig={capitalConfig}
+                    onChangeCapitalConfig={handleCapitalConfigChange}
                     isEn={isEn}
                   />
                 </div>
@@ -3146,6 +3304,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   lotSize={smcSnrSettings.lotSize}
                   showProfitUsd={smcSnrSettings.showProfitUsd}
                   defaultTargetLabel={smcTargetLabel}
+                  capitalConfig={capitalConfig}
+                  onChangeCapitalConfig={handleCapitalConfigChange}
                   isEn={isEn}
                   onChangeWrSource={(mode) =>
                     handleSmcSnrSettingsChange({ ...smcSnrSettings, wrSourceMode: mode })
@@ -3175,6 +3335,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   lotSize={snrSndSettings.lotSize}
                   showProfitUsd={snrSndSettings.showProfitUsd}
                   replayWrMode={snrSndSettings.replayWrMode}
+                  capitalConfig={capitalConfig}
+                  onChangeCapitalConfig={handleCapitalConfigChange}
                   isEn={isEn}
                   onChangeReplayWrMode={(mode) =>
                     handleSnrSndSettingsChange({ ...snrSndSettings, replayWrMode: mode })
@@ -3200,12 +3362,16 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   smcEnabled={smcSnrEnabled}
                   smcSnapshot={hudSnapshot}
                   smcWrSourceMode={smcSnrSettings.wrSourceMode}
+                  smcReplayWrMode={smcSnrSettings.replayWrMode}
                   smcTargetLabel={smcTargetLabel}
                   smcLotSize={smcSnrSettings.lotSize}
                   snrEnabled={snrSndEnabled}
                   snrSnapshot={snrHudSnapshot}
+                  snrReplayWrMode={snrSndSettings.replayWrMode}
                   snrTargetLabel={snrTargetLabel}
                   snrLotSize={snrSndSettings.lotSize}
+                  capitalConfig={capitalConfig}
+                  onChangeCapitalConfig={handleCapitalConfigChange}
                   isEn={isEn}
                 />
               )}

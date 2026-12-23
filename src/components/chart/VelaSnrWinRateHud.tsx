@@ -23,12 +23,22 @@ import {
   type VelaWrStatsBucket,
 } from '../../utils/velaSmcSnrIndicator';
 import type { VelaSnrSndSnapshot } from '../../utils/velaSnrSndIndicator';
+import {
+  clampRiskPercent,
+  DEFAULT_VELA_CAPITAL_CONFIG,
+  extractSnrTradeInputs,
+  formatEquityUsd,
+  simulateVelaCapital,
+  type VelaCapitalConfig,
+} from '../../utils/velaCapitalSimulation';
 
 export interface VelaSnrWinRateHudProps {
   snapshot: VelaSnrSndSnapshot;
   defaultTargetLabel: string;
   lotSize: number;
   showProfitUsd: boolean;
+  capitalConfig?: VelaCapitalConfig;
+  onChangeCapitalConfig?: (next: VelaCapitalConfig) => void;
   replayWrMode?: VelaReplayWrMode;
   defaultCollapsed?: boolean;
   isEn: boolean;
@@ -91,6 +101,8 @@ export const VelaSnrWinRateHud: React.FC<VelaSnrWinRateHudProps> = ({
   defaultTargetLabel,
   lotSize,
   showProfitUsd,
+  capitalConfig,
+  onChangeCapitalConfig,
   replayWrMode,
   defaultCollapsed = true,
   isEn,
@@ -108,6 +120,10 @@ export const VelaSnrWinRateHud: React.FC<VelaSnrWinRateHudProps> = ({
 
   const effectiveLot = clampLotSize(lotSize, 0.1);
   const [lotDraft, setLotDraft] = useState<string>(() => effectiveLot.toFixed(2));
+  const effectiveCapitalCfg = capitalConfig ?? DEFAULT_VELA_CAPITAL_CONFIG;
+  const [riskDraft, setRiskDraft] = useState<string>(() =>
+    effectiveCapitalCfg.riskPercentPerTrade.toFixed(1)
+  );
 
   useEffect(() => {
     const parsed = Number(lotDraft.replace(',', '.'));
@@ -116,6 +132,14 @@ export const VelaSnrWinRateHud: React.FC<VelaSnrWinRateHudProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectiveLot]);
+
+  useEffect(() => {
+    const parsed = Number(riskDraft.replace(',', '.'));
+    if (!Number.isFinite(parsed) || Math.abs(parsed - effectiveCapitalCfg.riskPercentPerTrade) >= 0.05) {
+      setRiskDraft(effectiveCapitalCfg.riskPercentPerTrade.toFixed(1));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveCapitalCfg.riskPercentPerTrade]);
 
   const cardRef = useRef<HTMLDivElement | null>(null);
   const posRef = useRef<HudPosition | null>(pos);
@@ -141,6 +165,32 @@ export const VelaSnrWinRateHud: React.FC<VelaSnrWinRateHudProps> = ({
       onChangeLotSize(next);
     },
     [effectiveLot, onChangeLotSize]
+  );
+
+  const commitRiskValue = useCallback(
+    (rawVal: string) => {
+      if (!onChangeCapitalConfig) return;
+      const parsed = Number(rawVal.replace(',', '.'));
+      const next = clampRiskPercent(parsed, effectiveCapitalCfg.riskPercentPerTrade);
+      setRiskDraft(next.toFixed(1));
+      if (next !== effectiveCapitalCfg.riskPercentPerTrade) {
+        onChangeCapitalConfig({ ...effectiveCapitalCfg, riskPercentPerTrade: next });
+      }
+    },
+    [effectiveCapitalCfg, onChangeCapitalConfig]
+  );
+
+  const stepRisk = useCallback(
+    (delta: number) => {
+      if (!onChangeCapitalConfig) return;
+      const next = clampRiskPercent(
+        effectiveCapitalCfg.riskPercentPerTrade + delta,
+        effectiveCapitalCfg.riskPercentPerTrade
+      );
+      setRiskDraft(next.toFixed(1));
+      onChangeCapitalConfig({ ...effectiveCapitalCfg, riskPercentPerTrade: next });
+    },
+    [effectiveCapitalCfg, onChangeCapitalConfig]
   );
 
   const clampPosition = useCallback((x: number, y: number): HudPosition => {
@@ -278,9 +328,43 @@ export const VelaSnrWinRateHud: React.FC<VelaSnrWinRateHudProps> = ({
   const bucket: VelaWrStatsBucket = statsGroup[setupTab];
   const resolved = bucket.wins + bucket.losses;
   const wrDisplay = bucket.winRatePct !== null ? `${bucket.winRatePct.toFixed(1)}%` : '—';
-  const totalProfitUsd = calcUsdProfitForLot(bucket.netProfitUsdPerLot, effectiveLot);
+  const isDynamicLotMode = effectiveCapitalCfg.lotSizingMode === 'RISK_PERCENT';
+  const simTrades = showProfitUsd
+    ? extractSnrTradeInputs({
+        snapshot,
+        fixedLotSize: effectiveLot,
+        setupTab,
+        replayWrMode: effectiveReplayWrMode,
+      })
+    : [];
+  const simResult = simulateVelaCapital({
+    trades: simTrades,
+    config: effectiveCapitalCfg,
+    referencePipValuePerStdLotUsd: snapshot.pipValuePerStdLotUsd || 10,
+  });
+  const hasSimTrades = simTrades.length > 0;
+  const totalProfitUsd =
+    hasSimTrades && (isDynamicLotMode || simResult.isMarginCalled)
+      ? simResult.netProfitUsd
+      : calcUsdProfitForLot(bucket.netProfitUsdPerLot, effectiveLot);
+  const endingEquityUsd = hasSimTrades
+    ? isDynamicLotMode || simResult.isMarginCalled
+      ? simResult.endingEquityUsd
+      : Number((effectiveCapitalCfg.initialCapitalUsd + totalProfitUsd).toFixed(2))
+    : effectiveCapitalCfg.initialCapitalUsd;
+  const roiPct =
+    effectiveCapitalCfg.initialCapitalUsd > 0
+      ? Number(
+          (
+            ((endingEquityUsd - effectiveCapitalCfg.initialCapitalUsd) /
+              effectiveCapitalCfg.initialCapitalUsd) *
+            100
+          ).toFixed(1)
+        )
+      : 0;
   const profitUsdStr = formatUsdProfit(totalProfitUsd);
-  const pipValAtLot = (snapshot.pipValuePerStdLotUsd || 10) * effectiveLot;
+  const displayLotForPip = isDynamicLotMode ? simResult.nextEstimatedLot : effectiveLot;
+  const pipValAtLot = (snapshot.pipValuePerStdLotUsd || 10) * displayLotForPip;
   const pipValText = pipValAtLot >= 1 ? `$${pipValAtLot.toFixed(2)}` : `$${pipValAtLot.toFixed(3)}`;
 
   // Match SMC tone rule: positive Net R or >=50% WR is positive emerald (not misleading red on 1:3 TP Max!)
@@ -385,78 +469,169 @@ export const VelaSnrWinRateHud: React.FC<VelaSnrWinRateHudProps> = ({
         </div>
 
         {/* Single-line KPI */}
-        <div className="flex items-baseline justify-between gap-2">
-          <div className="flex items-baseline gap-1.5 min-w-0 font-mono-numbers tabular-nums">
-            <span className={`text-[15px] font-bold leading-none ${wrToneClass}`}>
-              {wrDisplay}
-            </span>
-            <span className="text-[9.5px] text-[#526071] dark:text-[#929BA9] truncate">
-              {bucket.wins}W{bucket.breakevens > 0 ? `/${bucket.breakevens}B` : ''}/{bucket.losses}L
-            </span>
+        <div className="space-y-0.5">
+          <div className="flex items-baseline justify-between gap-2">
+            <div className="flex items-baseline gap-1.5 min-w-0 font-mono-numbers tabular-nums">
+              <span className={`text-[15px] font-bold leading-none ${wrToneClass}`}>
+                {wrDisplay}
+              </span>
+              <span className="text-[9.5px] text-[#526071] dark:text-[#929BA9] truncate">
+                {bucket.wins}W{bucket.breakevens > 0 ? `/${bucket.breakevens}B` : ''}/{bucket.losses}L
+              </span>
+            </div>
+            <div className="text-right font-mono-numbers tabular-nums shrink-0">
+              {showProfitUsd ? (
+                <div className={`text-[12px] font-bold leading-none ${profitToneClass}`}>
+                  {profitUsdStr}
+                </div>
+              ) : (
+                <div className={`text-[11px] font-semibold leading-none ${netRToneClass}`}>
+                  {bucket.netR > 0 ? `+${bucket.netR}R` : `${bucket.netR}R`}
+                </div>
+              )}
+            </div>
           </div>
-          <div className="text-right font-mono-numbers tabular-nums shrink-0">
-            {showProfitUsd ? (
-              <div className={`text-[12px] font-bold leading-none ${profitToneClass}`}>
-                {profitUsdStr}
-              </div>
-            ) : (
-              <div className={`text-[11px] font-semibold leading-none ${netRToneClass}`}>
-                {bucket.netR > 0 ? `+${bucket.netR}R` : `${bucket.netR}R`}
-              </div>
-            )}
-          </div>
+          {showProfitUsd && hasSimTrades && (
+            <div className="flex items-center justify-between gap-1.5 text-[9px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+              <span className="truncate">
+                {simResult.isMarginCalled ? (
+                  <span className="font-semibold text-[#E11D48] dark:text-[#E05260]">
+                    MC · Eq $0
+                  </span>
+                ) : (
+                  <>
+                    Eq {formatEquityUsd(endingEquityUsd)}{' '}
+                    <span className={profitToneClass}>
+                      ({roiPct > 0 ? `+${roiPct}%` : `${roiPct}%`})
+                    </span>
+                  </>
+                )}
+              </span>
+              <span className="shrink-0">DD -{simResult.maxDrawdownPct.toFixed(1)}%</span>
+            </div>
+          )}
         </div>
 
-        {/* Ultra-slim lot row + net R */}
+        {/* Ultra-slim lot / risk row + net R */}
         <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
           {showProfitUsd ? (
             <div className="flex items-center gap-0.5">
-              <button
-                type="button"
-                onClick={() => stepLot(effectiveLot > 0.1 ? -0.05 : -0.01)}
-                aria-label={tr('Kurangi lot', 'Decrease lot')}
-                className="inline-flex items-center justify-center h-4.5 w-4.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] cursor-pointer"
-              >
-                −
-              </button>
-              <input
-                type="text"
-                inputMode="decimal"
-                aria-label={tr('Ukuran Lot Custom', 'Custom Lot Size')}
-                value={lotDraft}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (!/^[0-9.,]*$/.test(val)) return;
-                  setLotDraft(val);
-                  const parsed = Number(val.replace(',', '.'));
-                  if (Number.isFinite(parsed) && parsed >= 0.01 && parsed <= 100) {
-                    onChangeLotSize(Math.round(parsed * 100) / 100);
+              {onChangeCapitalConfig && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeCapitalConfig({
+                      ...effectiveCapitalCfg,
+                      lotSizingMode: isDynamicLotMode ? 'FIXED_LOT' : 'RISK_PERCENT',
+                    })
                   }
-                }}
-                onBlur={() => commitLotValue(lotDraft)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    commitLotValue(lotDraft);
-                    (e.target as HTMLInputElement).blur();
-                  }
-                }}
-                className="w-10 h-4.5 px-0.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-center font-semibold text-[#0F172A] dark:text-[#F2F4F7] focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => stepLot(effectiveLot >= 0.1 ? 0.05 : 0.01)}
-                aria-label={tr('Tambah lot', 'Increase lot')}
-                className="inline-flex items-center justify-center h-4.5 w-4.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] cursor-pointer"
-              >
-                +
-              </button>
-              <span className="ml-0.5">L</span>
+                  title={tr(
+                    'Ganti antara Lot Tetap vs Lot Otomatis sesuai Modal',
+                    'Switch between Fixed Lot vs Auto Lot by Capital'
+                  )}
+                  className="h-4.5 px-1 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] text-[8.5px] font-sans font-medium text-[#0F172A] dark:text-[#F2F4F7] cursor-pointer mr-0.5"
+                >
+                  {isDynamicLotMode ? 'Auto' : 'Lot'}
+                </button>
+              )}
+              {isDynamicLotMode ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => stepRisk(-0.5)}
+                    aria-label={tr('Kurangi risiko', 'Decrease risk')}
+                    className="inline-flex items-center justify-center h-4.5 w-4.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] cursor-pointer"
+                  >
+                    −
+                  </button>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label={tr('Risiko % per Trade', 'Risk % per Trade')}
+                    value={riskDraft}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!/^[0-9.,]*$/.test(val)) return;
+                      setRiskDraft(val);
+                      const parsed = Number(val.replace(',', '.'));
+                      if (onChangeCapitalConfig && Number.isFinite(parsed) && parsed >= 0.1 && parsed <= 25) {
+                        onChangeCapitalConfig({
+                          ...effectiveCapitalCfg,
+                          riskPercentPerTrade: Math.round(parsed * 10) / 10,
+                        });
+                      }
+                    }}
+                    onBlur={() => commitRiskValue(riskDraft)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        commitRiskValue(riskDraft);
+                        (e.target as HTMLInputElement).blur();
+                      }
+                    }}
+                    className="w-9 h-4.5 px-0.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-center font-semibold text-[#0F172A] dark:text-[#F2F4F7] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => stepRisk(0.5)}
+                    aria-label={tr('Tambah risiko', 'Increase risk')}
+                    className="inline-flex items-center justify-center h-4.5 w-4.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] cursor-pointer"
+                  >
+                    +
+                  </button>
+                  <span className="ml-0.5">%</span>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => stepLot(effectiveLot > 0.1 ? -0.05 : -0.01)}
+                    aria-label={tr('Kurangi lot', 'Decrease lot')}
+                    className="inline-flex items-center justify-center h-4.5 w-4.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] cursor-pointer"
+                  >
+                    −
+                  </button>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label={tr('Ukuran Lot Custom', 'Custom Lot Size')}
+                    value={lotDraft}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!/^[0-9.,]*$/.test(val)) return;
+                      setLotDraft(val);
+                      const parsed = Number(val.replace(',', '.'));
+                      if (Number.isFinite(parsed) && parsed >= 0.01 && parsed <= 100) {
+                        onChangeLotSize(Math.round(parsed * 100) / 100);
+                      }
+                    }}
+                    onBlur={() => commitLotValue(lotDraft)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        commitLotValue(lotDraft);
+                        (e.target as HTMLInputElement).blur();
+                      }
+                    }}
+                    className="w-10 h-4.5 px-0.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-center font-semibold text-[#0F172A] dark:text-[#F2F4F7] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => stepLot(effectiveLot >= 0.1 ? 0.05 : 0.01)}
+                    aria-label={tr('Tambah lot', 'Increase lot')}
+                    className="inline-flex items-center justify-center h-4.5 w-4.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] cursor-pointer"
+                  >
+                    +
+                  </button>
+                  {!onChangeCapitalConfig && <span className="ml-0.5">L</span>}
+                </>
+              )}
             </div>
           ) : (
             <span>{bucket.netPips > 0 ? `+${bucket.netPips}` : bucket.netPips}p</span>
           )}
           <span className={netRToneClass}>
-            {bucket.netR > 0 ? `+${bucket.netR}R` : `${bucket.netR}R`} · {bucket.netPips > 0 ? `+${bucket.netPips}` : bucket.netPips}p
+            {isDynamicLotMode
+              ? `~${simResult.nextEstimatedLot.toFixed(2)}L · ${bucket.netR > 0 ? `+${bucket.netR}R` : `${bucket.netR}R`}`
+              : `${bucket.netR > 0 ? `+${bucket.netR}R` : `${bucket.netR}R`} · ${bucket.netPips > 0 ? `+${bucket.netPips}` : bucket.netPips}p`}
           </span>
         </div>
 
@@ -675,56 +850,141 @@ export const VelaSnrWinRateHud: React.FC<VelaSnrWinRateHudProps> = ({
         </div>
       </div>
 
-      {/* Inline Custom Lot Control (Monochrome Ledger Strip) */}
+      {/* Inline Custom Lot / Risk % Control (Monochrome Ledger Strip) */}
+      {showProfitUsd && hasSimTrades && (
+        <div className="flex items-center justify-between text-[10px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+          <span>
+            {tr('Modal', 'Cap')} {formatEquityUsd(effectiveCapitalCfg.initialCapitalUsd)}
+          </span>
+          <span>
+            {simResult.isMarginCalled ? (
+              <span className="font-semibold text-[#E11D48] dark:text-[#E05260]">MC · Eq $0</span>
+            ) : (
+              <>
+                Eq {formatEquityUsd(endingEquityUsd)}{' '}
+                <span className={profitToneClass}>
+                  ({roiPct > 0 ? `+${roiPct}%` : `${roiPct}%`})
+                </span>
+                {' · '}DD -{simResult.maxDrawdownPct.toFixed(1)}%
+              </>
+            )}
+          </span>
+        </div>
+      )}
+
       {showProfitUsd && (
         <div
           onPointerDown={(e) => e.stopPropagation()}
           className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-[#FAFAFA] dark:bg-[#0B0D11] border border-[#E4E4E7] dark:border-[#20252D] text-[10px]"
         >
           <div className="flex items-center gap-1">
-            <span className="text-[#526071] dark:text-[#929BA9] font-medium">Lot</span>
-            <button
-              type="button"
-              onClick={() => stepLot(effectiveLot > 0.1 ? -0.05 : -0.01)}
-              aria-label={tr('Kurangi lot', 'Decrease lot')}
-              className="inline-flex items-center justify-center h-5 w-5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
-            >
-              −
-            </button>
-            <input
-              type="text"
-              inputMode="decimal"
-              aria-label={tr('Ukuran Lot Custom', 'Custom Lot Size')}
-              value={lotDraft}
-              onChange={(e) => {
-                const val = e.target.value;
-                if (!/^[0-9.,]*$/.test(val)) return;
-                setLotDraft(val);
-                const parsed = Number(val.replace(',', '.'));
-                if (Number.isFinite(parsed) && parsed >= 0.01 && parsed <= 100) {
-                  onChangeLotSize(Math.round(parsed * 100) / 100);
+            {onChangeCapitalConfig ? (
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeCapitalConfig({
+                    ...effectiveCapitalCfg,
+                    lotSizingMode: isDynamicLotMode ? 'FIXED_LOT' : 'RISK_PERCENT',
+                  })
                 }
-              }}
-              onBlur={() => commitLotValue(lotDraft)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  commitLotValue(lotDraft);
-                  (e.target as HTMLInputElement).blur();
-                }
-              }}
-              className="w-12 h-5 px-1 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-center font-mono-numbers tabular-nums font-semibold text-[#0F172A] dark:text-[#F2F4F7] focus:outline-none focus:border-[#0F172A] dark:focus:border-[#F2F4F7]"
-            />
-            <button
-              type="button"
-              onClick={() => stepLot(effectiveLot >= 0.1 ? 0.05 : 0.01)}
-              aria-label={tr('Tambah lot', 'Increase lot')}
-              className="inline-flex items-center justify-center h-5 w-5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
-            >
-              +
-            </button>
+                className="px-1 h-5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-[9px] font-medium text-[#0F172A] dark:text-[#F2F4F7] cursor-pointer"
+              >
+                {isDynamicLotMode ? 'Auto%' : 'Lot'}
+              </button>
+            ) : (
+              <span className="text-[#526071] dark:text-[#929BA9] font-medium">Lot</span>
+            )}
+            {isDynamicLotMode ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => stepRisk(-0.5)}
+                  aria-label={tr('Kurangi risiko', 'Decrease risk')}
+                  className="inline-flex items-center justify-center h-5 w-5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
+                >
+                  −
+                </button>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  aria-label={tr('Risiko % per Trade', 'Risk % per Trade')}
+                  value={riskDraft}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (!/^[0-9.,]*$/.test(val)) return;
+                    setRiskDraft(val);
+                    const parsed = Number(val.replace(',', '.'));
+                    if (onChangeCapitalConfig && Number.isFinite(parsed) && parsed >= 0.1 && parsed <= 25) {
+                      onChangeCapitalConfig({
+                        ...effectiveCapitalCfg,
+                        riskPercentPerTrade: Math.round(parsed * 10) / 10,
+                      });
+                    }
+                  }}
+                  onBlur={() => commitRiskValue(riskDraft)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      commitRiskValue(riskDraft);
+                      (e.target as HTMLInputElement).blur();
+                    }
+                  }}
+                  className="w-10 h-5 px-1 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-center font-mono-numbers tabular-nums font-semibold text-[#0F172A] dark:text-[#F2F4F7] focus:outline-none focus:border-[#0F172A] dark:focus:border-[#F2F4F7]"
+                />
+                <button
+                  type="button"
+                  onClick={() => stepRisk(0.5)}
+                  aria-label={tr('Tambah risiko', 'Increase risk')}
+                  className="inline-flex items-center justify-center h-5 w-5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
+                >
+                  +
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => stepLot(effectiveLot > 0.1 ? -0.05 : -0.01)}
+                  aria-label={tr('Kurangi lot', 'Decrease lot')}
+                  className="inline-flex items-center justify-center h-5 w-5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
+                >
+                  −
+                </button>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  aria-label={tr('Ukuran Lot Custom', 'Custom Lot Size')}
+                  value={lotDraft}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (!/^[0-9.,]*$/.test(val)) return;
+                    setLotDraft(val);
+                    const parsed = Number(val.replace(',', '.'));
+                    if (Number.isFinite(parsed) && parsed >= 0.01 && parsed <= 100) {
+                      onChangeLotSize(Math.round(parsed * 100) / 100);
+                    }
+                  }}
+                  onBlur={() => commitLotValue(lotDraft)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      commitLotValue(lotDraft);
+                      (e.target as HTMLInputElement).blur();
+                    }
+                  }}
+                  className="w-12 h-5 px-1 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-center font-mono-numbers tabular-nums font-semibold text-[#0F172A] dark:text-[#F2F4F7] focus:outline-none focus:border-[#0F172A] dark:focus:border-[#F2F4F7]"
+                />
+                <button
+                  type="button"
+                  onClick={() => stepLot(effectiveLot >= 0.1 ? 0.05 : 0.01)}
+                  aria-label={tr('Tambah lot', 'Increase lot')}
+                  className="inline-flex items-center justify-center h-5 w-5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
+                >
+                  +
+                </button>
+              </>
+            )}
           </div>
           <span className="font-mono-numbers tabular-nums text-[#64748B] dark:text-[#929BA9] whitespace-nowrap">
-            {pipValText}/pip
+            {isDynamicLotMode ? `~${simResult.nextEstimatedLot.toFixed(2)}L` : `${pipValText}/pip`}
           </span>
         </div>
       )}

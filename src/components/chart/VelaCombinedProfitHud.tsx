@@ -14,11 +14,22 @@ import {
   clampLotSize,
   formatUsdProfit,
   normalizeVelaTickerKey,
+  type VelaReplayWrMode,
   type VelaSmcSnrSnapshot,
   type VelaWrSourceMode,
   type VelaWrStatsBucket,
 } from '../../utils/velaSmcSnrIndicator';
 import type { VelaSnrSndSnapshot } from '../../utils/velaSnrSndIndicator';
+import {
+  clampInitialCapitalUsd,
+  clampRiskPercent,
+  DEFAULT_VELA_CAPITAL_CONFIG,
+  extractSmcTradeInputs,
+  extractSnrTradeInputs,
+  formatEquityUsd,
+  simulateVelaCapital,
+  type VelaCapitalConfig,
+} from '../../utils/velaCapitalSimulation';
 
 export const VELA_COMBINED_HUD_ENABLED_STORAGE_KEY = 'tradevault_vela_combined_hud_enabled_v1';
 const COMBINED_HUD_POS_STORAGE_KEY = 'tradevault_vela_combined_hud_pos_v1';
@@ -106,12 +117,16 @@ export interface VelaCombinedProfitHudProps {
   smcEnabled: boolean;
   smcSnapshot: VelaSmcSnrSnapshot | null;
   smcWrSourceMode: VelaWrSourceMode;
+  smcReplayWrMode?: VelaReplayWrMode;
   smcTargetLabel: string;
   smcLotSize: number;
   snrEnabled: boolean;
   snrSnapshot: VelaSnrSndSnapshot | null;
+  snrReplayWrMode?: VelaReplayWrMode;
   snrTargetLabel: string;
   snrLotSize: number;
+  capitalConfig?: VelaCapitalConfig;
+  onChangeCapitalConfig?: (next: VelaCapitalConfig) => void;
   isEn: boolean;
   viewMode?: 'floating' | 'pill' | 'detail';
   isExpanded?: boolean;
@@ -190,12 +205,16 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
   smcEnabled,
   smcSnapshot,
   smcWrSourceMode,
+  smcReplayWrMode,
   smcTargetLabel,
   smcLotSize,
   snrEnabled,
   snrSnapshot,
+  snrReplayWrMode,
   snrTargetLabel,
   snrLotSize,
+  capitalConfig,
+  onChangeCapitalConfig,
   isEn,
   viewMode = 'floating',
   isExpanded = false,
@@ -205,10 +224,85 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
   const [pos, setPos] = useState<HudPosition | null>(() => loadSavedPos());
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
+  const effectiveCapitalCfg = capitalConfig ?? DEFAULT_VELA_CAPITAL_CONFIG;
+  const [capitalDraft, setCapitalDraft] = useState<string>(() =>
+    String(Math.round(effectiveCapitalCfg.initialCapitalUsd))
+  );
+  const [riskDraft, setRiskDraft] = useState<string>(() =>
+    effectiveCapitalCfg.riskPercentPerTrade.toFixed(1)
+  );
+
+  useEffect(() => {
+    const parsed = Number(capitalDraft.replace(/[,$\s]/g, ''));
+    if (!Number.isFinite(parsed) || Math.abs(parsed - effectiveCapitalCfg.initialCapitalUsd) >= 0.5) {
+      setCapitalDraft(String(effectiveCapitalCfg.initialCapitalUsd));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveCapitalCfg.initialCapitalUsd]);
+
+  useEffect(() => {
+    const parsed = Number(riskDraft.replace(',', '.'));
+    if (!Number.isFinite(parsed) || Math.abs(parsed - effectiveCapitalCfg.riskPercentPerTrade) >= 0.05) {
+      setRiskDraft(effectiveCapitalCfg.riskPercentPerTrade.toFixed(1));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveCapitalCfg.riskPercentPerTrade]);
+
   const cardRef = useRef<HTMLDivElement | null>(null);
   const posRef = useRef<HudPosition | null>(pos);
   posRef.current = pos;
   const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  const stepCapital = useCallback(
+    (dir: 1 | -1) => {
+      if (!onChangeCapitalConfig) return;
+      const cur = effectiveCapitalCfg.initialCapitalUsd;
+      const step = cur < 500 ? 50 : cur < 2000 ? 100 : cur < 10000 ? 500 : 1000;
+      const next = clampInitialCapitalUsd(cur + dir * step, cur);
+      setCapitalDraft(String(next));
+      onChangeCapitalConfig({ ...effectiveCapitalCfg, initialCapitalUsd: next });
+    },
+    [effectiveCapitalCfg, onChangeCapitalConfig]
+  );
+
+  const commitCapitalDraft = useCallback(
+    (rawVal: string) => {
+      if (!onChangeCapitalConfig) return;
+      const parsed = Number(rawVal.replace(/[,$\s]/g, ''));
+      const next = clampInitialCapitalUsd(parsed, effectiveCapitalCfg.initialCapitalUsd);
+      setCapitalDraft(String(next));
+      if (next !== effectiveCapitalCfg.initialCapitalUsd) {
+        onChangeCapitalConfig({ ...effectiveCapitalCfg, initialCapitalUsd: next });
+      }
+    },
+    [effectiveCapitalCfg, onChangeCapitalConfig]
+  );
+
+  const stepRisk = useCallback(
+    (delta: number) => {
+      if (!onChangeCapitalConfig) return;
+      const next = clampRiskPercent(
+        effectiveCapitalCfg.riskPercentPerTrade + delta,
+        effectiveCapitalCfg.riskPercentPerTrade
+      );
+      setRiskDraft(next.toFixed(1));
+      onChangeCapitalConfig({ ...effectiveCapitalCfg, riskPercentPerTrade: next });
+    },
+    [effectiveCapitalCfg, onChangeCapitalConfig]
+  );
+
+  const commitRiskDraft = useCallback(
+    (rawVal: string) => {
+      if (!onChangeCapitalConfig) return;
+      const parsed = Number(rawVal.replace(',', '.'));
+      const next = clampRiskPercent(parsed, effectiveCapitalCfg.riskPercentPerTrade);
+      setRiskDraft(next.toFixed(1));
+      if (next !== effectiveCapitalCfg.riskPercentPerTrade) {
+        onChangeCapitalConfig({ ...effectiveCapitalCfg, riskPercentPerTrade: next });
+      }
+    },
+    [effectiveCapitalCfg, onChangeCapitalConfig]
+  );
 
   const tr = (idText: string, enText: string) => (isEn ? enText : idText);
 
@@ -372,8 +466,73 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
   const smcRow = summarizeBucket(smcEnabled, smcBucket, smcLotSize, smcTargetLabel);
   const snrRow = summarizeBucket(snrEnabled, snrBucket, snrLotSize, snrTargetLabel);
 
+  const isSmcChartMode = Boolean(
+    validSmcSnap && (validSmcSnap.isReplay || smcWrSourceMode !== 'LIVE_APP')
+  );
+  const smcSimTrades =
+    validSmcSnap && isSmcChartMode
+      ? extractSmcTradeInputs({
+          snapshot: validSmcSnap,
+          fixedLotSize: smcLotSize,
+          replayWrMode: smcReplayWrMode ?? validSmcSnap.replayWrMode,
+        })
+      : [];
+  const snrSimTrades = validSnrSnap
+    ? extractSnrTradeInputs({
+        snapshot: validSnrSnap,
+        fixedLotSize: snrLotSize,
+        replayWrMode: snrReplayWrMode ?? validSnrSnap.replayWrMode,
+      })
+    : [];
+
+  const simTrades = [...smcSimTrades, ...snrSimTrades];
+  const canUseChronoSim =
+    simTrades.length > 0 && (!validSmcSnap || isSmcChartMode || Boolean(validSnrSnap));
+  const refPipVal =
+    validSmcSnap?.pipValuePerStdLotUsd ?? validSnrSnap?.pipValuePerStdLotUsd ?? 10;
+  const simResult = simulateVelaCapital({
+    trades: simTrades,
+    config: effectiveCapitalCfg,
+    referencePipValuePerStdLotUsd: refPipVal,
+  });
+
+  const isDynamicLotMode = effectiveCapitalCfg.lotSizingMode === 'RISK_PERCENT';
+  const smcDisplayUsd =
+    canUseChronoSim && (isDynamicLotMode || simResult.isMarginCalled) && isSmcChartMode
+      ? simResult.bySource.SMC.netProfitUsd
+      : smcRow.hasData
+        ? smcRow.usd
+        : 0;
+  const snrDisplayUsd =
+    canUseChronoSim && (isDynamicLotMode || simResult.isMarginCalled) && validSnrSnap
+      ? simResult.bySource.SNR.netProfitUsd
+      : snrRow.hasData
+        ? snrRow.usd
+        : 0;
+
   const hasAnyData = smcRow.hasData || snrRow.hasData;
-  const totalUsd = Number(((smcRow.hasData ? smcRow.usd : 0) + (snrRow.hasData ? snrRow.usd : 0)).toFixed(2));
+  const totalUsd =
+    canUseChronoSim && (isDynamicLotMode || simResult.isMarginCalled)
+      ? simResult.netProfitUsd
+      : Number(
+          ((smcRow.hasData ? smcDisplayUsd : 0) + (snrRow.hasData ? snrDisplayUsd : 0)).toFixed(2)
+        );
+  const endingEquityUsd = canUseChronoSim
+    ? isDynamicLotMode || simResult.isMarginCalled
+      ? simResult.endingEquityUsd
+      : Number((effectiveCapitalCfg.initialCapitalUsd + totalUsd).toFixed(2))
+    : effectiveCapitalCfg.initialCapitalUsd;
+  const roiPct =
+    effectiveCapitalCfg.initialCapitalUsd > 0
+      ? Number(
+          (
+            ((endingEquityUsd - effectiveCapitalCfg.initialCapitalUsd) /
+              effectiveCapitalCfg.initialCapitalUsd) *
+            100
+          ).toFixed(1)
+        )
+      : 0;
+
   const totalR = Number(((smcRow.hasData ? smcRow.netR : 0) + (snrRow.hasData ? snrRow.netR : 0)).toFixed(2));
   const totalPips = Math.round((smcRow.hasData ? smcRow.netPips : 0) + (snrRow.hasData ? snrRow.netPips : 0));
   const totalWins = (smcRow.hasData ? smcRow.wins : 0) + (snrRow.hasData ? snrRow.wins : 0);
@@ -416,15 +575,22 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
     );
   }
 
-  // Docked ultra-minimal read-only breakdown card
+  // Docked ultra-minimal read-only breakdown + Capital/Lot simulation card
   if (viewMode === 'detail') {
-    const renderCompactRow = (label: string, row: MethodRowSummary) => (
+    const renderCompactRow = (
+      label: string,
+      row: MethodRowSummary,
+      displayUsd: number,
+      lotUsed: number | null
+    ) => (
       <div className="flex items-center justify-between gap-2 py-1">
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="font-semibold text-[10.5px]">{label}</span>
           <span className="text-[9.5px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] truncate">
             {row.hasData
-              ? `${row.wrPct !== null ? `${Math.round(row.wrPct)}%` : '—'} · ${row.targetLabel}`
+              ? `${row.wrPct !== null ? `${Math.round(row.wrPct)}%` : '—'} · ${
+                  isDynamicLotMode && lotUsed !== null ? `${lotUsed.toFixed(2)}L` : row.targetLabel
+                }`
               : row.active
                 ? tr('Muat...', '...')
                 : tr('Off', 'Off')}
@@ -432,10 +598,10 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
         </div>
         <span
           className={`font-mono-numbers tabular-nums text-[10.5px] font-semibold shrink-0 ${
-            row.hasData ? toneForNumber(row.usd) : 'text-[#94A3B8]'
+            row.hasData ? toneForNumber(displayUsd) : 'text-[#94A3B8]'
           }`}
         >
-          {row.hasData ? formatUsdProfit(row.usd) : '—'}
+          {row.hasData ? formatUsdProfit(displayUsd) : '—'}
         </span>
       </div>
     );
@@ -443,7 +609,7 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
     return (
       <div
         data-testid="vela-combined-profit-hud"
-        className="w-[228px] rounded-lg bg-white/96 dark:bg-[#0C0F14]/96 backdrop-blur-md border border-[#E4E4E7] dark:border-[#20252D] shadow-lg text-[#0F172A] dark:text-[#F2F4F7] p-2 space-y-1.5 text-[10.5px] select-none"
+        className="w-[238px] rounded-lg bg-white/96 dark:bg-[#0C0F14]/96 backdrop-blur-md border border-[#E4E4E7] dark:border-[#20252D] shadow-lg text-[#0F172A] dark:text-[#F2F4F7] p-2 space-y-1.5 text-[10.5px] select-none"
       >
         {/* Slim header */}
         <div className="flex items-center justify-between gap-1">
@@ -464,30 +630,205 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
           </button>
         </div>
 
-        {/* Single-line KPI */}
-        <div className="flex items-baseline justify-between gap-2 font-mono-numbers tabular-nums">
-          <span
-            className={`text-[15px] font-bold leading-none ${
-              hasAnyData ? toneForNumber(totalUsd) : 'text-[#526071] dark:text-[#929BA9]'
-            }`}
-          >
-            {hasAnyData ? formatUsdProfit(totalUsd) : '—'}
-          </span>
-          {hasAnyData && (
-            <span className="text-[9.5px] text-[#526071] dark:text-[#929BA9]">
-              WR {combinedWr !== null ? `${combinedWr.toFixed(0)}%` : '—'} ·{' '}
-              <span className={toneForNumber(totalR)}>
-                {totalR > 0 ? `+${totalR}R` : `${totalR}R`}
-              </span>
+        {/* Single-line KPI + Equity / ROI / MaxDD */}
+        <div className="space-y-0.5">
+          <div className="flex items-baseline justify-between gap-2 font-mono-numbers tabular-nums">
+            <span
+              className={`text-[15px] font-bold leading-none ${
+                hasAnyData ? toneForNumber(totalUsd) : 'text-[#526071] dark:text-[#929BA9]'
+              }`}
+            >
+              {hasAnyData ? formatUsdProfit(totalUsd) : '—'}
             </span>
+            {hasAnyData && (
+              <span className="text-[9.5px] text-[#526071] dark:text-[#929BA9]">
+                WR {combinedWr !== null ? `${combinedWr.toFixed(0)}%` : '—'} ·{' '}
+                <span className={toneForNumber(totalR)}>
+                  {totalR > 0 ? `+${totalR}R` : `${totalR}R`}
+                </span>
+              </span>
+            )}
+          </div>
+          {canUseChronoSim && (
+            <div className="flex items-center justify-between gap-1.5 text-[9.5px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+              <span className="truncate">
+                {simResult.isMarginCalled ? (
+                  <span className="font-semibold text-[#E11D48] dark:text-[#E05260]">
+                    MC · Eq $0
+                  </span>
+                ) : (
+                  <>
+                    Eq {formatEquityUsd(endingEquityUsd)}{' '}
+                    <span className={toneForNumber(roiPct)}>
+                      ({roiPct > 0 ? `+${roiPct}%` : `${roiPct}%`})
+                    </span>
+                  </>
+                )}
+              </span>
+              <span className="shrink-0">DD -{simResult.maxDrawdownPct.toFixed(1)}%</span>
+            </div>
           )}
         </div>
 
         {/* Compact 2-row breakdown */}
         <div className="divide-y divide-[#E4E4E7]/80 dark:divide-[#20252D]/80 border-t border-[#E4E4E7]/80 dark:border-[#20252D]/80">
-          {renderCompactRow('SMC', smcRow)}
-          {renderCompactRow('SNR', snrRow)}
+          {renderCompactRow('SMC', smcRow, smcDisplayUsd, simResult.bySource.SMC.lastLotUsed)}
+          {renderCompactRow('SNR', snrRow, snrDisplayUsd, simResult.bySource.SNR.lastLotUsed)}
         </div>
+
+        {/* Initial Capital & Dynamic Lot Sizing Controls */}
+        {onChangeCapitalConfig && (
+          <div className="pt-1.5 border-t border-[#E4E4E7]/80 dark:border-[#20252D]/80 space-y-1.5 text-[9.5px] font-mono-numbers tabular-nums">
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="font-sans text-[#526071] dark:text-[#929BA9] font-medium">
+                {tr('Modal', 'Capital')}
+              </span>
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => stepCapital(-1)}
+                  aria-label={tr('Kurangi modal', 'Decrease capital')}
+                  className="inline-flex items-center justify-center h-4.5 w-4.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
+                >
+                  −
+                </button>
+                <div className="relative flex items-center">
+                  <span className="pointer-events-none absolute left-1 text-[#64748B]">$</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    data-testid="vela-capital-input"
+                    aria-label={tr('Modal Awal USD', 'Initial Capital USD')}
+                    value={capitalDraft}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!/^[0-9.]*$/.test(val)) return;
+                      setCapitalDraft(val);
+                      const parsed = Number(val);
+                      if (Number.isFinite(parsed) && parsed >= 10 && parsed <= 10_000_000) {
+                        onChangeCapitalConfig({
+                          ...effectiveCapitalCfg,
+                          initialCapitalUsd: Math.round(parsed * 100) / 100,
+                        });
+                      }
+                    }}
+                    onBlur={() => commitCapitalDraft(capitalDraft)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        commitCapitalDraft(capitalDraft);
+                        (e.target as HTMLInputElement).blur();
+                      }
+                    }}
+                    className="w-16 h-4.5 pl-3 pr-1 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-right font-semibold text-[#0F172A] dark:text-[#F2F4F7] focus:outline-none focus:border-[#0F172A] dark:focus:border-[#F2F4F7]"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => stepCapital(1)}
+                  aria-label={tr('Tambah modal', 'Increase capital')}
+                  className="inline-flex items-center justify-center h-4.5 w-4.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 p-0.5 rounded-md bg-[#F4F4F5] dark:bg-[#050607] border border-[#E4E4E7] dark:border-[#20252D] font-sans text-[9px]">
+              <button
+                type="button"
+                data-testid="vela-sizing-fixed"
+                onClick={() =>
+                  onChangeCapitalConfig({ ...effectiveCapitalCfg, lotSizingMode: 'FIXED_LOT' })
+                }
+                className={`h-5 rounded font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                  !isDynamicLotMode
+                    ? 'bg-white dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7] shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                }`}
+              >
+                {tr('Lot Tetap', 'Fixed Lot')}
+              </button>
+              <button
+                type="button"
+                data-testid="vela-sizing-risk"
+                onClick={() =>
+                  onChangeCapitalConfig({ ...effectiveCapitalCfg, lotSizingMode: 'RISK_PERCENT' })
+                }
+                className={`h-5 rounded font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                  isDynamicLotMode
+                    ? 'bg-white dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7] shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                }`}
+              >
+                {tr('Sesuai Modal', 'Auto Risk %')}
+              </button>
+            </div>
+
+            {isDynamicLotMode && (
+              <div className="flex items-center justify-between gap-1.5 text-[#526071] dark:text-[#929BA9]">
+                <div className="flex items-center gap-0.5">
+                  <span className="font-sans mr-0.5">Risk</span>
+                  <button
+                    type="button"
+                    onClick={() => stepRisk(-0.5)}
+                    aria-label={tr('Kurangi risiko', 'Decrease risk')}
+                    className="inline-flex items-center justify-center h-4.5 w-4.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] cursor-pointer"
+                  >
+                    −
+                  </button>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    data-testid="vela-risk-pct-input"
+                    aria-label={tr('Persentase Risiko per Trade', 'Risk % per Trade')}
+                    value={riskDraft}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!/^[0-9.,]*$/.test(val)) return;
+                      setRiskDraft(val);
+                      const parsed = Number(val.replace(',', '.'));
+                      if (Number.isFinite(parsed) && parsed >= 0.1 && parsed <= 25) {
+                        onChangeCapitalConfig({
+                          ...effectiveCapitalCfg,
+                          riskPercentPerTrade: Math.round(parsed * 10) / 10,
+                        });
+                      }
+                    }}
+                    onBlur={() => commitRiskDraft(riskDraft)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        commitRiskDraft(riskDraft);
+                        (e.target as HTMLInputElement).blur();
+                      }
+                    }}
+                    className="w-9 h-4.5 px-0.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-center font-semibold text-[#0F172A] dark:text-[#F2F4F7] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => stepRisk(0.5)}
+                    aria-label={tr('Tambah risiko', 'Increase risk')}
+                    className="inline-flex items-center justify-center h-4.5 w-4.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] cursor-pointer"
+                  >
+                    +
+                  </button>
+                  <span>%</span>
+                </div>
+                <span className="truncate text-[#0F172A] dark:text-[#F2F4F7] font-medium">
+                  ~{simResult.nextEstimatedLot.toFixed(2)}L
+                </span>
+              </div>
+            )}
+
+            {canUseChronoSim && simResult.isMarginCalled && (
+              <div className="font-sans text-[9px] text-[#E11D48] dark:text-[#E05260] leading-tight">
+                {tr(
+                  `MC: modal minimal aman ~$${simResult.minSafeCapitalUsd.toLocaleString('en-US')}`,
+                  `MC: min safe capital ~$${simResult.minSafeCapitalUsd.toLocaleString('en-US')}`
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   }
@@ -658,16 +999,18 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
 
       {/* Read-only Per-Indicator Breakdown (Settings stay in each indicator) */}
       <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D] rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0D11]">
-        {renderMethodRow('SMC', smcRow)}
-        {renderMethodRow('SNR', snrRow)}
+        {renderMethodRow('SMC', { ...smcRow, usd: smcDisplayUsd })}
+        {renderMethodRow('SNR', { ...snrRow, usd: snrDisplayUsd })}
       </div>
 
       {/* Quiet Footer Note */}
       <div className="text-[9.5px] text-[#64748B] dark:text-[#929BA9] leading-snug">
-        {tr(
-          'Hanya ringkasan profit. Atur target, lot & filter di masing-masing indikator.',
-          'Read-only profit summary. Adjust target, lot & filters in each indicator.'
-        )}
+        {canUseChronoSim
+          ? `Eq ${formatEquityUsd(endingEquityUsd)} (${roiPct > 0 ? `+${roiPct}%` : `${roiPct}%`}) · DD -${simResult.maxDrawdownPct.toFixed(1)}%`
+          : tr(
+              'Hanya ringkasan profit. Atur target, lot & filter di masing-masing indikator.',
+              'Read-only profit summary. Adjust target, lot & filters in each indicator.'
+            )}
       </div>
     </div>
   );
