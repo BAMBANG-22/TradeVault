@@ -1283,6 +1283,16 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           );
           const from = cursorTime - halfSpanBars * tfMs;
           const to = cursorTime + halfSpanBars * tfMs;
+          const curRange = cell.chart.getVisibleRange();
+          if (
+            curRange &&
+            Number.isFinite(curRange.from) &&
+            Number.isFinite(curRange.to) &&
+            Math.abs(curRange.from - from) < 1 &&
+            Math.abs(curRange.to - to) < 1
+          ) {
+            continue;
+          }
           cell.chart.setVisibleRange({ from, to });
         } catch {
           // ignore mid-transition viewport calls
@@ -3064,7 +3074,11 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     defaultTargetLabel={snrTargetLabel}
                     lotSize={snrSndSettings.lotSize}
                     showProfitUsd={snrSndSettings.showProfitUsd}
+                    replayWrMode={snrSndSettings.replayWrMode}
                     isEn={isEn}
+                    onChangeReplayWrMode={(mode) =>
+                      handleSnrSndSettingsChange({ ...snrSndSettings, replayWrMode: mode })
+                    }
                     onChangeLotSize={(lot) =>
                       handleSnrSndSettingsChange({ ...snrSndSettings, lotSize: lot })
                     }
@@ -3160,7 +3174,11 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   defaultTargetLabel={snrTargetLabel}
                   lotSize={snrSndSettings.lotSize}
                   showProfitUsd={snrSndSettings.showProfitUsd}
+                  replayWrMode={snrSndSettings.replayWrMode}
                   isEn={isEn}
+                  onChangeReplayWrMode={(mode) =>
+                    handleSnrSndSettingsChange({ ...snrSndSettings, replayWrMode: mode })
+                  }
                   onChangeLotSize={(lot) =>
                     handleSnrSndSettingsChange({ ...snrSndSettings, lotSize: lot })
                   }

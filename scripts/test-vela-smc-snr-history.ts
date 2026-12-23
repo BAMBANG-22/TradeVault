@@ -214,7 +214,7 @@ assert(
     `status=${resSameBar.status}, r=${resSameBar.rMultiple}`
   );
 
-  // 3D: Auto-Breakeven (+1R -> BE) converts post-TP1 reversal from LOSS (-1R) into BREAKEVEN (0R)
+  // 3D: Auto-Breakeven (+1.5R -> BE) converts post-+1.5R reversal from LOSS (-1R) into BREAKEVEN (0R)
   const candBe = {
     ...candWin,
     id: 'sig_be',
@@ -227,8 +227,8 @@ assert(
   const barsHit1RThenReverse = [
     mkBar(0, 2603, 2604, 2602, 2603),
     mkBar(1, 2603, 2603.5, 2599.5, 2601.5), // fills entry 2600
-    mkBar(2, 2601.5, 2606.0, 2601.0, 2604.5), // hits +1R (2605), arms Auto-BE
-    mkBar(3, 2604.5, 2604.8, 2593.0, 2594.0), // reverses through entry & original SL
+    mkBar(2, 2601.5, 2608.0, 2601.0, 2606.5), // hits +1.5R (2607.5), arms Auto-BE
+    mkBar(3, 2606.5, 2606.8, 2593.0, 2594.0), // reverses through entry & original SL
   ];
   const resWithBe = evaluateSignalLifecycleOnBars(candBe, barsHit1RThenReverse, 'TP2', 'XAUUSD', 40, false, true);
   const resNoBe = evaluateSignalLifecycleOnBars(candBe, barsHit1RThenReverse, 'TP2', 'XAUUSD', 40, false, false);
@@ -238,7 +238,7 @@ assert(
       resWithBe.pips === 0 &&
       resNoBe.status === 'LOSS' &&
       resNoBe.rMultiple === -1,
-    'Auto-Breakeven (+1R -> BE) protects +1R reversal as BREAKEVEN (0R) vs LOSS (-1R) when disabled',
+    'Auto-Breakeven (+1.5R -> BE) protects +1.5R reversal as BREAKEVEN (0R) vs LOSS (-1R) when disabled',
     `withBE=${resWithBe.status}(${resWithBe.rMultiple}R), noBE=${resNoBe.status}(${resNoBe.rMultiple}R)`
   );
 }

@@ -74,7 +74,7 @@ function runTest(name: string, fn: () => void): void {
   console.log(`PASS: ${name}`);
 }
 
-const allBars = makeRealisticBars(5600, 1337);
+const allBars = makeRealisticBars(6500, 1337);
 const anchorIdx = 4600;
 const anchorTimeMs = allBars[anchorIdx].time;
 
@@ -374,6 +374,139 @@ runTest('6. Replay handles PENDING/RUNNING/EXPIRED/INVALIDATED tail transitions 
       }
     }
   }
+});
+
+runTest('7. Replay crossing 5000->6200 bars keeps window anchored, preserves earlier profits/signals, and runs <5ms/step', () => {
+  const anchorAt = allBars[4850].time;
+  const cumSettings: VelaSmcSnrSettings = {
+    ...DEFAULT_VELA_SMC_SNR_SETTINGS,
+    replayWrMode: 'CUMULATIVE',
+  };
+  const sessionSettings: VelaSmcSnrSettings = {
+    ...DEFAULT_VELA_SMC_SNR_SETTINGS,
+    replayWrMode: 'SESSION_RESET',
+  };
+
+  let cumCache: VelaWalkForwardCache | null = null;
+  let initialStartTimeMs: number | null = null;
+  let earlySignalsSnapshot: Array<{ id: string; createdTimeMs: number }> = [];
+  const denseTimesMs: number[] = [];
+
+  // Advance from 4900 -> 5999 in steps of 13, then 6000 -> 6200 bar-by-bar
+  const lengths: number[] = [];
+  for (let len = 4900; len < 6000; len += 13) lengths.push(len);
+  for (let len = 6000; len <= 6200; len += 1) lengths.push(len);
+
+  for (const len of lengths) {
+    const slice = allBars.slice(0, len);
+    const t0 = performance.now();
+    const inc = evaluateVelaSmcSnrWalkForward({
+      bars: slice,
+      ticker: 'XAUUSD',
+      timeframe: '5',
+      isReplay: true,
+      replayAnchorTimeMs: anchorAt,
+      settings: cumSettings,
+      dismissedIds: new Set(),
+      cache: cumCache,
+    });
+    const dt = performance.now() - t0;
+    if (len > 6000) denseTimesMs.push(dt);
+    cumCache = inc.nextCache ?? null;
+
+    if (initialStartTimeMs === null) {
+      initialStartTimeMs = inc.evaluatedStartTimeMs;
+    } else {
+      assert.equal(
+        inc.evaluatedStartTimeMs,
+        initialStartTimeMs,
+        `evaluatedStartTimeMs shifted past 5000 bars at len=${len}`
+      );
+    }
+
+    if (len === 4980 || (earlySignalsSnapshot.length === 0 && len >= 4980)) {
+      earlySignalsSnapshot = inc.snapshot.signals.map((s) => ({
+        id: s.id,
+        createdTimeMs: s.createdTimeMs,
+      }));
+    }
+
+    if (len === 5050 || len === 5500 || len === 6200) {
+      const full = evaluateVelaSmcSnrWalkForward({
+        bars: slice,
+        ticker: 'XAUUSD',
+        timeframe: '5',
+        isReplay: true,
+        replayAnchorTimeMs: anchorAt,
+        settings: cumSettings,
+        dismissedIds: new Set(),
+      });
+      assertEvaluationsIdentical(inc, full, `>5000 replay CUMULATIVE len=${len}`);
+    }
+  }
+
+  // Verify earlier historical signals from before bar 5000 are preserved (not wiped) at len=6200
+  const finalCum = evaluateVelaSmcSnrWalkForward({
+    bars: allBars.slice(0, 6200),
+    ticker: 'XAUUSD',
+    timeframe: '5',
+    isReplay: true,
+    replayAnchorTimeMs: anchorAt,
+    settings: cumSettings,
+    dismissedIds: new Set(),
+    cache: cumCache,
+  });
+  assert.ok(earlySignalsSnapshot.length > 0, 'Expected early signals prior to bar 5000');
+  const finalIds = new Set(finalCum.snapshot.signals.map((s) => s.id));
+  for (const early of earlySignalsSnapshot.slice(0, 10)) {
+    assert.ok(finalIds.has(early.id), `Early SMC signal ${early.id} lost after crossing 5000 bars`);
+  }
+
+  // Verify SESSION_RESET across 4900 -> 6200 matches full scan and never drops post-anchor signals
+  let sessCache: VelaWalkForwardCache | null = null;
+  let earlySessionSignals: string[] = [];
+  for (let len = 4900; len <= 6200; len += 50) {
+    const sessEv = evaluateVelaSmcSnrWalkForward({
+      bars: allBars.slice(0, len),
+      ticker: 'XAUUSD',
+      timeframe: '5',
+      isReplay: true,
+      replayAnchorTimeMs: anchorAt,
+      settings: sessionSettings,
+      dismissedIds: new Set(),
+      cache: sessCache,
+    });
+    sessCache = sessEv.nextCache ?? null;
+    assert.equal(sessEv.evaluatedStartTimeMs, initialStartTimeMs, 'SESSION_RESET window shifted');
+    if (len === 5000) {
+      earlySessionSignals = sessEv.snapshot.signals.map((s) => s.id);
+    }
+    if (len === 6200) {
+      const fullSess = evaluateVelaSmcSnrWalkForward({
+        bars: allBars.slice(0, len),
+        ticker: 'XAUUSD',
+        timeframe: '5',
+        isReplay: true,
+        replayAnchorTimeMs: anchorAt,
+        settings: sessionSettings,
+        dismissedIds: new Set(),
+      });
+      assertEvaluationsIdentical(sessEv, fullSess, '>5000 replay SESSION_RESET len=6200');
+      const finalSessIds = new Set(sessEv.snapshot.signals.map((s) => s.id));
+      for (const id of earlySessionSignals) {
+        assert.ok(finalSessIds.has(id), `Post-anchor SESSION_RESET signal ${id} dropped at len=6200`);
+      }
+    }
+  }
+
+  const avgDenseMs = denseTimesMs.reduce((a, b) => a + b, 0) / denseTimesMs.length;
+  console.log(
+    `   Timing (6000->6200 bars): avgInc=${avgDenseMs.toFixed(2)}ms, preservedEarly=${earlySignalsSnapshot.length}, finalSignals=${finalCum.snapshot.signals.length}`
+  );
+  assert.ok(
+    avgDenseMs < 5.0,
+    `Expected <5ms avg per incremental Replay step at 6000+ bars, got ${avgDenseMs.toFixed(2)}ms`
+  );
 });
 
 console.log(`\nALL ${passed} TESTS PASSED`);

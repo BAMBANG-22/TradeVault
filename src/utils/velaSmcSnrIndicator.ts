@@ -1766,6 +1766,17 @@ export interface SmcStructureBreakLine {
  * with `breakConfirm = "Close"`, `swingLen = 5`, `atrLen = 14`, `dispMult = 1.5`.
  * Strictly zero-lookahead: `states[i]` depends only on `bars[0..i]`.
  */
+export interface SmcStructureIncrementalState {
+  trend: -1 | 0 | 1;
+  lastHigh: number | null;
+  lastHighBar: number | null;
+  lastLow: number | null;
+  lastLowBar: number | null;
+  highBroken: boolean;
+  lowBroken: boolean;
+  lastEvent: SmcStructureEvent | null;
+}
+
 export function buildSmcMarketStructure(
   bars: readonly OHLCV[],
   options?: {
@@ -1773,6 +1784,13 @@ export function buildSmcMarketStructure(
     atrLen?: number;
     dispMult?: number;
     breakConfirm?: 'Close' | 'Wick';
+    precomputedAtr?: readonly number[];
+    resumeState?: {
+      startIndex: number;
+      statesPrefix: readonly SmcStructureState[];
+      eventsPrefix: readonly SmcStructureEvent[];
+      scalar: SmcStructureIncrementalState;
+    };
   }
 ): SmcStructureSeries {
   const swingLen = Math.max(1, options?.swingLen ?? 5);
@@ -1782,21 +1800,30 @@ export function buildSmcMarketStructure(
 
   const n = bars.length;
   const states: SmcStructureState[] = new Array(n);
-  const events: SmcStructureEvent[] = [];
+  const events: SmcStructureEvent[] = options?.resumeState
+    ? options.resumeState.eventsPrefix.slice()
+    : [];
   if (n === 0) return { states, events };
 
-  const atr = computeAtrSeries(bars, atrLen);
+  const atr = options?.precomputedAtr ?? computeAtrSeries(bars, atrLen);
 
-  let lastHigh: number | null = null;
-  let lastHighBar: number | null = null;
-  let lastLow: number | null = null;
-  let lastLowBar: number | null = null;
-  let highBroken = false;
-  let lowBroken = false;
-  let trend: -1 | 0 | 1 = 0;
-  let lastEvent: SmcStructureEvent | null = null;
+  let lastHigh: number | null = options?.resumeState?.scalar.lastHigh ?? null;
+  let lastHighBar: number | null = options?.resumeState?.scalar.lastHighBar ?? null;
+  let lastLow: number | null = options?.resumeState?.scalar.lastLow ?? null;
+  let lastLowBar: number | null = options?.resumeState?.scalar.lastLowBar ?? null;
+  let highBroken = options?.resumeState?.scalar.highBroken ?? false;
+  let lowBroken = options?.resumeState?.scalar.lowBroken ?? false;
+  let trend: -1 | 0 | 1 = options?.resumeState?.scalar.trend ?? 0;
+  let lastEvent: SmcStructureEvent | null = options?.resumeState?.scalar.lastEvent ?? null;
 
-  for (let i = 0; i < n; i++) {
+  const startIndex = options?.resumeState
+    ? Math.max(0, Math.min(n, options.resumeState.startIndex))
+    : 0;
+  for (let i = 0; i < startIndex; i++) {
+    states[i] = options!.resumeState!.statesPrefix[i];
+  }
+
+  for (let i = startIndex; i < n; i++) {
     let gotPH = false;
     let gotPL = false;
 
@@ -1974,12 +2001,226 @@ interface M15ResampledData {
   m15Structure: SmcStructureSeries;
   /** Maps each input bar index i -> index of the latest STRICTLY CLOSED M15 candle (zero lookahead). */
   barToClosedM15Idx: Int32Array;
+  checkpoint?: M15IncrementalCheckpoint | null;
 }
 
-function buildIncrementalM15Data(bars: readonly OHLCV[]): M15ResampledData {
-  const m15Bars: OHLCV[] = [];
-  const barToClosedM15Idx = new Int32Array(bars.length);
+interface M15IncrementalCheckpoint {
+  safeBarBoundary: number;
+  safeClosedM15Count: number;
+  m15BarsPrefix: OHLCV[];
+  m15ConfluencePrefix: ConfluenceCandle[];
+  m15Ema20Prefix: number[];
+  m15Ema50Prefix: number[];
+  m15AtrPrefix: number[];
+  barToClosedPrefix: Int32Array;
+  m15StructureStatesPrefix: SmcStructureState[];
+  m15StructureEventsPrefix: SmcStructureEvent[];
+  m15StructureScalar: SmcStructureIncrementalState;
+}
+
+function toSingleConfluenceCandle(b: OHLCV): ConfluenceCandle {
+  return {
+    time: Math.floor(b.time / 1000),
+    open: b.open,
+    high: b.high,
+    low: b.low,
+    close: b.close,
+    volume: Number.isFinite(b.volume) ? (b.volume as number) : 0,
+  };
+}
+
+function extendEmaSeries(
+  prevEma: readonly number[],
+  barsOrCloses: readonly number[],
+  startIndex: number,
+  period: number
+): number[] {
+  const n = barsOrCloses.length;
+  const out = new Array<number>(n);
+  if (n === 0) return out;
+  const safeStart = Math.max(0, Math.min(startIndex, prevEma.length, n));
+  for (let i = 0; i < safeStart; i++) {
+    out[i] = prevEma[i];
+  }
+  const k = 2 / (period + 1);
+  let ema = safeStart > 0 ? out[safeStart - 1] : barsOrCloses[0];
+  if (safeStart === 0) {
+    out[0] = ema;
+  }
+  for (let i = safeStart === 0 ? 1 : safeStart; i < n; i++) {
+    ema = barsOrCloses[i] * k + ema * (1 - k);
+    out[i] = ema;
+  }
+  return out;
+}
+
+function extendAtrSeries(
+  prevAtr: readonly number[],
+  bars: readonly OHLCV[],
+  startIndex: number,
+  period = 14
+): number[] {
+  const n = bars.length;
+  const out = new Array<number>(n).fill(0);
+  if (n === 0) return out;
+  const safeStart = Math.max(0, Math.min(startIndex, prevAtr.length, n));
+  if (safeStart < period) {
+    return computeAtrSeries(bars, period);
+  }
+  for (let i = 0; i < safeStart; i++) {
+    out[i] = prevAtr[i];
+  }
+  for (let i = safeStart; i < n; i++) {
+    const b = bars[i];
+    const prevClose = bars[i - 1].close;
+    const tr = Math.max(
+      b.high - b.low,
+      Math.abs(b.high - prevClose),
+      Math.abs(b.low - prevClose)
+    );
+    out[i] = (out[i - 1] * (period - 1) + tr) / period;
+  }
+  return out;
+}
+
+function buildIncrementalM15Data(
+  bars: readonly OHLCV[],
+  prevCheckpoint?: M15IncrementalCheckpoint | null
+): M15ResampledData {
   const bucketMs = 15 * 60_000;
+  const barToClosedM15Idx = new Int32Array(bars.length);
+
+  if (
+    prevCheckpoint &&
+    prevCheckpoint.safeBarBoundary > 0 &&
+    prevCheckpoint.safeBarBoundary <= bars.length &&
+    prevCheckpoint.safeClosedM15Count >= 18 &&
+    prevCheckpoint.m15BarsPrefix.length === prevCheckpoint.safeClosedM15Count
+  ) {
+    const safeBarBoundary = prevCheckpoint.safeBarBoundary;
+    const safeM15Count = prevCheckpoint.safeClosedM15Count;
+    const m15Bars: OHLCV[] = prevCheckpoint.m15BarsPrefix.slice();
+    const m15Confluence: ConfluenceCandle[] = prevCheckpoint.m15ConfluencePrefix.slice();
+    for (let i = 0; i < safeBarBoundary; i++) {
+      barToClosedM15Idx[i] = prevCheckpoint.barToClosedPrefix[i];
+    }
+
+    let curBucket = m15Bars[safeM15Count - 1].time;
+    for (let i = safeBarBoundary; i < bars.length; i++) {
+      const b = bars[i];
+      const bucket = Math.floor(b.time / bucketMs) * bucketMs;
+      if (bucket !== curBucket) {
+        curBucket = bucket;
+        m15Bars.push({
+          time: bucket,
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+          volume: b.volume ?? 0,
+        });
+        m15Confluence.push(toSingleConfluenceCandle(m15Bars[m15Bars.length - 1]));
+      } else {
+        const idx = m15Bars.length - 1;
+        const cur = m15Bars[idx];
+        if (b.high > cur.high) cur.high = b.high;
+        if (b.low < cur.low) cur.low = b.low;
+        cur.close = b.close;
+        cur.volume = (cur.volume ?? 0) + (b.volume ?? 0);
+        m15Confluence[idx] = toSingleConfluenceCandle(cur);
+      }
+      barToClosedM15Idx[i] = m15Bars.length - 2;
+    }
+
+    const m15ClosesTail = m15Bars.map((b) => b.close);
+    const m15Ema20 = extendEmaSeries(prevCheckpoint.m15Ema20Prefix, m15ClosesTail, safeM15Count, 20);
+    const m15Ema50 = extendEmaSeries(prevCheckpoint.m15Ema50Prefix, m15ClosesTail, safeM15Count, 50);
+    const m15Atr = extendAtrSeries(prevCheckpoint.m15AtrPrefix, m15Bars, safeM15Count, 14);
+    const m15Structure = buildSmcMarketStructure(m15Bars, {
+      swingLen: 5,
+      atrLen: 14,
+      dispMult: 1.5,
+      breakConfirm: 'Close',
+      precomputedAtr: m15Atr,
+      resumeState: {
+        startIndex: safeM15Count,
+        statesPrefix: prevCheckpoint.m15StructureStatesPrefix,
+        eventsPrefix: prevCheckpoint.m15StructureEventsPrefix,
+        scalar: prevCheckpoint.m15StructureScalar,
+      },
+    });
+
+    const nextClosedM15Count = Math.max(0, m15Bars.length - 1);
+    const nextSafeBarBoundary = Math.max(0, bars.length - 1);
+    let nextSafeClosedM15Count = 0;
+    let actualSafeBarBoundary = 0;
+    if (nextSafeBarBoundary > 0 && nextClosedM15Count > 0) {
+      const boundaryBucket = Math.floor(bars[nextSafeBarBoundary - 1].time / bucketMs) * bucketMs;
+      let k = nextClosedM15Count;
+      while (k > 0 && m15Bars[k - 1].time >= boundaryBucket) {
+        k -= 1;
+      }
+      nextSafeClosedM15Count = k;
+      if (k > 0) {
+        actualSafeBarBoundary = nextSafeBarBoundary;
+        while (
+          actualSafeBarBoundary > 0 &&
+          Math.floor(bars[actualSafeBarBoundary - 1].time / bucketMs) * bucketMs >= boundaryBucket
+        ) {
+          actualSafeBarBoundary -= 1;
+        }
+      }
+    }
+
+    let checkpoint: M15IncrementalCheckpoint | null = null;
+    if (actualSafeBarBoundary > 0 && nextSafeClosedM15Count >= 18) {
+      const lastState = m15Structure.states[nextSafeClosedM15Count - 1];
+      const evPrefix = m15Structure.events.filter((e) => e.breakBar < nextSafeClosedM15Count);
+      checkpoint = {
+        safeBarBoundary: actualSafeBarBoundary,
+        safeClosedM15Count: nextSafeClosedM15Count,
+        m15BarsPrefix: m15Bars.slice(0, nextSafeClosedM15Count).map((b) => ({ ...b })),
+        m15ConfluencePrefix: m15Confluence.slice(0, nextSafeClosedM15Count),
+        m15Ema20Prefix: m15Ema20.slice(0, nextSafeClosedM15Count),
+        m15Ema50Prefix: m15Ema50.slice(0, nextSafeClosedM15Count),
+        m15AtrPrefix: m15Atr.slice(0, nextSafeClosedM15Count),
+        barToClosedPrefix: barToClosedM15Idx.slice(0, actualSafeBarBoundary),
+        m15StructureStatesPrefix: m15Structure.states.slice(0, nextSafeClosedM15Count),
+        m15StructureEventsPrefix: evPrefix,
+        m15StructureScalar: {
+          trend: lastState.trend,
+          lastHigh: lastState.lastHigh,
+          lastHighBar: lastState.lastHighBar,
+          lastLow: lastState.lastLow,
+          lastLowBar: lastState.lastLowBar,
+          highBroken:
+            lastState.lastHighBar !== null &&
+            evPrefix.some(
+              (e) => e.direction === 'BULLISH' && e.pivotBar === lastState.lastHighBar
+            ),
+          lowBroken:
+            lastState.lastLowBar !== null &&
+            evPrefix.some(
+              (e) => e.direction === 'BEARISH' && e.pivotBar === lastState.lastLowBar
+            ),
+          lastEvent: lastState.lastEvent,
+        },
+      };
+    }
+
+    return {
+      m15Bars,
+      m15Confluence,
+      m15Ema20,
+      m15Ema50,
+      m15Atr,
+      m15Structure,
+      barToClosedM15Idx,
+      checkpoint,
+    };
+  }
+
+  const m15Bars: OHLCV[] = [];
   let curBucket = -1;
 
   for (let i = 0; i < bars.length; i++) {
@@ -2007,19 +2248,85 @@ function buildIncrementalM15Data(bars: readonly OHLCV[]): M15ResampledData {
   }
 
   const m15Closes = m15Bars.map((b) => b.close);
+  const m15Confluence = toConfluenceCandles(m15Bars);
+  const m15Ema20 = computeEmaSeries(m15Closes, 20);
+  const m15Ema50 = computeEmaSeries(m15Closes, 50);
+  const m15Atr = computeAtrSeries(m15Bars, 14);
+  const m15Structure = buildSmcMarketStructure(m15Bars, {
+    swingLen: 5,
+    atrLen: 14,
+    dispMult: 1.5,
+    breakConfirm: 'Close',
+    precomputedAtr: m15Atr,
+  });
+
+  const nextClosedM15Count = Math.max(0, m15Bars.length - 1);
+  const nextSafeBarBoundary = Math.max(0, bars.length - 1);
+  let nextSafeClosedM15Count = 0;
+  let actualSafeBarBoundary = 0;
+  if (nextSafeBarBoundary > 0 && nextClosedM15Count > 0) {
+    const boundaryBucket = Math.floor(bars[nextSafeBarBoundary - 1].time / bucketMs) * bucketMs;
+    let k = nextClosedM15Count;
+    while (k > 0 && m15Bars[k - 1].time >= boundaryBucket) {
+      k -= 1;
+    }
+    nextSafeClosedM15Count = k;
+    if (k > 0) {
+      actualSafeBarBoundary = nextSafeBarBoundary;
+      while (
+        actualSafeBarBoundary > 0 &&
+        Math.floor(bars[actualSafeBarBoundary - 1].time / bucketMs) * bucketMs >= boundaryBucket
+      ) {
+        actualSafeBarBoundary -= 1;
+      }
+    }
+  }
+
+  let checkpoint: M15IncrementalCheckpoint | null = null;
+  if (actualSafeBarBoundary > 0 && nextSafeClosedM15Count >= 18) {
+    const lastState = m15Structure.states[nextSafeClosedM15Count - 1];
+    const evPrefix = m15Structure.events.filter((e) => e.breakBar < nextSafeClosedM15Count);
+    checkpoint = {
+      safeBarBoundary: actualSafeBarBoundary,
+      safeClosedM15Count: nextSafeClosedM15Count,
+      m15BarsPrefix: m15Bars.slice(0, nextSafeClosedM15Count).map((b) => ({ ...b })),
+      m15ConfluencePrefix: m15Confluence.slice(0, nextSafeClosedM15Count),
+      m15Ema20Prefix: m15Ema20.slice(0, nextSafeClosedM15Count),
+      m15Ema50Prefix: m15Ema50.slice(0, nextSafeClosedM15Count),
+      m15AtrPrefix: m15Atr.slice(0, nextSafeClosedM15Count),
+      barToClosedPrefix: barToClosedM15Idx.slice(0, actualSafeBarBoundary),
+      m15StructureStatesPrefix: m15Structure.states.slice(0, nextSafeClosedM15Count),
+      m15StructureEventsPrefix: evPrefix,
+      m15StructureScalar: {
+        trend: lastState.trend,
+        lastHigh: lastState.lastHigh,
+        lastHighBar: lastState.lastHighBar,
+        lastLow: lastState.lastLow,
+        lastLowBar: lastState.lastLowBar,
+        highBroken:
+          lastState.lastHighBar !== null &&
+          evPrefix.some(
+            (e) => e.direction === 'BULLISH' && e.pivotBar === lastState.lastHighBar
+          ),
+        lowBroken:
+          lastState.lastLowBar !== null &&
+          evPrefix.some(
+            (e) => e.direction === 'BEARISH' && e.pivotBar === lastState.lastLowBar
+          ),
+        lastEvent: lastState.lastEvent,
+      },
+    };
+  }
+
   return {
     m15Bars,
-    m15Confluence: toConfluenceCandles(m15Bars),
-    m15Ema20: computeEmaSeries(m15Closes, 20),
-    m15Ema50: computeEmaSeries(m15Closes, 50),
-    m15Atr: computeAtrSeries(m15Bars, 14),
-    m15Structure: buildSmcMarketStructure(m15Bars, {
-      swingLen: 5,
-      atrLen: 14,
-      dispMult: 1.5,
-      breakConfirm: 'Close',
-    }),
+    m15Confluence,
+    m15Ema20,
+    m15Ema50,
+    m15Atr,
+    m15Structure,
     barToClosedM15Idx,
+    checkpoint,
   };
 }
 
@@ -2859,6 +3166,9 @@ export interface VelaWalkForwardCache {
   maxSlPips: number;
   filterDeadSession: boolean;
   prevBarCount: number;
+  safeBarBoundary: number;
+  safeBarBoundaryTimeMs: number;
+  safeBarBoundaryClose: number;
   firstBarTimeMs: number;
   midBarIndex: number;
   midBarTimeMs: number;
@@ -2871,6 +3181,13 @@ export interface VelaWalkForwardCache {
   prevCheckedLastBarHigh: number;
   prevCheckedLastBarLow: number;
   prevCheckedLastBarClose: number;
+  fullClosesPrefix: number[];
+  ema20Prefix: number[];
+  ema50Prefix: number[];
+  ema200Prefix: number[];
+  atrPrefix: number[];
+  m5ConfluencePrefix: ConfluenceCandle[];
+  m15Checkpoint: M15IncrementalCheckpoint | null;
   m15ClosedContextCache: Map<number, M15StructureContext>;
   m15ClosedCount: number;
   m15FirstBarTimeMs: number;
@@ -2883,6 +3200,9 @@ export interface VelaWalkForwardCache {
   resolvedActiveTradeUntilBar: number;
   cooldownUntilBySide: { BUY: number; SELL: number };
   activeTailCandidateIndex: number | null;
+  stage2TargetMode: VelaPositionTargetMode;
+  stage2AutoBreakeven: boolean;
+  stage2ClosedSignals: Map<string, VelaTrackedSignal>;
   cachedAppTradingMode: TradingConfluenceMode;
   cachedLiveAppStats: VelaSmcSnrSnapshot['liveAppStats'];
   cachedLiveAppTierStats: VelaTierStatsGroup;
@@ -3005,16 +3325,47 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     };
   }
 
-  // Full-array M5 EMA/ATR & incremental M15 precomputation (O(N), <3ms):
+  // Full-array M5 EMA/ATR & incremental M15 precomputation (O(1) on forward steps):
   // guarantees indicator values at any bar index `g` are 100% invariant to `offsetIndex` / viewport panning!
-  const fullCloses = bars.map((b) => b.close);
-  const ema20Arr = computeEmaSeries(fullCloses, 20);
-  const ema50Arr = computeEmaSeries(fullCloses, 50);
-  const ema200Arr = computeEmaSeries(fullCloses, 200);
-  const atrArr = computeAtrSeries(bars, 14);
+  const prevSafeBoundary = prevCache?.safeBarBoundary ?? 0;
+  const canReusePrefixSeries =
+    prevCache != null &&
+    prevSafeBoundary >= 14 &&
+    bars.length > prevSafeBoundary &&
+    bars[0].time === prevCache.firstBarTimeMs &&
+    bars[prevCache.midBarIndex]?.time === prevCache.midBarTimeMs &&
+    bars[prevCache.midBarIndex]?.close === prevCache.midBarClose &&
+    bars[prevSafeBoundary - 1]?.time === prevCache.safeBarBoundaryTimeMs &&
+    bars[prevSafeBoundary - 1]?.close === prevCache.safeBarBoundaryClose;
 
-  // Anchor evaluation window to a fixed UTC day boundary so incoming 5m bars never drift `offsetIndex` every 5m.
+  let fullCloses: number[];
+  let ema20Arr: number[];
+  let ema50Arr: number[];
+  let ema200Arr: number[];
+  let atrArr: number[];
+
+  if (canReusePrefixSeries && prevCache) {
+    fullCloses = prevCache.fullClosesPrefix.slice(0, prevSafeBoundary);
+    for (let i = prevSafeBoundary; i < bars.length; i++) {
+      fullCloses.push(bars[i].close);
+    }
+    ema20Arr = extendEmaSeries(prevCache.ema20Prefix, fullCloses, prevSafeBoundary, 20);
+    ema50Arr = extendEmaSeries(prevCache.ema50Prefix, fullCloses, prevSafeBoundary, 50);
+    ema200Arr = extendEmaSeries(prevCache.ema200Prefix, fullCloses, prevSafeBoundary, 200);
+    atrArr = extendAtrSeries(prevCache.atrPrefix, bars, prevSafeBoundary, 14);
+  } else {
+    fullCloses = bars.map((b) => b.close);
+    ema20Arr = computeEmaSeries(fullCloses, 20);
+    ema50Arr = computeEmaSeries(fullCloses, 50);
+    ema200Arr = computeEmaSeries(fullCloses, 200);
+    atrArr = computeAtrSeries(bars, 14);
+  }
+
+  // Anchor evaluation window to a fixed UTC day boundary.
+  // In Live mode, evaluate trailing MAX_EVAL_BARS (5000); in Replay mode, keep the starting window anchored
+  // to replayAnchorTimeMs up to MAX_REPLAY_SPAN_BARS (30000) so crossing 5000 bars never drops earlier profits/signals!
   const MAX_EVAL_BARS = 5000;
+  const MAX_REPLAY_SPAN_BARS = 30000;
   const DAY_MS = 24 * 60 * 60 * 1000;
   const snapIndexToUtcDayBoundary = (rawIdx: number): number => {
     if (rawIdx <= 0) return 0;
@@ -3026,10 +3377,35 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     return snapped;
   };
 
-  let offsetIndex = snapIndexToUtcDayBoundary(Math.max(0, bars.length - MAX_EVAL_BARS));
+  let rawOffsetIdx = Math.max(0, bars.length - MAX_EVAL_BARS);
+  if (isReplay) {
+    if (replayAnchorTimeMs !== null) {
+      const anchorIdx = findBarIndexAtOrBefore(bars, replayAnchorTimeMs);
+      rawOffsetIdx = Math.max(0, anchorIdx + 1 - MAX_EVAL_BARS);
+    } else if (
+      prevCache != null &&
+      prevCache.isReplay &&
+      prevCache.ticker === cleanTicker &&
+      prevCache.timeframe === timeframe &&
+      bars.length >= prevCache.prevBarCount &&
+      prevCache.offsetIndex < bars.length
+    ) {
+      rawOffsetIdx = prevCache.offsetIndex;
+    }
+    rawOffsetIdx = Math.max(rawOffsetIdx, bars.length - MAX_REPLAY_SPAN_BARS);
+  }
+
+  let offsetIndex = snapIndexToUtcDayBoundary(rawOffsetIdx);
   let evalEndExclusive = bars.length;
 
+  const allowReplayViewportPan =
+    !isReplay ||
+    (viewportRange != null &&
+      Number.isFinite(viewportRange.to) &&
+      viewportRange.to < bars[bars.length - 1].time - 24 * 3600_000);
+
   if (
+    allowReplayViewportPan &&
     viewportRange &&
     Number.isFinite(viewportRange.from) &&
     Number.isFinite(viewportRange.to) &&
@@ -3138,8 +3514,12 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     return ctx;
   };
 
+  let m5ConfluenceAll: ConfluenceCandle[] = [];
   if (scalpingTf) {
-    const m15Data = buildIncrementalM15Data(bars);
+    const m15Data = buildIncrementalM15Data(
+      bars,
+      canReusePrefixSeries && prevCache ? prevCache.m15Checkpoint : null
+    );
     sharedM15Data = m15Data;
 
     const currentClosedM15Count = Math.max(0, m15Data.m15Bars.length - 1);
@@ -3158,7 +3538,7 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     if (canReuseM15Cache) {
       m15ClosedContextCache = prevCache.m15ClosedContextCache;
       // Keep cache bounded on long multi-month sessions by pruning far-left entries behind offsetIndex.
-      if (m15ClosedContextCache.size > 4000) {
+      if (m15ClosedContextCache.size > 12000) {
         const keepFloorIdx = Math.max(0, m15Data.barToClosedM15Idx[offsetIndex] - 2);
         for (const k of m15ClosedContextCache.keys()) {
           if (k < keepFloorIdx) {
@@ -3182,7 +3562,14 @@ export function evaluateVelaSmcSnrWalkForward(params: {
       };
     }
 
-    const m5ConfluenceAll = toConfluenceCandles(bars);
+    if (canReusePrefixSeries && prevCache && prevCache.m5ConfluencePrefix.length >= prevSafeBoundary) {
+      m5ConfluenceAll = prevCache.m5ConfluencePrefix.slice(0, prevSafeBoundary);
+      for (let i = prevSafeBoundary; i < bars.length; i++) {
+        m5ConfluenceAll.push(toSingleConfluenceCandle(bars[i]));
+      }
+    } else {
+      m5ConfluenceAll = toConfluenceCandles(bars);
+    }
     const baseStartGlobalIdx = Math.max(offsetIndex + minLookback, minLookback);
     let startGlobalIdx = baseStartGlobalIdx;
 
@@ -3637,22 +4024,45 @@ export function evaluateVelaSmcSnrWalkForward(params: {
 
   // STAGE 2: Pure Target / Auto-BE / Tier-Visibility / SL-Cap Projection
   // Never invents or drifts setups — strictly scores and filters the canonical setups detected in Stage 1.
+  const currentSafeBoundary = Math.max(0, bars.length - 1);
+  const canReuseStage2Closed =
+    canReusePrefixSeries &&
+    prevCache != null &&
+    prevCache.ticker === cleanTicker &&
+    prevCache.stage2TargetMode === settings.defaultTarget &&
+    prevCache.stage2AutoBreakeven === settings.autoBreakevenAt1R;
+  const stage2ClosedSignals = new Map<string, VelaTrackedSignal>();
+
   const evaluatedChartSignals: VelaTrackedSignal[] = [];
   for (const cand of canonicalCandidates) {
     if (cand.tier === 'A_PLUS' && !settings.showTierAPlus) continue;
     if (cand.tier === 'B_STANDARD' && !settings.showTierB) continue;
     if (cand.tier === 'HIGH_RISK' && !settings.showTierHighRisk) continue;
 
-    const tracked = evaluateSignalLifecycleOnBars(
-      cand,
-      bars,
-      settings.defaultTarget,
-      cleanTicker,
-      limitExpiryBars,
-      dismissedIds.has(cand.id),
-      settings.autoBreakevenAt1R
-    );
+    const isDis = dismissedIds.has(cand.id);
+    let tracked: VelaTrackedSignal;
+    const cachedTracked = canReuseStage2Closed ? prevCache!.stage2ClosedSignals.get(cand.id) : undefined;
+    if (
+      cachedTracked &&
+      cachedTracked.closedBarIndex !== null &&
+      cachedTracked.closedBarIndex < prevSafeBoundary
+    ) {
+      tracked = cachedTracked.isDismissed === isDis ? cachedTracked : { ...cachedTracked, isDismissed: isDis };
+    } else {
+      tracked = evaluateSignalLifecycleOnBars(
+        cand,
+        bars,
+        settings.defaultTarget,
+        cleanTicker,
+        limitExpiryBars,
+        isDis,
+        settings.autoBreakevenAt1R
+      );
+    }
 
+    if (tracked.closedBarIndex !== null && tracked.closedBarIndex < currentSafeBoundary) {
+      stage2ClosedSignals.set(cand.id, tracked);
+    }
     if (tracked.slPips > requestedMaxSlPips) continue;
     evaluatedChartSignals.push(tracked);
   }
@@ -4037,7 +4447,7 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     effectiveStrategyMode,
     adx14: latestM15.adx14,
     efficiencyRatio: latestM15.efficiencyRatio,
-    signals: relevantSignals.slice(-250).reverse(),
+    signals: relevantSignals.slice(-600).reverse(),
     dismissedCount: relevantSignals.filter((s) => s.isDismissed).length,
     engineStats: {
       all: computeWrBucket(wrScopedSignals),
@@ -4060,6 +4470,8 @@ export function evaluateVelaSmcSnrWalkForward(params: {
   if (scalpingTf && m15CacheMeta && detectionEndExclusive > 0 && evalEndExclusive === bars.length) {
     const midBarIndex = Math.floor(bars.length / 2);
     const checkedLastBar = bars[detectionEndExclusive - 1];
+    const nextSafeBoundary = Math.max(0, bars.length - 1);
+    const nextSafeBar = nextSafeBoundary > 0 ? bars[nextSafeBoundary - 1] : null;
     nextCache = {
       ticker: cleanTicker,
       timeframe,
@@ -4068,6 +4480,9 @@ export function evaluateVelaSmcSnrWalkForward(params: {
       maxSlPips: settings.maxSlPips,
       filterDeadSession: settings.filterDeadSession,
       prevBarCount: bars.length,
+      safeBarBoundary: nextSafeBoundary,
+      safeBarBoundaryTimeMs: nextSafeBar ? nextSafeBar.time : 0,
+      safeBarBoundaryClose: nextSafeBar ? nextSafeBar.close : 0,
       firstBarTimeMs: bars[0].time,
       midBarIndex,
       midBarTimeMs: bars[midBarIndex].time,
@@ -4080,6 +4495,13 @@ export function evaluateVelaSmcSnrWalkForward(params: {
       prevCheckedLastBarHigh: checkedLastBar.high,
       prevCheckedLastBarLow: checkedLastBar.low,
       prevCheckedLastBarClose: checkedLastBar.close,
+      fullClosesPrefix: fullCloses.slice(0, nextSafeBoundary),
+      ema20Prefix: ema20Arr.slice(0, nextSafeBoundary),
+      ema50Prefix: ema50Arr.slice(0, nextSafeBoundary),
+      ema200Prefix: ema200Arr.slice(0, nextSafeBoundary),
+      atrPrefix: atrArr.slice(0, nextSafeBoundary),
+      m5ConfluencePrefix: m5ConfluenceAll.slice(0, nextSafeBoundary),
+      m15Checkpoint: sharedM15Data?.checkpoint ?? null,
       m15ClosedContextCache,
       m15ClosedCount: m15CacheMeta.closedCount,
       m15FirstBarTimeMs: m15CacheMeta.firstBarTimeMs,
@@ -4095,6 +4517,9 @@ export function evaluateVelaSmcSnrWalkForward(params: {
         SELL: cooldownUntilBySide.SELL,
       },
       activeTailCandidateIndex,
+      stage2TargetMode: settings.defaultTarget,
+      stage2AutoBreakeven: settings.autoBreakevenAt1R,
+      stage2ClosedSignals,
       cachedAppTradingMode: appTradingMode,
       cachedLiveAppStats: liveAppStats,
       cachedLiveAppTierStats: liveAppTierStats,
@@ -4805,6 +5230,9 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
     this.recompute();
   }
 
+  private lastEmitWallMs = 0;
+  private lastEmittedViewport: { from: number; to: number } | null = null;
+
   onViewport(range: { from: number; to: number }): void {
     if (this.suspended || !this.ctx || !range) return;
     if (!Number.isFinite(range.from) || !Number.isFinite(range.to)) return;
@@ -4832,8 +5260,20 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
       return;
     }
 
-    // Fast path (<1ms): already evaluated this historical span — simply re-prioritize visible boxes
+    // Fast path (<1ms): already evaluated this historical span — simply re-prioritize visible boxes,
+    // but skip redundant duplicate emits triggered synchronously right after recompute/replay ticks.
     if (ev.snapshot.signals.length > this.settings.maxVisibleSignals) {
+      if (!this.ctx.live && this.replayTimer !== null && Date.now() - this.lastComputeWallMs < 60) {
+        return;
+      }
+      if (
+        this.lastEmittedViewport &&
+        Date.now() - this.lastEmitWallMs < 80 &&
+        Math.abs(range.from - this.lastEmittedViewport.from) < Math.max(1, (range.to - range.from) * 0.12) &&
+        Math.abs(range.to - this.lastEmittedViewport.to) < Math.max(1, (range.to - range.from) * 0.12)
+      ) {
+        return;
+      }
       this.emitFromEvaluation(ev, bars);
     }
   }
@@ -4891,6 +5331,8 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
     this.ctx = null;
     this.replayAnchorTimeMs = null;
     this.lastViewport = null;
+    this.lastEmittedViewport = null;
+    this.lastEmitWallMs = 0;
     this.lastEvaluation = null;
     this.evalCache = null;
     this.lastComputeDurationMs = 0;
@@ -4907,6 +5349,8 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
       this.lastViewport
     );
 
+    this.lastEmitWallMs = Date.now();
+    this.lastEmittedViewport = this.lastViewport ? { ...this.lastViewport } : null;
     ctx.emit({
       title: 'TradeVault EA Scalping SMC',
       shortTitle: 'SMC',

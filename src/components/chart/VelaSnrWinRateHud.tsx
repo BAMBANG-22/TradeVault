@@ -19,6 +19,7 @@ import {
   clampLotSize,
   formatUsdProfit,
   normalizeVelaTickerKey,
+  type VelaReplayWrMode,
   type VelaWrStatsBucket,
 } from '../../utils/velaSmcSnrIndicator';
 import type { VelaSnrSndSnapshot } from '../../utils/velaSnrSndIndicator';
@@ -28,11 +29,13 @@ export interface VelaSnrWinRateHudProps {
   defaultTargetLabel: string;
   lotSize: number;
   showProfitUsd: boolean;
+  replayWrMode?: VelaReplayWrMode;
   defaultCollapsed?: boolean;
   isEn: boolean;
   viewMode?: 'floating' | 'pill' | 'detail';
   isExpanded?: boolean;
   onToggleExpanded?: () => void;
+  onChangeReplayWrMode?: (mode: VelaReplayWrMode) => void;
   onChangeLotSize: (lot: number) => void;
   onOpenSignalManager: () => void;
 }
@@ -88,11 +91,13 @@ export const VelaSnrWinRateHud: React.FC<VelaSnrWinRateHudProps> = ({
   defaultTargetLabel,
   lotSize,
   showProfitUsd,
+  replayWrMode,
   defaultCollapsed = true,
   isEn,
   viewMode = 'floating',
   isExpanded = false,
   onToggleExpanded,
+  onChangeReplayWrMode,
   onChangeLotSize,
   onOpenSignalManager,
 }) => {
@@ -267,6 +272,8 @@ export const VelaSnrWinRateHud: React.FC<VelaSnrWinRateHudProps> = ({
   );
 
   const displayTicker = normalizeVelaTickerKey(snapshot.ticker);
+  const isReplay = snapshot.isReplay;
+  const effectiveReplayWrMode = replayWrMode ?? snapshot.replayWrMode;
   const statsGroup = snapshot.dismissedCount > 0 ? snapshot.filteredStats : snapshot.stats;
   const bucket: VelaWrStatsBucket = statsGroup[setupTab];
   const resolved = bucket.wins + bucket.losses;
@@ -352,14 +359,29 @@ export const VelaSnrWinRateHud: React.FC<VelaSnrWinRateHudProps> = ({
               {displayTicker} · {defaultTargetLabel}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={onToggleExpanded}
-            aria-label={tr('Tutup detail SNR', 'Close SNR detail')}
-            className="inline-flex items-center justify-center h-5 w-5 rounded text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer shrink-0"
-          >
-            <ChevronDown className="h-3 w-3 stroke-[1.75]" />
-          </button>
+          <div className="flex items-center gap-0.5 shrink-0">
+            {isReplay && onChangeReplayWrMode && (
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeReplayWrMode(
+                    effectiveReplayWrMode === 'SESSION_RESET' ? 'CUMULATIVE' : 'SESSION_RESET'
+                  )
+                }
+                className="h-5 px-1.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] text-[9px] font-medium text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
+              >
+                {effectiveReplayWrMode === 'SESSION_RESET' ? tr('Sesi', 'Run') : tr('Kum', 'All')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onToggleExpanded}
+              aria-label={tr('Tutup detail SNR', 'Close SNR detail')}
+              className="inline-flex items-center justify-center h-5 w-5 rounded text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer shrink-0"
+            >
+              <ChevronDown className="h-3 w-3 stroke-[1.75]" />
+            </button>
+          </div>
         </div>
 
         {/* Single-line KPI */}
@@ -583,6 +605,34 @@ export const VelaSnrWinRateHud: React.FC<VelaSnrWinRateHudProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Replay Mode Switcher */}
+      {isReplay && onChangeReplayWrMode && (
+        <div className="grid grid-cols-2 p-0.5 rounded-lg bg-[#F4F4F5] dark:bg-[#050607] border border-[#E4E4E7] dark:border-[#20252D] text-[10px]">
+          <button
+            type="button"
+            onClick={() => onChangeReplayWrMode('SESSION_RESET')}
+            className={`h-6 rounded-md font-medium cursor-pointer transition-colors ${
+              effectiveReplayWrMode === 'SESSION_RESET'
+                ? 'bg-white dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7] shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none'
+                : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+            }`}
+          >
+            {tr('Sesi Replay', 'Replay Session')}
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeReplayWrMode('CUMULATIVE')}
+            className={`h-6 rounded-md font-medium cursor-pointer transition-colors ${
+              effectiveReplayWrMode === 'CUMULATIVE'
+                ? 'bg-white dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7] shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none'
+                : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+            }`}
+          >
+            {tr('Kumulatif', 'Cumulative')}
+          </button>
+        </div>
+      )}
 
       {/* Main WR + P&L Readout */}
       <div className="flex items-baseline justify-between gap-2">
