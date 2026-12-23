@@ -7081,6 +7081,8 @@ export async function triggerHighImpactMacroNotification(
             id: Math.floor((Date.now() % 2000000000) + 1),
             title,
             body,
+            smallIcon: 'ic_stat_vlo',
+            iconColor: '#1769E8',
             schedule: { at: new Date(Date.now() + 300) },
             extra: {
               instrument: 'XAUUSD',
@@ -7098,7 +7100,11 @@ export async function triggerHighImpactMacroNotification(
     if (typeof window !== 'undefined' && 'Notification' in window) {
       try {
         if (Notification.permission === 'granted') {
-          new Notification(title, { body });
+          new Notification(title, {
+            body,
+            icon: '/pwa-192x192.png',
+            badge: '/pwa-192x192.png',
+          });
           playNotificationPing();
           return true;
         }

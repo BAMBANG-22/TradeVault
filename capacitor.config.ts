@@ -13,6 +13,10 @@ const config: CapacitorConfig = {
       insetsHandling: 'disable',
       style: 'DARK',
       hidden: false
+    },
+    LocalNotifications: {
+      smallIcon: 'ic_stat_vlo',
+      iconColor: '#1769E8'
     }
   }
 };
