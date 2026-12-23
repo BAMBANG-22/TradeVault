@@ -5,6 +5,8 @@
 
 import React, { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import {
+  ChevronDown,
+  ChevronUp,
   Cloud,
   CloudOff,
   LayoutTemplate,
@@ -513,6 +515,9 @@ export const MarketChartView: React.FC<MarketChartViewProps> = ({
   const [showLiveDrawingTools, setShowLiveDrawingTools] = useState<boolean>(false);
   const [isLiveCleanView, setIsLiveCleanView] = useState<boolean>(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [isVelaReplayActive, setIsVelaReplayActive] = useState<boolean>(false);
+  const [headerCollapsedInFullscreen, setHeaderCollapsedInFullscreen] = useState<boolean>(false);
+  const [showHeaderDuringReplay, setShowHeaderDuringReplay] = useState<boolean>(false);
   const [apiKeyInput, setApiKeyInput] = useState<string>(() => getStoredTwelveDataApiKey());
   const [apiKeySavedToast, setApiKeySavedToast] = useState<boolean>(false);
   const [cloudSyncStatus, setCloudSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>(
@@ -542,6 +547,35 @@ export const MarketChartView: React.FC<MarketChartViewProps> = ({
   const isLiveMode = chartEngineMode === 'live_oanda';
   const isVelaReplayMode = chartEngineMode === 'vela_replay';
   const isImmersive = displayMode !== 'normal';
+  const isReplayFullActive = isVelaReplayMode && isVelaReplayActive;
+  const hideTopHeader =
+    isImmersive && (isReplayFullActive ? !showHeaderDuringReplay : headerCollapsedInFullscreen);
+
+  const handleToggleHeaderHidden = useCallback(() => {
+    if (isReplayFullActive) {
+      setShowHeaderDuringReplay((prev) => !prev);
+    } else {
+      setHeaderCollapsedInFullscreen((prev) => !prev);
+    }
+  }, [isReplayFullActive]);
+
+  useEffect(() => {
+    if (!isVelaReplayMode && isVelaReplayActive) {
+      setIsVelaReplayActive(false);
+    }
+  }, [isVelaReplayMode, isVelaReplayActive]);
+
+  useEffect(() => {
+    if (!isReplayFullActive && showHeaderDuringReplay) {
+      setShowHeaderDuringReplay(false);
+    }
+  }, [isReplayFullActive, showHeaderDuringReplay]);
+
+  useEffect(() => {
+    if (!isImmersive && headerCollapsedInFullscreen) {
+      setHeaderCollapsedInFullscreen(false);
+    }
+  }, [isImmersive, headerCollapsedInFullscreen]);
 
   const activePairMeta = useMemo(
     () => WHEEL_PAIRS[resolvePairWheelIndex(prefs.symbol)] || WHEEL_PAIRS[0],
@@ -1113,10 +1147,13 @@ export const MarketChartView: React.FC<MarketChartViewProps> = ({
       }}
       className="fixed flex flex-col min-h-0 min-w-0 overflow-hidden overscroll-none bg-white dark:bg-[#050607] text-[#0F172A] dark:text-[#F2F4F7]"
     >
-      {/* Unified Architectural Top Header */}
+      {/* Unified Architectural Top Header (auto-collapses during active Replay in fullscreen) */}
+      {!hideTopHeader && (
       <header
         data-testid="chart-top-sub-bar"
-        className="h-11 shrink-0 w-full bg-white dark:bg-[#0C0F14] border-b border-[#E4E4E7] dark:border-[#20252D] px-3 sm:px-4 flex items-center justify-between gap-3 z-30 select-none"
+        className={`${
+          isImmersive ? 'h-9 px-2.5 sm:px-4' : 'h-11 px-3 sm:px-4'
+        } shrink-0 w-full bg-white dark:bg-[#0C0F14] border-b border-[#E4E4E7] dark:border-[#20252D] flex items-center justify-between gap-2 sm:gap-3 z-30 select-none`}
       >
         {/* Zone 1: Clean Instrument Typography & Quiet Unboxed Metadata */}
         <div className="flex items-center gap-2 min-w-0">
@@ -1275,8 +1312,21 @@ export const MarketChartView: React.FC<MarketChartViewProps> = ({
               </>
             )}
           </button>
+          {isImmersive && (
+            <button
+              type="button"
+              data-testid="chart-header-collapse-btn"
+              onClick={handleToggleHeaderHidden}
+              aria-label={tr('Sembunyikan bar atas', 'Hide top bar')}
+              title={tr('Sembunyikan bar atas agar chart lebih luas', 'Hide top bar for more chart space')}
+              className="inline-flex items-center justify-center h-7 w-7 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-transparent text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#FAFAFA] dark:hover:bg-[#161A22] transition-colors cursor-pointer touch-manipulation"
+            >
+              <ChevronUp className="h-3.5 w-3.5 stroke-[1.75]" />
+            </button>
+          )}
         </div>
       </header>
+      )}
 
       {/* Primary Chart Viewport */}
       <div
@@ -1344,9 +1394,27 @@ export const MarketChartView: React.FC<MarketChartViewProps> = ({
               interval={prefs.interval}
               isDark={isDark}
               isEn={isEn}
+              isImmersive={isImmersive}
+              headerHidden={hideTopHeader}
+              onToggleHeaderHidden={handleToggleHeaderHidden}
+              onReplayActiveChange={setIsVelaReplayActive}
               onSwitchToLive={() => handleSetChartEngineMode('live_oanda')}
             />
           </Suspense>
+        )}
+
+        {/* Tiny floating header-restore pill when header is manually collapsed (Live Mode only; Vela handles header restore without toolbar overlap) */}
+        {hideTopHeader && isLiveMode && (
+          <button
+            type="button"
+            data-testid="chart-header-expand-btn"
+            onClick={() => setHeaderCollapsedInFullscreen(false)}
+            aria-label={tr('Tampilkan bar atas', 'Show top bar')}
+            className="absolute top-2 right-2 z-30 inline-flex items-center gap-1 h-7 px-2.5 rounded-full border border-[#E4E4E7]/90 dark:border-[#20252D]/90 bg-white/90 dark:bg-[#0C0F14]/90 backdrop-blur-sm text-[11px] font-medium text-[#0F172A] dark:text-[#F2F4F7] shadow-sm hover:bg-white dark:hover:bg-[#101318] transition-colors cursor-pointer touch-manipulation select-none"
+          >
+            <span>{activePairItem.label}</span>
+            <ChevronDown className="h-3 w-3 stroke-[1.75] text-[#526071] dark:text-[#929BA9]" />
+          </button>
         )}
 
         {/* Minimalist Floating Chart Settings Popover */}

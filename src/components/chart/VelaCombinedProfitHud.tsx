@@ -113,6 +113,16 @@ export interface VelaCombinedProfitHudProps {
   snrTargetLabel: string;
   snrLotSize: number;
   isEn: boolean;
+  viewMode?: 'floating' | 'pill' | 'detail';
+  isExpanded?: boolean;
+  onToggleExpanded?: () => void;
+}
+
+function formatCompactUsd(amount: number): string {
+  const abs = Math.abs(amount);
+  const sign = amount > 0 ? '+' : amount < 0 ? '-' : '';
+  if (abs >= 1000) return `${sign}$${(abs / 1000).toFixed(1)}k`;
+  return `${sign}$${Math.round(abs)}`;
 }
 
 interface MethodRowSummary {
@@ -187,6 +197,9 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
   snrTargetLabel,
   snrLotSize,
   isEn,
+  viewMode = 'floating',
+  isExpanded = false,
+  onToggleExpanded,
 }) => {
   const [collapsed, setCollapsed] = useState<boolean>(() => loadCollapsed());
   const [pos, setPos] = useState<HudPosition | null>(() => loadSavedPos());
@@ -376,6 +389,108 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
   const dragOutlineClass = isDragging
     ? 'ring-1 ring-[#0F172A]/25 dark:ring-[#F2F4F7]/30'
     : '';
+
+  // Docked ultra-minimal pill (zero overlap inside unified bottom HUD dock)
+  if (viewMode === 'pill') {
+    return (
+      <button
+        type="button"
+        data-testid="vela-combined-profit-hud"
+        onClick={onToggleExpanded}
+        aria-expanded={isExpanded}
+        className={`inline-flex items-center gap-1 h-6 px-2 rounded-md border text-[10px] font-medium select-none cursor-pointer touch-manipulation transition-colors backdrop-blur-sm whitespace-nowrap shrink-0 ${
+          isExpanded
+            ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+            : 'bg-white/92 dark:bg-[#0C0F14]/92 border-[#E4E4E7]/90 dark:border-[#20252D]/90 text-[#0F172A] dark:text-[#F2F4F7] hover:bg-white dark:hover:bg-[#101318]'
+        }`}
+      >
+        <Sigma className={`h-2.5 w-2.5 stroke-[2] shrink-0 ${isExpanded ? 'opacity-85' : 'text-[#526071] dark:text-[#929BA9]'}`} />
+        <span
+          className={`font-mono-numbers tabular-nums font-bold ${
+            isExpanded ? '' : hasAnyData ? toneForNumber(totalUsd) : 'text-[#526071] dark:text-[#929BA9]'
+          }`}
+        >
+          {hasAnyData ? formatCompactUsd(totalUsd) : '—'}
+        </span>
+      </button>
+    );
+  }
+
+  // Docked ultra-minimal read-only breakdown card
+  if (viewMode === 'detail') {
+    const renderCompactRow = (label: string, row: MethodRowSummary) => (
+      <div className="flex items-center justify-between gap-2 py-1">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="font-semibold text-[10.5px]">{label}</span>
+          <span className="text-[9.5px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] truncate">
+            {row.hasData
+              ? `${row.wrPct !== null ? `${Math.round(row.wrPct)}%` : '—'} · ${row.targetLabel}`
+              : row.active
+                ? tr('Muat...', '...')
+                : tr('Off', 'Off')}
+          </span>
+        </div>
+        <span
+          className={`font-mono-numbers tabular-nums text-[10.5px] font-semibold shrink-0 ${
+            row.hasData ? toneForNumber(row.usd) : 'text-[#94A3B8]'
+          }`}
+        >
+          {row.hasData ? formatUsdProfit(row.usd) : '—'}
+        </span>
+      </div>
+    );
+
+    return (
+      <div
+        data-testid="vela-combined-profit-hud"
+        className="w-[228px] rounded-lg bg-white/96 dark:bg-[#0C0F14]/96 backdrop-blur-md border border-[#E4E4E7] dark:border-[#20252D] shadow-lg text-[#0F172A] dark:text-[#F2F4F7] p-2 space-y-1.5 text-[10.5px] select-none"
+      >
+        {/* Slim header */}
+        <div className="flex items-center justify-between gap-1">
+          <div className="flex items-center gap-1 min-w-0">
+            <Sigma className="h-3 w-3 stroke-[1.75] text-[#526071] dark:text-[#929BA9] shrink-0" />
+            <span className="font-semibold text-[10.5px] truncate">{tr('Total', 'Total')}</span>
+            <span className="text-[9.5px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] truncate">
+              {cleanTicker}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onToggleExpanded}
+            aria-label={tr('Tutup detail total', 'Close total detail')}
+            className="inline-flex items-center justify-center h-5 w-5 rounded text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer shrink-0"
+          >
+            <ChevronDown className="h-3 w-3 stroke-[1.75]" />
+          </button>
+        </div>
+
+        {/* Single-line KPI */}
+        <div className="flex items-baseline justify-between gap-2 font-mono-numbers tabular-nums">
+          <span
+            className={`text-[15px] font-bold leading-none ${
+              hasAnyData ? toneForNumber(totalUsd) : 'text-[#526071] dark:text-[#929BA9]'
+            }`}
+          >
+            {hasAnyData ? formatUsdProfit(totalUsd) : '—'}
+          </span>
+          {hasAnyData && (
+            <span className="text-[9.5px] text-[#526071] dark:text-[#929BA9]">
+              WR {combinedWr !== null ? `${combinedWr.toFixed(0)}%` : '—'} ·{' '}
+              <span className={toneForNumber(totalR)}>
+                {totalR > 0 ? `+${totalR}R` : `${totalR}R`}
+              </span>
+            </span>
+          )}
+        </div>
+
+        {/* Compact 2-row breakdown */}
+        <div className="divide-y divide-[#E4E4E7]/80 dark:divide-[#20252D]/80 border-t border-[#E4E4E7]/80 dark:border-[#20252D]/80">
+          {renderCompactRow('SMC', smcRow)}
+          {renderCompactRow('SNR', snrRow)}
+        </div>
+      </div>
+    );
+  }
 
   if (collapsed) {
     return (

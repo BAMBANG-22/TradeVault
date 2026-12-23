@@ -3,18 +3,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReplayState, Vela } from '@luxalgo/vela';
 import { VelaWorkspace, type VelaWorkspaceOptions } from '@luxalgo/vela/workspace';
 import {
   Activity,
   AlertTriangle,
+  ChevronDown,
+  ChevronUp,
   Clock,
   CloudDownload,
   CloudUpload,
   Database,
+  GripVertical,
   Layers,
   Loader2,
+  LocateFixed,
   Lock,
   Pause,
   Play,
@@ -137,6 +141,15 @@ const VELA_FEED_STORAGE_KEY = 'tradevault_vela_beta_feed_v1';
 const VELA_SESSIONS_STORAGE_KEY = 'tradevault_vela_beta_sessions_v1';
 const VELA_SESSIONS_CONFIG_STORAGE_KEY = 'tradevault_vela_beta_sessions_config_v1';
 const VELA_WORKSPACE_PERSIST_KEY = 'tradevault_vela_beta_workspace_v1';
+const VELA_HUD_DOCK_POS_STORAGE_KEY = 'tradevault_vela_hud_dock_pos_v1';
+const VELA_HUD_DOCK_MIGRATION_KEY = 'tradevault_vela_hud_dock_v1';
+const HUD_DOCK_EDGE_PADDING_PX = 6;
+const HUD_DOCK_DRAG_THRESHOLD_PX = 6;
+
+interface HudDockPosition {
+  x: number;
+  y: number;
+}
 
 type VelaNativeBackend = NonNullable<VelaWorkspaceOptions['nativeBackend']>;
 type QuickLayoutId = '1' | '2h' | '4';
@@ -193,6 +206,10 @@ export interface VelaBetaChartViewProps {
   interval: string;
   isDark: boolean;
   isEn: boolean;
+  isImmersive?: boolean;
+  headerHidden?: boolean;
+  onToggleHeaderHidden?: () => void;
+  onReplayActiveChange?: (active: boolean) => void;
   onSwitchToLive: () => void;
 }
 
@@ -214,6 +231,36 @@ function saveBackend(backend: VelaNativeBackend): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(VELA_BACKEND_STORAGE_KEY, backend);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadSavedHudDockPos(): HudDockPosition | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(VELA_HUD_DOCK_POS_STORAGE_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw) as Partial<HudDockPosition>;
+    if (
+      typeof p?.x === 'number' &&
+      Number.isFinite(p.x) &&
+      typeof p?.y === 'number' &&
+      Number.isFinite(p.y)
+    ) {
+      return { x: Math.round(p.x), y: Math.round(p.y) };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function saveHudDockPos(pos: HudDockPosition | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (pos === null) window.localStorage.removeItem(VELA_HUD_DOCK_POS_STORAGE_KEY);
+    else window.localStorage.setItem(VELA_HUD_DOCK_POS_STORAGE_KEY, JSON.stringify(pos));
   } catch {
     // ignore storage errors
   }
@@ -405,6 +452,10 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   interval,
   isDark,
   isEn,
+  isImmersive = false,
+  headerHidden = false,
+  onToggleHeaderHidden,
+  onReplayActiveChange,
   onSwitchToLive,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -491,6 +542,167 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     saveCombinedHudEnabled(next);
     setCombinedHudEnabled(next);
   };
+  const [activeHudDetail, setActiveHudDetail] = useState<'smc' | 'snr' | 'total' | null>(null);
+  const [hudDockPos, setHudDockPos] = useState<HudDockPosition | null>(() => loadSavedHudDockPos());
+  const [isHudDockDragging, setIsHudDockDragging] = useState<boolean>(false);
+  const hudDockRef = useRef<HTMLDivElement | null>(null);
+  const hudDockPosRef = useRef<HudDockPosition | null>(hudDockPos);
+  hudDockPosRef.current = hudDockPos;
+  const hudDockDragCleanupRef = useRef<(() => void) | null>(null);
+  const hudDockJustDraggedRef = useRef<boolean>(false);
+
+  // One-time upgrade so users who hid old bulky HUD cards see the new minimal pill dock
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (window.localStorage.getItem(VELA_HUD_DOCK_MIGRATION_KEY) === '1') return;
+      window.localStorage.setItem(VELA_HUD_DOCK_MIGRATION_KEY, '1');
+      if (!smcSnrSettingsRef.current.showWrHud) {
+        const nextSmc = { ...smcSnrSettingsRef.current, showWrHud: true };
+        saveVelaSmcSnrSettings(nextSmc);
+        setSmcSnrSettings(nextSmc);
+      }
+      if (!snrSndSettingsRef.current.showWrHud) {
+        const nextSnr = { ...snrSndSettingsRef.current, showWrHud: true };
+        saveVelaSnrSndSettings(nextSnr);
+        setSnrSndSettings(nextSnr);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const clampHudDockPosition = useCallback((x: number, y: number): HudDockPosition => {
+    const dockEl = hudDockRef.current;
+    const parentEl = dockEl?.parentElement;
+    if (!dockEl || !parentEl || parentEl.clientWidth === 0 || parentEl.clientHeight === 0) {
+      return {
+        x: Math.max(HUD_DOCK_EDGE_PADDING_PX, Math.round(x)),
+        y: Math.max(HUD_DOCK_EDGE_PADDING_PX, Math.round(y)),
+      };
+    }
+    const maxX = Math.max(
+      HUD_DOCK_EDGE_PADDING_PX,
+      parentEl.clientWidth - dockEl.offsetWidth - HUD_DOCK_EDGE_PADDING_PX
+    );
+    const maxY = Math.max(
+      HUD_DOCK_EDGE_PADDING_PX,
+      parentEl.clientHeight - dockEl.offsetHeight - HUD_DOCK_EDGE_PADDING_PX
+    );
+    return {
+      x: Math.round(Math.min(maxX, Math.max(HUD_DOCK_EDGE_PADDING_PX, x))),
+      y: Math.round(Math.min(maxY, Math.max(HUD_DOCK_EDGE_PADDING_PX, y))),
+    };
+  }, []);
+
+  const handleResetHudDockPos = useCallback(() => {
+    setHudDockPos(null);
+    saveHudDockPos(null);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (hudDockPos === null) return;
+    const clamped = clampHudDockPosition(hudDockPos.x, hudDockPos.y);
+    if (clamped.x !== hudDockPos.x || clamped.y !== hudDockPos.y) {
+      setHudDockPos(clamped);
+      saveHudDockPos(clamped);
+    }
+  }, [activeHudDetail, smcSnrEnabled, snrSndEnabled, combinedHudEnabled, hudDockPos, clampHudDockPosition]);
+
+  useEffect(() => {
+    const parentEl = hudDockRef.current?.parentElement;
+    if (!parentEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      const current = hudDockPosRef.current;
+      if (!current) return;
+      const clamped = clampHudDockPosition(current.x, current.y);
+      if (clamped.x !== current.x || clamped.y !== current.y) {
+        setHudDockPos(clamped);
+        saveHudDockPos(clamped);
+      }
+    });
+    ro.observe(parentEl);
+    return () => ro.disconnect();
+  }, [clampHudDockPosition]);
+
+  useEffect(() => {
+    return () => {
+      hudDockDragCleanupRef.current?.();
+      hudDockDragCleanupRef.current = null;
+    };
+  }, []);
+
+  const handleHudDockPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const dockEl = hudDockRef.current;
+      const parentEl = dockEl?.parentElement;
+      if (!dockEl || !parentEl) return;
+
+      const curPos = hudDockPosRef.current;
+      let originX: number;
+      let originY: number;
+      if (curPos) {
+        originX = curPos.x;
+        originY = curPos.y;
+      } else {
+        const dr = dockEl.getBoundingClientRect();
+        const pr = parentEl.getBoundingClientRect();
+        originX = dr.left - pr.left;
+        originY = dr.top - pr.top;
+      }
+
+      const pointerId = e.pointerId;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let moved = false;
+      let latestPos: HudDockPosition | null = curPos;
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onEnd);
+        window.removeEventListener('pointercancel', onEnd);
+        hudDockDragCleanupRef.current = null;
+      };
+
+      const onMove = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (!moved && Math.hypot(dx, dy) >= HUD_DOCK_DRAG_THRESHOLD_PX) {
+          moved = true;
+          hudDockJustDraggedRef.current = true;
+          setIsHudDockDragging(true);
+        }
+        if (moved) {
+          ev.preventDefault();
+          latestPos = clampHudDockPosition(originX + dx, originY + dy);
+          setHudDockPos(latestPos);
+        }
+      };
+
+      const onEnd = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        cleanup();
+        setIsHudDockDragging(false);
+        if (moved && latestPos) {
+          saveHudDockPos(latestPos);
+          window.setTimeout(() => {
+            hudDockJustDraggedRef.current = false;
+          }, 80);
+        } else {
+          hudDockJustDraggedRef.current = false;
+        }
+      };
+
+      hudDockDragCleanupRef.current?.();
+      window.addEventListener('pointermove', onMove, { passive: false });
+      window.addEventListener('pointerup', onEnd);
+      window.addEventListener('pointercancel', onEnd);
+      hudDockDragCleanupRef.current = cleanup;
+    },
+    [clampHudDockPosition]
+  );
 
   // 6-Month IndexedDB Archive state
   const [historySummary, setHistorySummary] = useState<VelaHistorySummary | null>(null);
@@ -520,6 +732,28 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   const [replaySpeedMs, setReplaySpeedMs] = useState<number>(900);
   const [replayState, setReplayState] = useState<ReplayState>(INITIAL_REPLAY_STATE);
   const [replayMessage, setReplayMessage] = useState<string | null>(null);
+  const [replayToolsOpen, setReplayToolsOpen] = useState<boolean>(false);
+  const [speedPopoverOpen, setSpeedPopoverOpen] = useState<boolean>(false);
+  const [idleToolsCollapsed, setIdleToolsCollapsed] = useState<boolean>(false);
+
+  const currentReplaySpeedLabel = useMemo(
+    () => REPLAY_SPEEDS.find((s) => s.ms === replaySpeedMs)?.label ?? '1x',
+    [replaySpeedMs]
+  );
+
+  useEffect(() => {
+    onReplayActiveChange?.(replayState.active);
+    if (!replayState.active) {
+      setReplayToolsOpen(false);
+      setSpeedPopoverOpen(false);
+    }
+  }, [replayState.active, onReplayActiveChange]);
+
+  useEffect(() => {
+    if (!isImmersive && idleToolsCollapsed) {
+      setIdleToolsCollapsed(false);
+    }
+  }, [isImmersive, idleToolsCollapsed]);
 
   const followLockRef = useRef<boolean>(followLock);
   followLockRef.current = followLock;
@@ -1780,243 +2014,515 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       className="absolute inset-0 z-15 flex flex-col w-full h-full min-h-0 min-w-0 bg-white dark:bg-[#050607] text-[#0F172A] dark:text-[#F2F4F7] overflow-hidden"
       style={{ touchAction: 'auto' }}
     >
-      {/* Minimalist Architectural Workspace Strip */}
-      <div
-        data-testid="vela-beta-control-strip"
-        className="shrink-0 h-9 px-3 sm:px-4 bg-[#FAFAFA] dark:bg-[#0C0F14] border-b border-[#E4E4E7] dark:border-[#20252D] flex items-center justify-between gap-2 text-xs select-none"
-      >
-        {/* Left: Quiet Unboxed Feed Metadata */}
-        <div
-          data-testid="vela-beta-feed-status"
-          className="flex items-center gap-1.5 min-w-0 text-[11px] text-[#526071] dark:text-[#929BA9] truncate"
-          title={
-            feedStatus
-              ? `${feedStatus.ticker} (${feedStatus.timeframe}) · ${feedCaption.source}${feedStatus.note ? ` · ${feedStatus.note}` : ''}`
-              : undefined
-          }
-        >
-          <span
-            className={`font-medium truncate ${
-              feedCaption.isError
-                ? 'text-[#E11D48] dark:text-[#E05260]'
-                : 'text-[#0F172A] dark:text-[#F2F4F7]'
-            }`}
-          >
-            {feedCaption.source}
-          </span>
-          {feedCaption.detail && (
-            <>
-              <span aria-hidden="true" className="text-[#CBD5E1] dark:text-[#333B48]">
-                ·
-              </span>
-              <span className="font-mono-numbers tabular-nums whitespace-nowrap">
-                {feedCaption.detail}
-              </span>
-            </>
-          )}
-          {feedStatus?.ticker && (
-            <span className="hidden sm:inline font-mono-numbers tabular-nums text-[#94A3B8] dark:text-[#64748B] truncate">
-              · {feedStatus.ticker}
-            </span>
-          )}
-        </div>
-
-        {/* Right: Focused Monochrome Action Controls */}
-        <div className="flex items-center gap-1.5 shrink-0 max-w-[78%] overflow-x-auto no-scrollbar">
-          {/* SMC Indicator Split Toggle + Settings */}
-          <div className="inline-flex items-center h-7 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden shrink-0">
-            <button
-              type="button"
-              data-testid="vela-smc-snr-toggle"
-              onClick={handleToggleSmcSnr}
-              title={tr(
-                'Tampilkan atau sembunyikan indikator SMC (OB M15/M5 & FVG), kotak posisi RR & Win Rate',
-                'Toggle Pure SMC (M15/M5 OB & FVG), RR position boxes & Win Rate overlay'
-              )}
-              className={`inline-flex items-center gap-1 h-full px-2 text-[11px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
-                smcSnrEnabled
-                  ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
-                  : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-              }`}
-            >
-              <Layers className="h-3 w-3 stroke-[1.75] shrink-0" />
-              <span>SMC</span>
-            </button>
-            <button
-              type="button"
-              data-testid="vela-smc-snr-settings-button"
-              onClick={() => {
-                setWorkspaceOptionsOpen(false);
-                setSessionSettingsOpen(false);
-                setSnrSndSettingsOpen(false);
-                setSmcSnrSettingsOpen((prev) => !prev);
-              }}
-              aria-label={tr('Pengaturan SMC & kelola sinyal', 'SMC settings & signal manager')}
-              title={tr(
-                'Filter Tier A+/B/HR, warna, target TP2, Replay WR & hapus sinyal manual',
-                'Filter A+/B/HR tiers, colors, TP2 target, Replay WR & delete signals'
-              )}
-              className={`inline-flex items-center justify-center h-full w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
-                smcSnrSettingsOpen
-                  ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
-                  : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
-              }`}
-            >
-              <Settings2 className="h-3 w-3 stroke-[1.75]" />
-            </button>
-          </div>
-
-          {/* Standalone SNR/SND Indicator Split Toggle + Settings */}
-          <div className="inline-flex items-center h-7 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden shrink-0">
-            <button
-              type="button"
-              data-testid="vela-snr-snd-toggle"
-              onClick={handleToggleSnrSnd}
-              title={tr(
-                'Indikator SNR/SND terpisah (Support/Resistance, RBS/SBR, SFP & WR sendiri)',
-                'Standalone SNR/SND indicator (S/R zones, RBS/SBR flips, SFP & separate WR)'
-              )}
-              className={`inline-flex items-center gap-1 h-full px-2 text-[11px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
-                snrSndEnabled
-                  ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
-                  : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-              }`}
-            >
-              <Activity className="h-3 w-3 stroke-[1.75] shrink-0" />
-              <span>SNR</span>
-            </button>
-            <button
-              type="button"
-              data-testid="vela-snr-snd-settings-button"
-              onClick={() => {
-                setWorkspaceOptionsOpen(false);
-                setSessionSettingsOpen(false);
-                setSmcSnrSettingsOpen(false);
-                setSnrSndSettingsOpen((prev) => !prev);
-              }}
-              aria-label={tr('Pengaturan SNR/SND & kelola sinyal', 'SNR/SND settings & signal manager')}
-              title={tr(
-                'Atur Bounce/Flip/SFP, minimal sentuhan, filter sideways & WR SNR',
-                'Configure Bounce/Flip/SFP, min touches, sideways filter & SNR WR'
-              )}
-              className={`inline-flex items-center justify-center h-full w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
-                snrSndSettingsOpen
-                  ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
-                  : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
-              }`}
-            >
-              <Settings2 className="h-3 w-3 stroke-[1.75]" />
-            </button>
-          </div>
-
-          {/* Trading Sessions Split Toggle + Settings */}
-          <div className="inline-flex items-center h-7 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden shrink-0">
-            <button
-              type="button"
-              data-testid="vela-sessions-toggle"
-              onClick={handleToggleSessions}
-              title={tr(
-                'Tampilkan atau sembunyikan kotak sesi Asia, London & New York',
-                'Toggle Asia, London & New York session boxes'
-              )}
-              className={`inline-flex items-center gap-1 h-full px-2 text-[11px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
-                sessionsEnabled
-                  ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
-                  : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-              }`}
-            >
-              <Clock className="h-3 w-3 stroke-[1.75] shrink-0" />
-              <span className="hidden xs:inline">{tr('Sesi', 'Sessions')}</span>
-            </button>
-            <button
-              type="button"
-              data-testid="vela-sessions-settings-button"
-              onClick={() => {
-                setWorkspaceOptionsOpen(false);
-                setSmcSnrSettingsOpen(false);
-                setSnrSndSettingsOpen(false);
-                setSessionSettingsOpen((prev) => !prev);
-              }}
-              aria-label={tr('Pengaturan kotak sesi', 'Session box settings')}
-              title={tr(
-                'Atur warna, opacity, garis tepi & jam WIB kotak sesi',
-                'Customize session box colors, opacity, borders & WIB hours'
-              )}
-              className={`inline-flex items-center justify-center h-full w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
-                sessionSettingsOpen
-                  ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
-                  : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
-              }`}
-            >
-              <Settings2 className="h-3 w-3 stroke-[1.75]" />
-            </button>
-          </div>
-
-          {/* Standalone Combined Profit HUD Toggle */}
-          <button
-            type="button"
-            data-testid="vela-combined-hud-toggle"
-            onClick={handleToggleCombinedHud}
-            title={tr(
-              'Tampilkan atau sembunyikan HUD Profit Gabungan (SMC + SNR)',
-              'Toggle standalone Combined Profit HUD (SMC + SNR)'
-            )}
-            className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
-              combinedHudEnabled
-                ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
-                : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-            }`}
-          >
-            <Sigma className="h-3 w-3 stroke-[1.75] shrink-0" />
-            <span>Total</span>
-          </button>
-
-          {/* Bar Replay Toggle */}
-          <button
-            type="button"
-            data-testid="vela-replay-toggle"
-            onClick={handleToggleReplayPanel}
-            title={tr('Buka kontrol Bar Replay', 'Open Bar Replay controls')}
-            className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
-              replayPanelOpen || replayState.active
-                ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
-                : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-            }`}
-          >
-            <Scissors className="h-3 w-3 stroke-[1.75] shrink-0" />
-            <span>Replay</span>
-          </button>
-
-          {/* Workspace Options Popover Trigger */}
-          <button
-            type="button"
-            data-testid="vela-workspace-options-button"
-            onClick={() => {
-              setSessionSettingsOpen(false);
-              setSmcSnrSettingsOpen(false);
-              setWorkspaceOptionsOpen((prev) => !prev);
-            }}
-            aria-label={tr('Opsi Workspace Vela', 'Vela Workspace Options')}
-            aria-expanded={workspaceOptionsOpen}
-            title={tr('Sumber Data, Arsip 6 Bulan, Multi-Chart & Renderer', 'Data Feed, 6M Archive, Multi-Chart & Renderer')}
-            className={`inline-flex items-center justify-center h-7 w-7 rounded-lg border transition-colors cursor-pointer touch-manipulation ${
-              workspaceOptionsOpen
-                ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
-                : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-            }`}
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5 stroke-[1.75]" />
-          </button>
-        </div>
-      </div>
-
-      {/* Bar Replay Transport Strip (Compact single-scroll controls + status) */}
-      {(replayPanelOpen || replayState.active) && (
+      {/* Active Replay Single-Line Transport Dock (Strictly 1 crisp row on mobile & desktop) */}
+      {replayState.active && (
         <div
           data-testid="vela-replay-toolbar"
-          className="shrink-0 px-3 sm:px-4 py-1.5 bg-white dark:bg-[#0B0D11] border-b border-[#E4E4E7] dark:border-[#20252D] flex flex-col lg:flex-row lg:items-center lg:justify-between gap-1.5 text-[11px] select-none"
+          className="relative shrink-0 h-9 px-2 sm:px-3 bg-white dark:bg-[#0B0D11] border-b border-[#E4E4E7] dark:border-[#20252D] flex items-center justify-between gap-1.5 text-[11px] select-none z-25"
         >
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+          {/* Left: Optional restore header, Play/Pause, +1, Speed */}
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            {headerHidden && onToggleHeaderHidden && (
+              <button
+                type="button"
+                data-testid="vela-replay-show-header"
+                onClick={onToggleHeaderHidden}
+                aria-label={tr('Tampilkan bar atas', 'Show top bar')}
+                title={tr('Tampilkan bar pair & mode chart', 'Show pair & mode header')}
+                className="inline-flex items-center justify-center h-7 w-6 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer touch-manipulation shrink-0"
+              >
+                <ChevronDown className="h-3.5 w-3.5 stroke-[1.75]" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="vela-replay-play-pause"
+              onClick={handleReplayPlayPause}
+              aria-label={replayState.playing ? 'Pause' : 'Play'}
+              className="inline-flex items-center justify-center gap-1 h-7 w-8 sm:w-auto sm:px-2.5 rounded-lg bg-[#0F172A] hover:bg-[#1E293B] text-white dark:bg-[#F2F4F7] dark:hover:bg-white dark:text-[#050607] font-medium cursor-pointer touch-manipulation whitespace-nowrap shrink-0"
+            >
+              {replayState.playing ? (
+                <>
+                  <Pause className="h-3.5 w-3.5 stroke-[1.75]" />
+                  <span className="hidden sm:inline">Pause</span>
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5 stroke-[1.75]" />
+                  <span className="hidden sm:inline">Play</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="vela-replay-step"
+              onClick={handleReplayStep}
+              className="inline-flex items-center gap-0.5 h-7 px-1.5 sm:px-2 rounded-lg bg-[#FAFAFA] dark:bg-[#101318] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] border border-[#E4E4E7] dark:border-[#20252D] text-[#0F172A] dark:text-[#F2F4F7] font-mono-numbers tabular-nums font-medium cursor-pointer touch-manipulation shrink-0"
+              title={tr('Maju 1 candle berikutnya', 'Step forward 1 bar')}
+            >
+              <SkipForward className="h-3 w-3 stroke-[1.75]" />
+              <span>+1</span>
+            </button>
+
+            {/* Mobile compact speed dropdown button */}
+            <button
+              type="button"
+              data-testid="vela-replay-speed-toggle"
+              onClick={() => setSpeedPopoverOpen((prev) => !prev)}
+              aria-expanded={speedPopoverOpen}
+              aria-label={tr('Kecepatan replay', 'Replay speed')}
+              className={`md:hidden inline-flex items-center gap-0.5 h-7 px-1.5 rounded-lg border font-mono-numbers tabular-nums text-[10.5px] font-medium cursor-pointer touch-manipulation shrink-0 transition-colors ${
+                speedPopoverOpen
+                  ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+                  : 'bg-[#FAFAFA] dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#0F172A] dark:text-[#F2F4F7]'
+              }`}
+            >
+              <span>{currentReplaySpeedLabel}</span>
+              <ChevronDown className="h-2.5 w-2.5 stroke-[2]" />
+            </button>
+
+            {/* Desktop/tablet inline speed segmented strip */}
+            <div className="hidden md:flex items-center p-0.5 rounded-lg bg-[#F4F4F5] dark:bg-[#050607] border border-[#E4E4E7] dark:border-[#20252D] shrink-0">
+              {REPLAY_SPEEDS.map((spd) => (
+                <button
+                  key={spd.label}
+                  type="button"
+                  onClick={() => handleReplaySpeedChange(spd.ms)}
+                  className={`h-6 px-2 rounded-md text-[10px] font-medium font-mono-numbers tabular-nums cursor-pointer touch-manipulation transition-colors ${
+                    replaySpeedMs === spd.ms
+                      ? 'bg-white dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7] shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none'
+                      : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                  }`}
+                >
+                  {spd.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Middle: Compact replay progress */}
+          <div className="flex items-center gap-1 min-w-0 font-mono-numbers tabular-nums text-[10px] sm:text-[11px] text-[#526071] dark:text-[#929BA9]">
+            <span className="hidden sm:inline font-medium text-[#0F172A] dark:text-[#F2F4F7] whitespace-nowrap truncate">
+              {formatReplayCursorWib(replayState.cursorTime, isEn)}
+            </span>
+            <span aria-hidden="true" className="hidden sm:inline">
+              ·
+            </span>
+            <span className="whitespace-nowrap sm:hidden">{replayState.remaining}b</span>
+            <span className="whitespace-nowrap hidden sm:inline">
+              {tr(`Sisa ${replayState.remaining} bar`, `${replayState.remaining} bars left`)}
+            </span>
+          </div>
+
+          {/* Right: Follow lock (+ desktop zoom), Tools drawer toggle, Stop */}
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            <div className="inline-flex items-center h-7 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] overflow-hidden shrink-0">
+              <button
+                type="button"
+                data-testid="vela-replay-follow-lock"
+                onClick={handleToggleFollowLock}
+                aria-label={tr('Kunci ikuti candle aktif', 'Follow active candle lock')}
+                title={
+                  followLock
+                    ? tr(
+                        'Kamera terkunci mengikuti candle aktif. Ketuk untuk pan bebas.',
+                        'Camera locked to active bar. Tap for free pan.'
+                      )
+                    : tr(
+                        'Aktifkan kunci kamera mengikuti candle aktif',
+                        'Enable camera follow lock on active bar'
+                      )
+                }
+                className={`inline-flex items-center justify-center gap-1 h-full w-7 sm:w-auto sm:px-2 text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
+                  followLock
+                    ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                }`}
+              >
+                {followLock ? (
+                  <Lock className="h-3 w-3 stroke-[1.75] shrink-0" />
+                ) : (
+                  <Unlock className="h-3 w-3 stroke-[1.75] shrink-0" />
+                )}
+                <span className="hidden sm:inline">Follow</span>
+              </button>
+              <button
+                type="button"
+                data-testid="vela-replay-zoom-out"
+                onClick={() => handleFollowZoom(1.28)}
+                aria-label={tr('Perkecil candle', 'Zoom out candles')}
+                title={tr('Zoom out candle', 'Zoom out candles')}
+                className="hidden sm:inline-flex items-center justify-center h-full w-6 border-l border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] cursor-pointer touch-manipulation"
+              >
+                <ZoomOut className="h-3 w-3 stroke-[1.75]" />
+              </button>
+              <button
+                type="button"
+                data-testid="vela-replay-zoom-in"
+                onClick={() => handleFollowZoom(0.78)}
+                aria-label={tr('Perbesar candle', 'Zoom in candles')}
+                title={tr('Zoom in candle', 'Zoom in candles')}
+                className="hidden sm:inline-flex items-center justify-center h-full w-6 border-l border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] cursor-pointer touch-manipulation"
+              >
+                <ZoomIn className="h-3 w-3 stroke-[1.75]" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              data-testid="vela-replay-tools-toggle"
+              onClick={() => {
+                setSpeedPopoverOpen(false);
+                setReplayToolsOpen((prev) => !prev);
+              }}
+              aria-expanded={replayToolsOpen}
+              aria-label={tr('Tampilkan alat indikator & waktu', 'Toggle indicator tools & time')}
+              title={tr('Buka SMC / SNR / Sesi / Total / Pilih Candle', 'Show SMC / SNR / Sessions / Total / Pick Bar')}
+              className={`inline-flex items-center justify-center h-7 w-7 rounded-lg border transition-colors cursor-pointer touch-manipulation shrink-0 ${
+                replayToolsOpen
+                  ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+                  : 'bg-[#FAFAFA] dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+              }`}
+            >
+              <SlidersHorizontal className="h-3 w-3 stroke-[1.75]" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="vela-replay-stop"
+              onClick={handleReplayStop}
+              aria-label={tr('Selesai Replay', 'Stop Replay')}
+              className="inline-flex items-center justify-center gap-1 h-7 w-7 sm:w-auto sm:px-2 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-[#E11D48] dark:text-[#E05260] font-medium cursor-pointer touch-manipulation whitespace-nowrap shrink-0"
+            >
+              <Square className="h-2.5 w-2.5 fill-current" />
+              <span className="hidden sm:inline">{tr('Stop', 'Stop')}</span>
+            </button>
+          </div>
+
+          {/* Mobile Speed Picker Popover */}
+          {speedPopoverOpen && (
+            <div className="md:hidden absolute top-full left-2 right-2 mt-1 z-30 p-1 rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-lg flex items-center justify-between gap-0.5">
+              {REPLAY_SPEEDS.map((spd) => (
+                <button
+                  key={spd.label}
+                  type="button"
+                  onClick={() => {
+                    handleReplaySpeedChange(spd.ms);
+                    setSpeedPopoverOpen(false);
+                  }}
+                  className={`flex-1 h-7 rounded-lg text-[10.5px] font-medium font-mono-numbers tabular-nums cursor-pointer touch-manipulation transition-colors ${
+                    replaySpeedMs === spd.ms
+                      ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
+                      : 'text-[#526071] dark:text-[#929BA9] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
+                  }`}
+                >
+                  {spd.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Minimalist Architectural Workspace Strip (shown when idle & not collapsed, or expanded via Tools button in active Replay) */}
+      {((!replayState.active && !idleToolsCollapsed) || (replayState.active && replayToolsOpen)) && (
+        <div
+          data-testid="vela-beta-control-strip"
+          className="shrink-0 h-8 px-2.5 sm:px-4 bg-[#FAFAFA] dark:bg-[#0C0F14] border-b border-[#E4E4E7] dark:border-[#20252D] flex items-center justify-between gap-2 text-xs select-none"
+        >
+          {/* Left: Quiet Unboxed Feed Metadata (desktop/tablet only when idle so mobile buttons never clip) */}
+          <div
+            data-testid="vela-beta-feed-status"
+            className="hidden sm:flex items-center gap-1.5 min-w-0 text-[11px] text-[#526071] dark:text-[#929BA9] truncate"
+            title={
+              feedStatus
+                ? `${feedStatus.ticker} (${feedStatus.timeframe}) · ${feedCaption.source}${feedStatus.note ? ` · ${feedStatus.note}` : ''}`
+                : undefined
+            }
+          >
+            <span
+              className={`font-medium truncate ${
+                feedCaption.isError
+                  ? 'text-[#E11D48] dark:text-[#E05260]'
+                  : 'text-[#0F172A] dark:text-[#F2F4F7]'
+              }`}
+            >
+              {feedCaption.source}
+            </span>
+            {feedCaption.detail && (
+              <>
+                <span aria-hidden="true" className="text-[#CBD5E1] dark:text-[#333B48]">
+                  ·
+                </span>
+                <span className="font-mono-numbers tabular-nums whitespace-nowrap">
+                  {feedCaption.detail}
+                </span>
+              </>
+            )}
+            {feedStatus?.ticker && (
+              <span className="hidden md:inline font-mono-numbers tabular-nums text-[#94A3B8] dark:text-[#64748B] truncate">
+                · {feedStatus.ticker}
+              </span>
+            )}
+          </div>
+
+          {/* Right/Full on mobile: Focused Monochrome Action Controls */}
+          <div className="flex items-center justify-start sm:justify-end gap-1.5 w-full sm:w-auto overflow-x-auto no-scrollbar">
+            {/* SMC Indicator Split Toggle + Settings */}
+            <div className="inline-flex items-center h-6 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden shrink-0">
+              <button
+                type="button"
+                data-testid="vela-smc-snr-toggle"
+                onClick={handleToggleSmcSnr}
+                title={tr(
+                  'Tampilkan atau sembunyikan indikator SMC (OB M15/M5 & FVG), kotak posisi RR & Win Rate',
+                  'Toggle Pure SMC (M15/M5 OB & FVG), RR position boxes & Win Rate overlay'
+                )}
+                className={`inline-flex items-center gap-1 h-full px-1.5 sm:px-2 text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
+                  smcSnrEnabled
+                    ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                }`}
+              >
+                <Layers className="h-3 w-3 stroke-[1.75] shrink-0" />
+                <span>SMC</span>
+              </button>
+              <button
+                type="button"
+                data-testid="vela-smc-snr-settings-button"
+                onClick={() => {
+                  setWorkspaceOptionsOpen(false);
+                  setSessionSettingsOpen(false);
+                  setSnrSndSettingsOpen(false);
+                  setSmcSnrSettingsOpen((prev) => !prev);
+                }}
+                aria-label={tr('Pengaturan SMC & kelola sinyal', 'SMC settings & signal manager')}
+                title={tr(
+                  'Filter Tier A+/B/HR, warna, target TP2, Replay WR & hapus sinyal manual',
+                  'Filter A+/B/HR tiers, colors, TP2 target, Replay WR & delete signals'
+                )}
+                className={`inline-flex items-center justify-center h-full w-5 sm:w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
+                  smcSnrSettingsOpen
+                    ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
+                }`}
+              >
+                <Settings2 className="h-3 w-3 stroke-[1.75]" />
+              </button>
+            </div>
+
+            {/* Standalone SNR/SND Indicator Split Toggle + Settings */}
+            <div className="inline-flex items-center h-6 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden shrink-0">
+              <button
+                type="button"
+                data-testid="vela-snr-snd-toggle"
+                onClick={handleToggleSnrSnd}
+                title={tr(
+                  'Indikator SNR/SND terpisah (Support/Resistance, RBS/SBR, SFP & WR sendiri)',
+                  'Standalone SNR/SND indicator (S/R zones, RBS/SBR flips, SFP & separate WR)'
+                )}
+                className={`inline-flex items-center gap-1 h-full px-1.5 sm:px-2 text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
+                  snrSndEnabled
+                    ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                }`}
+              >
+                <Activity className="h-3 w-3 stroke-[1.75] shrink-0" />
+                <span>SNR</span>
+              </button>
+              <button
+                type="button"
+                data-testid="vela-snr-snd-settings-button"
+                onClick={() => {
+                  setWorkspaceOptionsOpen(false);
+                  setSessionSettingsOpen(false);
+                  setSmcSnrSettingsOpen(false);
+                  setSnrSndSettingsOpen((prev) => !prev);
+                }}
+                aria-label={tr('Pengaturan SNR/SND & kelola sinyal', 'SNR/SND settings & signal manager')}
+                title={tr(
+                  'Atur Bounce/Flip/SFP, minimal sentuhan, filter sideways & WR SNR',
+                  'Configure Bounce/Flip/SFP, min touches, sideways filter & SNR WR'
+                )}
+                className={`inline-flex items-center justify-center h-full w-5 sm:w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
+                  snrSndSettingsOpen
+                    ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
+                }`}
+              >
+                <Settings2 className="h-3 w-3 stroke-[1.75]" />
+              </button>
+            </div>
+
+            {/* Trading Sessions Split Toggle + Settings */}
+            <div className="inline-flex items-center h-6 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden shrink-0">
+              <button
+                type="button"
+                data-testid="vela-sessions-toggle"
+                onClick={handleToggleSessions}
+                title={tr(
+                  'Tampilkan atau sembunyikan kotak sesi Asia, London & New York',
+                  'Toggle Asia, London & New York session boxes'
+                )}
+                className={`inline-flex items-center gap-1 h-full px-1.5 sm:px-2 text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
+                  sessionsEnabled
+                    ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                }`}
+              >
+                <Clock className="h-3 w-3 stroke-[1.75] shrink-0" />
+                <span className="hidden sm:inline">{tr('Sesi', 'Sessions')}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="vela-sessions-settings-button"
+                onClick={() => {
+                  setWorkspaceOptionsOpen(false);
+                  setSmcSnrSettingsOpen(false);
+                  setSnrSndSettingsOpen(false);
+                  setSessionSettingsOpen((prev) => !prev);
+                }}
+                aria-label={tr('Pengaturan kotak sesi', 'Session box settings')}
+                title={tr(
+                  'Atur warna, opacity, garis tepi & jam WIB kotak sesi',
+                  'Customize session box colors, opacity, borders & WIB hours'
+                )}
+                className={`inline-flex items-center justify-center h-full w-5 sm:w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
+                  sessionSettingsOpen
+                    ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
+                }`}
+              >
+                <Settings2 className="h-3 w-3 stroke-[1.75]" />
+              </button>
+            </div>
+
+            {/* Standalone Combined Profit HUD Toggle */}
+            <button
+              type="button"
+              data-testid="vela-combined-hud-toggle"
+              onClick={handleToggleCombinedHud}
+              title={tr(
+                'Tampilkan atau sembunyikan HUD Profit Gabungan (SMC + SNR)',
+                'Toggle standalone Combined Profit HUD (SMC + SNR)'
+              )}
+              className={`inline-flex items-center gap-1 h-6 px-1.5 sm:px-2 rounded-lg border text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
+                combinedHudEnabled
+                  ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+                  : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+              }`}
+            >
+              <Sigma className="h-3 w-3 stroke-[1.75] shrink-0" />
+              <span>Total</span>
+            </button>
+
+            {/* Bar Replay Toggle (idle) or Pick Candle (during active Replay tools drawer) */}
+            {!replayState.active ? (
+              <button
+                type="button"
+                data-testid="vela-replay-toggle"
+                onClick={handleToggleReplayPanel}
+                title={tr('Buka kontrol Bar Replay', 'Open Bar Replay controls')}
+                className={`inline-flex items-center gap-1 h-6 px-2 rounded-lg border text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
+                  replayPanelOpen
+                    ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+                    : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                }`}
+              >
+                <Scissors className="h-3 w-3 stroke-[1.75] shrink-0" />
+                <span>Replay</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="vela-replay-pick-bar"
+                onClick={() => {
+                  setReplayMessage(null);
+                  setIsPickingCutPoint((prev) => !prev);
+                }}
+                className={`inline-flex items-center gap-1 h-6 px-2 rounded-lg border text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
+                  isPickingCutPoint
+                    ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+                    : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
+                }`}
+              >
+                <Scissors className="h-3 w-3 stroke-[1.75] shrink-0" />
+                <span>{isPickingCutPoint ? tr('Tap...', 'Tap...') : tr('Pindah', 'Cut')}</span>
+              </button>
+            )}
+
+            {/* Workspace Options Popover Trigger */}
+            <button
+              type="button"
+              data-testid="vela-workspace-options-button"
+              onClick={() => {
+                setSessionSettingsOpen(false);
+                setSmcSnrSettingsOpen(false);
+                setWorkspaceOptionsOpen((prev) => !prev);
+              }}
+              aria-label={tr('Opsi Workspace Vela', 'Vela Workspace Options')}
+              aria-expanded={workspaceOptionsOpen}
+              title={tr('Sumber Data, Arsip 6 Bulan, Multi-Chart & Renderer', 'Data Feed, 6M Archive, Multi-Chart & Renderer')}
+              className={`inline-flex items-center justify-center h-6 w-6 rounded-lg border transition-colors cursor-pointer touch-manipulation shrink-0 ${
+                workspaceOptionsOpen
+                  ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+                  : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+              }`}
+            >
+              <SlidersHorizontal className="h-3 w-3 stroke-[1.75]" />
+            </button>
+
+            {/* Inline header-restore button when top header is hidden & toolbar is visible (zero overlap) */}
+            {headerHidden && onToggleHeaderHidden && !replayState.active && (
+              <button
+                type="button"
+                data-testid="chart-header-expand-btn"
+                onClick={onToggleHeaderHidden}
+                aria-label={tr('Tampilkan bar atas', 'Show top bar')}
+                title={tr('Tampilkan bar pair & mode chart', 'Show pair & mode header')}
+                className="inline-flex items-center gap-0.5 h-6 px-1.5 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-[10px] font-medium text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer touch-manipulation shrink-0"
+              >
+                <span className="hidden sm:inline">{normalizeVelaTickerKey(symbol)}</span>
+                <ChevronDown className="h-3 w-3 stroke-[1.75]" />
+              </button>
+            )}
+
+            {/* Collapse toolbar button in fullscreen idle mode */}
+            {isImmersive && !replayState.active && (
+              <button
+                type="button"
+                data-testid="vela-tools-collapse-btn"
+                onClick={() => setIdleToolsCollapsed(true)}
+                aria-label={tr('Sembunyikan toolbar', 'Hide toolbar')}
+                title={tr('Sembunyikan toolbar untuk chart lebih luas', 'Hide toolbar for more chart space')}
+                className="inline-flex items-center justify-center h-6 w-6 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer touch-manipulation shrink-0"
+              >
+                <ChevronUp className="h-3 w-3 stroke-[1.75]" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Compact mobile timestamp strip only when Replay Tools drawer is opened */}
+      {replayState.active && replayToolsOpen && (
+        <div className="sm:hidden shrink-0 px-2.5 py-1 bg-[#FAFAFA] dark:bg-[#0C0F14] border-b border-[#E4E4E7] dark:border-[#20252D] flex items-center justify-between text-[10px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+          <span className="font-medium text-[#0F172A] dark:text-[#F2F4F7]">
+            {formatReplayCursorWib(replayState.cursorTime, isEn)}
+          </span>
+          <span>{tr(`Sisa ${replayState.remaining} bar`, `${replayState.remaining} bars left`)}</span>
+        </div>
+      )}
+
+      {/* Pre-replay Pick Bar Strip (Single sleek row when choosing start point) */}
+      {replayPanelOpen && !replayState.active && (
+        <div
+          data-testid="vela-replay-toolbar"
+          className="shrink-0 px-2.5 sm:px-4 py-1 bg-white dark:bg-[#0B0D11] border-b border-[#E4E4E7] dark:border-[#20252D] flex items-center justify-between gap-1.5 text-[11px] select-none"
+        >
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar min-w-0">
             <button
               type="button"
               data-testid="vela-replay-pick-bar"
@@ -2024,7 +2530,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 setReplayMessage(null);
                 setIsPickingCutPoint((prev) => !prev);
               }}
-              className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg border font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
+              className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg border font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
                 isPickingCutPoint
                   ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
                   : 'bg-[#FAFAFA] dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
@@ -2038,215 +2544,99 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               </span>
             </button>
 
-            {!replayState.active && (
-              <div className="flex items-center gap-1 shrink-0">
-                <span className="text-[#526071] dark:text-[#929BA9] hidden md:inline mr-0.5">
-                  {tr('Potong:', 'Cut:')}
-                </span>
+            {[
+              { label: '50%', ratio: 0.5 },
+              { label: '75%', ratio: 0.75 },
+              { label: '88%', ratio: 0.88 },
+            ].map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                onClick={() => void handleQuickStartReplay(preset.ratio)}
+                className="h-7 px-2 rounded-lg bg-[#FAFAFA] dark:bg-[#101318] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] border border-[#E4E4E7] dark:border-[#20252D] text-[#0F172A] dark:text-[#F2F4F7] font-mono-numbers tabular-nums font-medium cursor-pointer touch-manipulation shrink-0"
+              >
+                {preset.label}
+              </button>
+            ))}
+
+            {historySummary && historySummary.coverageDays >= 10 && (
+              <>
+                <span className="text-[#CBD5E1] dark:text-[#333B48] mx-0.5 shrink-0">|</span>
                 {[
-                  { label: '50%', ratio: 0.5 },
-                  { label: '75%', ratio: 0.75 },
-                  { label: '88%', ratio: 0.88 },
-                ].map((preset) => (
+                  { label: tr('-7H', '-7D'), days: 7 },
+                  { label: tr('-30H', '-30D'), days: 30 },
+                  ...(historySummary.coverageDays >= 60
+                    ? [{ label: tr('-90H', '-90D'), days: 90 }]
+                    : []),
+                ].map((jump) => (
                   <button
-                    key={preset.label}
+                    key={jump.label}
                     type="button"
-                    onClick={() => void handleQuickStartReplay(preset.ratio)}
+                    onClick={() => void handleQuickJumpDaysReplay(jump.days)}
                     className="h-7 px-2 rounded-lg bg-[#FAFAFA] dark:bg-[#101318] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] border border-[#E4E4E7] dark:border-[#20252D] text-[#0F172A] dark:text-[#F2F4F7] font-mono-numbers tabular-nums font-medium cursor-pointer touch-manipulation shrink-0"
+                    title={tr(
+                      `Mulai Replay dari ${jump.days} hari ke belakang`,
+                      `Start Replay from ${jump.days} days ago`
+                    )}
                   >
-                    {preset.label}
+                    {jump.label}
                   </button>
                 ))}
-                {historySummary && historySummary.coverageDays >= 10 && (
-                  <>
-                    <span className="text-[#CBD5E1] dark:text-[#333B48] mx-0.5">|</span>
-                    {[
-                      { label: tr('-7H', '-7D'), days: 7 },
-                      { label: tr('-30H', '-30D'), days: 30 },
-                      ...(historySummary.coverageDays >= 60
-                        ? [{ label: tr('-90H', '-90D'), days: 90 }]
-                        : []),
-                    ].map((jump) => (
-                      <button
-                        key={jump.label}
-                        type="button"
-                        onClick={() => void handleQuickJumpDaysReplay(jump.days)}
-                        className="h-7 px-2 rounded-lg bg-[#FAFAFA] dark:bg-[#101318] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] border border-[#E4E4E7] dark:border-[#20252D] text-[#0F172A] dark:text-[#F2F4F7] font-mono-numbers tabular-nums font-medium cursor-pointer touch-manipulation shrink-0"
-                        title={tr(
-                          `Mulai Replay dari ${jump.days} hari ke belakang`,
-                          `Start Replay from ${jump.days} days ago`
-                        )}
-                      >
-                        {jump.label}
-                      </button>
-                    ))}
-                  </>
-                )}
-              </div>
-            )}
-
-            {replayState.active && (
-              <>
-                <button
-                  type="button"
-                  data-testid="vela-replay-play-pause"
-                  onClick={handleReplayPlayPause}
-                  className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#0F172A] hover:bg-[#1E293B] text-white dark:bg-[#F2F4F7] dark:hover:bg-white dark:text-[#050607] font-medium cursor-pointer touch-manipulation whitespace-nowrap shrink-0"
-                >
-                  {replayState.playing ? (
-                    <>
-                      <Pause className="h-3 w-3 stroke-[1.75]" />
-                      <span>Pause</span>
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-3 w-3 stroke-[1.75]" />
-                      <span>Play</span>
-                    </>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="vela-replay-step"
-                  onClick={handleReplayStep}
-                  className="inline-flex items-center gap-1 h-7 px-2 rounded-lg bg-[#FAFAFA] dark:bg-[#101318] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] border border-[#E4E4E7] dark:border-[#20252D] text-[#0F172A] dark:text-[#F2F4F7] font-mono-numbers tabular-nums font-medium cursor-pointer touch-manipulation shrink-0"
-                  title={tr('Maju 1 candle berikutnya', 'Step forward 1 bar')}
-                >
-                  <SkipForward className="h-3 w-3 stroke-[1.75]" />
-                  <span>+1</span>
-                </button>
-
-                <div className="flex items-center p-0.5 rounded-lg bg-[#F4F4F5] dark:bg-[#050607] border border-[#E4E4E7] dark:border-[#20252D] shrink-0">
-                  {REPLAY_SPEEDS.map((spd) => (
-                    <button
-                      key={spd.label}
-                      type="button"
-                      onClick={() => handleReplaySpeedChange(spd.ms)}
-                      className={`h-6 px-1.5 sm:px-2 rounded-md text-[10px] font-medium font-mono-numbers tabular-nums cursor-pointer touch-manipulation transition-colors ${
-                        replaySpeedMs === spd.ms
-                          ? 'bg-white dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7] shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none'
-                          : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-                      }`}
-                    >
-                      {spd.label}
-                    </button>
-                  ))}
-                </div>
               </>
             )}
-          </div>
 
-          <div className="flex items-center justify-between lg:justify-end gap-2 text-[11px] shrink-0">
-            {replayState.active ? (
-              <>
-                <div className="flex items-center gap-1.5 min-w-0 font-mono-numbers tabular-nums text-[10.5px] sm:text-[11px] text-[#526071] dark:text-[#929BA9]">
-                  <span className="font-medium text-[#0F172A] dark:text-[#F2F4F7] whitespace-nowrap truncate">
-                    {formatReplayCursorWib(replayState.cursorTime, isEn)}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="whitespace-nowrap sm:hidden">
-                    {replayState.remaining} bar
-                  </span>
-                  <span className="whitespace-nowrap hidden sm:inline">
-                    {tr(`Sisa ${replayState.remaining} bar`, `${replayState.remaining} bars left`)}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <div className="inline-flex items-center h-7 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] overflow-hidden shrink-0">
-                    <button
-                      type="button"
-                      data-testid="vela-replay-follow-lock"
-                      onClick={handleToggleFollowLock}
-                      title={
-                        followLock
-                          ? tr(
-                              'Kamera terkunci mengikuti candle aktif (hanya zoom). Ketuk untuk pan bebas.',
-                              'Camera locked to follow active bar (zoom only). Tap for free pan.'
-                            )
-                          : tr(
-                              'Aktifkan kunci kamera mengikuti candle aktif',
-                              'Enable camera follow lock on active bar'
-                            )
-                      }
-                      className={`inline-flex items-center gap-1 h-full px-2 text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
-                        followLock
-                          ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
-                          : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-                      }`}
-                    >
-                      {followLock ? (
-                        <Lock className="h-3 w-3 stroke-[1.75] shrink-0" />
-                      ) : (
-                        <Unlock className="h-3 w-3 stroke-[1.75] shrink-0" />
-                      )}
-                      <span>Follow</span>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="vela-replay-zoom-out"
-                      onClick={() => handleFollowZoom(1.28)}
-                      aria-label={tr('Perkecil candle', 'Zoom out candles')}
-                      title={tr('Zoom out candle', 'Zoom out candles')}
-                      className="inline-flex items-center justify-center h-full w-6 border-l border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] cursor-pointer touch-manipulation"
-                    >
-                      <ZoomOut className="h-3 w-3 stroke-[1.75]" />
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="vela-replay-zoom-in"
-                      onClick={() => handleFollowZoom(0.78)}
-                      aria-label={tr('Perbesar candle', 'Zoom in candles')}
-                      title={tr('Zoom in candle', 'Zoom in candles')}
-                      className="inline-flex items-center justify-center h-full w-6 border-l border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] cursor-pointer touch-manipulation"
-                    >
-                      <ZoomIn className="h-3 w-3 stroke-[1.75]" />
-                    </button>
-                  </div>
-
-                  <button
-                    type="button"
-                    data-testid="vela-replay-stop"
-                    onClick={handleReplayStop}
-                    className="inline-flex items-center gap-1 h-7 px-2 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-[#E11D48] dark:text-[#E05260] font-medium cursor-pointer touch-manipulation whitespace-nowrap shrink-0"
-                  >
-                    <Square className="h-2.5 w-2.5 fill-current" />
-                    <span className="hidden sm:inline">{tr('Selesai', 'Stop')}</span>
-                    <span className="sm:hidden">Stop</span>
-                  </button>
-                </div>
-              </>
-            ) : replayMessage ? (
-              <span className="text-[#D97706] dark:text-[#F59E0B]">{replayMessage}</span>
-            ) : (
-              <span className="text-[#526071] dark:text-[#929BA9]">
-                {tr(
-                  'Tap candle di chart atau pilih potong cepat.',
-                  'Tap a candle on chart or pick a quick cut.'
-                )}
+            {replayMessage && (
+              <span className="text-[#D97706] dark:text-[#F59E0B] whitespace-nowrap pl-1">
+                {replayMessage}
               </span>
             )}
-
-            {!replayState.active && (
-              <button
-                type="button"
-                onClick={() => {
-                  setIsPickingCutPoint(false);
-                  setReplayPanelOpen(false);
-                }}
-                className="inline-flex items-center justify-center h-6 w-6 rounded-md text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] cursor-pointer"
-                title={tr('Tutup bar replay', 'Close replay bar')}
-              >
-                <X className="h-3.5 w-3.5 stroke-[1.75]" />
-              </button>
-            )}
           </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setIsPickingCutPoint(false);
+              setReplayPanelOpen(false);
+            }}
+            className="inline-flex items-center justify-center h-6 w-6 rounded-md text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] cursor-pointer shrink-0"
+            title={tr('Tutup bar replay', 'Close replay bar')}
+          >
+            <X className="h-3.5 w-3.5 stroke-[1.75]" />
+          </button>
         </div>
       )}
 
       {/* Main Vela Workspace Mount Surface */}
       <div className="relative flex-1 min-h-0 min-w-0 w-full h-full overflow-hidden">
+        {/* Single unified top-right-of-candles restore pill when toolbar (and optionally header) is collapsed */}
+        {!replayState.active && idleToolsCollapsed && !initError && (
+          <div className="absolute top-1.5 right-[64px] sm:right-[74px] z-20 inline-flex items-center h-6 rounded-full border border-[#E4E4E7]/90 dark:border-[#20252D]/90 bg-white/90 dark:bg-[#0C0F14]/90 backdrop-blur-sm text-[10.5px] font-medium text-[#0F172A] dark:text-[#F2F4F7] shadow-sm overflow-hidden select-none">
+            <button
+              type="button"
+              data-testid="vela-tools-expand-btn"
+              onClick={() => setIdleToolsCollapsed(false)}
+              aria-label={tr('Tampilkan toolbar alat chart', 'Show chart tools')}
+              title={tr('Tampilkan SMC, SNR, Sesi, Total & Replay', 'Show SMC, SNR, Sessions, Total & Replay')}
+              className="inline-flex items-center gap-1 h-full px-2 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors cursor-pointer touch-manipulation"
+            >
+              <SlidersHorizontal className="h-3 w-3 stroke-[1.75]" />
+              <span>Tools</span>
+            </button>
+            {headerHidden && onToggleHeaderHidden && (
+              <button
+                type="button"
+                data-testid="chart-header-expand-btn"
+                onClick={onToggleHeaderHidden}
+                aria-label={tr('Tampilkan bar atas', 'Show top bar')}
+                title={tr('Tampilkan bar pair & mode chart', 'Show pair & mode header')}
+                className="inline-flex items-center gap-0.5 h-full pl-1.5 pr-2 border-l border-[#E4E4E7]/80 dark:border-[#20252D]/80 text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors cursor-pointer touch-manipulation"
+              >
+                <span className="hidden sm:inline">{normalizeVelaTickerKey(symbol)}</span>
+                <ChevronDown className="h-3 w-3 stroke-[1.75]" />
+              </button>
+            )}
+          </div>
+        )}
         {initError ? (
           <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-white dark:bg-[#050607] z-20">
             <div className="max-w-sm rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] p-5 space-y-3">
@@ -2600,10 +2990,141 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 ? 'TP Max'
                 : 'TP2';
 
-          return (
+          const canShowSmcHud = Boolean(
+            smcSnrEnabled && smcSnrSettings.showWrHud && hudSnapshot && !initError
+          );
+          const canShowSnrHud = Boolean(
+            snrSndEnabled && snrSndSettings.showWrHud && snrHudSnapshot && !initError
+          );
+          const canShowTotalHud = Boolean(
+            combinedHudEnabled && (smcSnrEnabled || snrSndEnabled) && !initError
+          );
+          const effectiveHudDetail =
+            (activeHudDetail === 'smc' && canShowSmcHud) ||
+            (activeHudDetail === 'snr' && canShowSnrHud) ||
+            (activeHudDetail === 'total' && canShowTotalHud)
+              ? activeHudDetail
+              : null;
+
+          const toggleHud = (id: 'smc' | 'snr' | 'total') => {
+            if (hudDockJustDraggedRef.current) return;
+            setActiveHudDetail((prev) => (prev === id ? null : id));
+          };
+
+          const dockParentHeight = hudDockRef.current?.parentElement?.clientHeight || 0;
+          const dockInUpperHalf = Boolean(
+            hudDockPos && dockParentHeight > 0 && hudDockPos.y < dockParentHeight * 0.42
+          );
+          const dockPositionClass = hudDockPos === null ? 'bottom-[72px] left-2' : '';
+          const dockPositionStyle: React.CSSProperties | undefined =
+            hudDockPos !== null ? { left: `${hudDockPos.x}px`, top: `${hudDockPos.y}px` } : undefined;
+
+          const detailNode = (
             <>
-              {smcSnrEnabled && smcSnrSettings.showWrHud && hudSnapshot && !initError && (
+              {effectiveHudDetail === 'smc' && hudSnapshot && (
+                <div className="pointer-events-auto">
+                  <VelaWinRateHud
+                    viewMode="detail"
+                    isExpanded
+                    onToggleExpanded={() => setActiveHudDetail(null)}
+                    snapshot={hudSnapshot}
+                    wrSourceMode={smcSnrSettings.wrSourceMode}
+                    replayWrMode={smcSnrSettings.replayWrMode}
+                    activeChartTimeframe={smcSnrSnapshot?.timeframe}
+                    lotSize={smcSnrSettings.lotSize}
+                    showProfitUsd={smcSnrSettings.showProfitUsd}
+                    defaultTargetLabel={smcTargetLabel}
+                    isEn={isEn}
+                    onChangeWrSource={(mode) =>
+                      handleSmcSnrSettingsChange({ ...smcSnrSettings, wrSourceMode: mode })
+                    }
+                    onChangeReplayWrMode={(mode) =>
+                      handleSmcSnrSettingsChange({ ...smcSnrSettings, replayWrMode: mode })
+                    }
+                    onChangeLotSize={(lot) =>
+                      handleSmcSnrSettingsChange({ ...smcSnrSettings, lotSize: lot })
+                    }
+                    onOpenSignalManager={() => {
+                      setWorkspaceOptionsOpen(false);
+                      setSessionSettingsOpen(false);
+                      setSnrSndSettingsOpen(false);
+                      setSmcSnrSettingsOpen(true);
+                    }}
+                  />
+                </div>
+              )}
+
+              {effectiveHudDetail === 'snr' && snrHudSnapshot && (
+                <div className="pointer-events-auto">
+                  <VelaSnrWinRateHud
+                    viewMode="detail"
+                    isExpanded
+                    onToggleExpanded={() => setActiveHudDetail(null)}
+                    snapshot={snrHudSnapshot}
+                    defaultTargetLabel={snrTargetLabel}
+                    lotSize={snrSndSettings.lotSize}
+                    showProfitUsd={snrSndSettings.showProfitUsd}
+                    isEn={isEn}
+                    onChangeLotSize={(lot) =>
+                      handleSnrSndSettingsChange({ ...snrSndSettings, lotSize: lot })
+                    }
+                    onOpenSignalManager={() => {
+                      setWorkspaceOptionsOpen(false);
+                      setSessionSettingsOpen(false);
+                      setSmcSnrSettingsOpen(false);
+                      setSnrSndSettingsOpen(true);
+                    }}
+                  />
+                </div>
+              )}
+
+              {effectiveHudDetail === 'total' && (
+                <div className="pointer-events-auto">
+                  <VelaCombinedProfitHud
+                    viewMode="detail"
+                    isExpanded
+                    onToggleExpanded={() => setActiveHudDetail(null)}
+                    activeTicker={activeTicker}
+                    smcEnabled={smcSnrEnabled}
+                    smcSnapshot={hudSnapshot}
+                    smcWrSourceMode={smcSnrSettings.wrSourceMode}
+                    smcTargetLabel={smcTargetLabel}
+                    smcLotSize={smcSnrSettings.lotSize}
+                    snrEnabled={snrSndEnabled}
+                    snrSnapshot={snrHudSnapshot}
+                    snrTargetLabel={snrTargetLabel}
+                    snrLotSize={snrSndSettings.lotSize}
+                    isEn={isEn}
+                  />
+                </div>
+              )}
+            </>
+          );
+
+          const pillStripNode = (
+            <div
+              onPointerDown={handleHudDockPointerDown}
+              onDoubleClick={handleResetHudDockPos}
+              title={tr(
+                'Geser untuk mengatur posisi · Ketuk pill untuk detail · Klik ganda untuk reset posisi',
+                'Drag to move · Tap pill for details · Double-click to reset position'
+              )}
+              className={`pointer-events-auto inline-flex flex-wrap items-center gap-1 touch-none cursor-grab active:cursor-grabbing rounded-lg transition-shadow ${
+                isHudDockDragging ? 'ring-1 ring-[#0F172A]/25 dark:ring-[#F2F4F7]/30' : ''
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className="inline-flex items-center justify-center h-6 w-4 rounded-md border border-[#E4E4E7]/90 dark:border-[#20252D]/90 bg-white/92 dark:bg-[#0C0F14]/92 backdrop-blur-sm text-[#94A3B8] dark:text-[#64748B] shrink-0"
+              >
+                <GripVertical className="h-3 w-3 stroke-[1.75]" />
+              </span>
+
+              {canShowSmcHud && hudSnapshot && (
                 <VelaWinRateHud
+                  viewMode="pill"
+                  isExpanded={effectiveHudDetail === 'smc'}
+                  onToggleExpanded={() => toggleHud('smc')}
                   snapshot={hudSnapshot}
                   wrSourceMode={smcSnrSettings.wrSourceMode}
                   replayWrMode={smcSnrSettings.replayWrMode}
@@ -2630,6 +3151,86 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 />
               )}
 
+              {canShowSnrHud && snrHudSnapshot && (
+                <VelaSnrWinRateHud
+                  viewMode="pill"
+                  isExpanded={effectiveHudDetail === 'snr'}
+                  onToggleExpanded={() => toggleHud('snr')}
+                  snapshot={snrHudSnapshot}
+                  defaultTargetLabel={snrTargetLabel}
+                  lotSize={snrSndSettings.lotSize}
+                  showProfitUsd={snrSndSettings.showProfitUsd}
+                  isEn={isEn}
+                  onChangeLotSize={(lot) =>
+                    handleSnrSndSettingsChange({ ...snrSndSettings, lotSize: lot })
+                  }
+                  onOpenSignalManager={() => {
+                    setWorkspaceOptionsOpen(false);
+                    setSessionSettingsOpen(false);
+                    setSmcSnrSettingsOpen(false);
+                    setSnrSndSettingsOpen(true);
+                  }}
+                />
+              )}
+
+              {canShowTotalHud && (
+                <VelaCombinedProfitHud
+                  viewMode="pill"
+                  isExpanded={effectiveHudDetail === 'total'}
+                  onToggleExpanded={() => toggleHud('total')}
+                  activeTicker={activeTicker}
+                  smcEnabled={smcSnrEnabled}
+                  smcSnapshot={hudSnapshot}
+                  smcWrSourceMode={smcSnrSettings.wrSourceMode}
+                  smcTargetLabel={smcTargetLabel}
+                  smcLotSize={smcSnrSettings.lotSize}
+                  snrEnabled={snrSndEnabled}
+                  snrSnapshot={snrHudSnapshot}
+                  snrTargetLabel={snrTargetLabel}
+                  snrLotSize={snrSndSettings.lotSize}
+                  isEn={isEn}
+                />
+              )}
+
+              {hudDockPos !== null && (
+                <button
+                  type="button"
+                  data-testid="vela-hud-dock-reset-pos"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={handleResetHudDockPos}
+                  aria-label={tr('Reset posisi HUD', 'Reset HUD position')}
+                  title={tr('Reset ke posisi awal', 'Reset to default position')}
+                  className="inline-flex items-center justify-center h-6 w-6 rounded-md border border-[#E4E4E7]/90 dark:border-[#20252D]/90 bg-white/92 dark:bg-[#0C0F14]/92 backdrop-blur-sm text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer touch-manipulation shrink-0"
+                >
+                  <LocateFixed className="h-3 w-3 stroke-[1.75]" />
+                </button>
+              )}
+            </div>
+          );
+
+          return (
+            <>
+              {(canShowSmcHud || canShowSnrHud || canShowTotalHud) && (
+                <div
+                  ref={hudDockRef}
+                  data-testid="vela-hud-dock"
+                  style={dockPositionStyle}
+                  className={`pointer-events-none absolute ${dockPositionClass} z-20 flex flex-col items-start gap-1.5 max-w-[calc(100%-64px)] select-none`}
+                >
+                  {dockInUpperHalf ? (
+                    <>
+                      {pillStripNode}
+                      {detailNode}
+                    </>
+                  ) : (
+                    <>
+                      {detailNode}
+                      {pillStripNode}
+                    </>
+                  )}
+                </div>
+              )}
+
               {smcSnrSettingsOpen && (
                 <VelaSmcSnrSettingsPopover
                   settings={smcSnrSettings}
@@ -2646,26 +3247,6 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 />
               )}
 
-              {snrSndEnabled && snrSndSettings.showWrHud && snrHudSnapshot && !initError && (
-                <VelaSnrWinRateHud
-                  snapshot={snrHudSnapshot}
-                  defaultTargetLabel={snrTargetLabel}
-                  lotSize={snrSndSettings.lotSize}
-                  showProfitUsd={snrSndSettings.showProfitUsd}
-                  defaultCollapsed={Boolean(smcSnrEnabled && smcSnrSettings.showWrHud)}
-                  isEn={isEn}
-                  onChangeLotSize={(lot) =>
-                    handleSnrSndSettingsChange({ ...snrSndSettings, lotSize: lot })
-                  }
-                  onOpenSignalManager={() => {
-                    setWorkspaceOptionsOpen(false);
-                    setSessionSettingsOpen(false);
-                    setSmcSnrSettingsOpen(false);
-                    setSnrSndSettingsOpen(true);
-                  }}
-                />
-              )}
-
               {snrSndSettingsOpen && (
                 <VelaSnrSndSettingsPopover
                   settings={snrSndSettings}
@@ -2679,22 +3260,6 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   onRestoreAllSignals={handleRestoreAllSnrSignals}
                   onConvertToDrawing={handleConvertSnrSignalToDrawing}
                   onClose={() => setSnrSndSettingsOpen(false)}
-                />
-              )}
-
-              {combinedHudEnabled && (smcSnrEnabled || snrSndEnabled) && !initError && (
-                <VelaCombinedProfitHud
-                  activeTicker={activeTicker}
-                  smcEnabled={smcSnrEnabled}
-                  smcSnapshot={hudSnapshot}
-                  smcWrSourceMode={smcSnrSettings.wrSourceMode}
-                  smcTargetLabel={smcTargetLabel}
-                  smcLotSize={smcSnrSettings.lotSize}
-                  snrEnabled={snrSndEnabled}
-                  snrSnapshot={snrHudSnapshot}
-                  snrTargetLabel={snrTargetLabel}
-                  snrLotSize={snrSndSettings.lotSize}
-                  isEn={isEn}
                 />
               )}
             </>

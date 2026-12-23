@@ -35,10 +35,20 @@ export interface VelaWinRateHudProps {
   showProfitUsd: boolean;
   activeChartTimeframe?: string;
   isEn: boolean;
+  viewMode?: 'floating' | 'pill' | 'detail';
+  isExpanded?: boolean;
+  onToggleExpanded?: () => void;
   onChangeWrSource: (mode: VelaWrSourceMode) => void;
   onChangeReplayWrMode: (mode: VelaReplayWrMode) => void;
   onChangeLotSize: (lot: number) => void;
   onOpenSignalManager: () => void;
+}
+
+function formatCompactUsd(amount: number): string {
+  const abs = Math.abs(amount);
+  const sign = amount > 0 ? '+' : amount < 0 ? '-' : '';
+  if (abs >= 1000) return `${sign}$${(abs / 1000).toFixed(1)}k`;
+  return `${sign}$${Math.round(abs)}`;
 }
 
 interface HudPosition {
@@ -92,12 +102,15 @@ export const VelaWinRateHud: React.FC<VelaWinRateHudProps> = ({
   showProfitUsd,
   activeChartTimeframe,
   isEn,
+  viewMode = 'floating',
+  isExpanded = false,
+  onToggleExpanded,
   onChangeWrSource,
   onChangeReplayWrMode,
   onChangeLotSize,
   onOpenSignalManager,
 }) => {
-  const [collapsed, setCollapsed] = useState<boolean>(false);
+  const [collapsed, setCollapsed] = useState<boolean>(viewMode !== 'detail');
   const [tierTab, setTierTab] = useState<'all' | 'aPlus' | 'bStandard' | 'highRisk'>('all');
   const [useFiltered, setUseFiltered] = useState<boolean>(true);
   const [pos, setPos] = useState<HudPosition | null>(() => loadSavedHudPosition());
@@ -332,6 +345,231 @@ export const VelaWinRateHud: React.FC<VelaWinRateHudProps> = ({
   const dragOutlineClass = isDragging
     ? 'ring-1 ring-[#0F172A]/25 dark:ring-[#F2F4F7]/30'
     : '';
+
+  // Docked ultra-minimal pill (zero overlap inside unified bottom HUD dock)
+  if (viewMode === 'pill') {
+    return (
+      <button
+        type="button"
+        data-testid="vela-wr-hud-collapsed"
+        onClick={onToggleExpanded}
+        aria-expanded={isExpanded}
+        className={`inline-flex items-center gap-1 h-6 px-2 rounded-md border text-[10px] font-medium select-none cursor-pointer touch-manipulation transition-colors backdrop-blur-sm whitespace-nowrap shrink-0 ${
+          isExpanded
+            ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+            : 'bg-white/92 dark:bg-[#0C0F14]/92 border-[#E4E4E7]/90 dark:border-[#20252D]/90 text-[#0F172A] dark:text-[#F2F4F7] hover:bg-white dark:hover:bg-[#101318]'
+        }`}
+      >
+        <span className={isExpanded ? 'opacity-80' : 'text-[#526071] dark:text-[#929BA9]'}>SMC</span>
+        <span className={`font-mono-numbers tabular-nums font-bold ${isExpanded ? '' : wrToneClass}`}>
+          {bucket.winRatePct !== null ? `${Math.round(bucket.winRatePct)}%` : '—'}
+        </span>
+        {showProfitUsd && resolved > 0 && (
+          <span
+            className={`font-mono-numbers tabular-nums font-semibold ${isExpanded ? 'opacity-90' : profitToneClass}`}
+          >
+            {formatCompactUsd(totalProfitUsd)}
+          </span>
+        )}
+      </button>
+    );
+  }
+
+  // Docked ultra-minimal detail card (compact, zero overlap, sits cleanly above the pill dock)
+  if (viewMode === 'detail') {
+    return (
+      <div
+        data-testid="vela-wr-hud"
+        className="w-[228px] rounded-lg bg-white/96 dark:bg-[#0C0F14]/96 backdrop-blur-md border border-[#E4E4E7] dark:border-[#20252D] shadow-lg text-[#0F172A] dark:text-[#F2F4F7] p-2 space-y-1.5 text-[10.5px] select-none"
+      >
+        {/* Slim header */}
+        <div className="flex items-center justify-between gap-1">
+          <div className="flex items-center gap-1 min-w-0">
+            <span className="font-semibold text-[10.5px] truncate">SMC</span>
+            <span className="text-[9.5px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] truncate">
+              {displayTicker} · {defaultTargetLabel}
+            </span>
+          </div>
+          <div className="flex items-center gap-0.5 shrink-0">
+            {isReplay ? (
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeReplayWrMode(replayWrMode === 'SESSION_RESET' ? 'CUMULATIVE' : 'SESSION_RESET')
+                }
+                className="h-5 px-1.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] text-[9px] font-medium text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
+              >
+                {replayWrMode === 'SESSION_RESET' ? tr('Sesi', 'Run') : tr('Kum', 'All')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeWrSource(effectiveSource === 'CHART_HISTORY' ? 'LIVE_APP' : 'CHART_HISTORY')
+                }
+                className="h-5 px-1.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] text-[9px] font-medium text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
+              >
+                {effectiveSource === 'CHART_HISTORY' ? tr('Chart', 'Chart') : tr('Live', 'Live')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onToggleExpanded}
+              aria-label={tr('Tutup detail SMC', 'Close SMC detail')}
+              className="inline-flex items-center justify-center h-5 w-5 rounded text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] cursor-pointer"
+            >
+              <ChevronDown className="h-3 w-3 stroke-[1.75]" />
+            </button>
+          </div>
+        </div>
+
+        {/* Single-line KPI */}
+        {effectiveSource === 'CHART_HISTORY' && !snapshot.isScalpingTf ? (
+          <div className="text-[10px] text-[#526071] dark:text-[#929BA9] py-0.5">
+            {tr('Pindah ke M5 untuk WR scalping.', 'Switch to M5 for scalping WR.')}
+          </div>
+        ) : (
+          <>
+            <div className="flex items-baseline justify-between gap-2">
+              <div className="flex items-baseline gap-1.5 min-w-0 font-mono-numbers tabular-nums">
+                <span className={`text-[15px] font-bold leading-none ${wrToneClass}`}>
+                  {wrDisplay}
+                </span>
+                <span className="text-[9.5px] text-[#526071] dark:text-[#929BA9] truncate">
+                  {bucket.wins}W{bucket.breakevens > 0 ? `/${bucket.breakevens}B` : ''}/{bucket.losses}L
+                </span>
+              </div>
+              <div className="text-right font-mono-numbers tabular-nums shrink-0">
+                {showProfitUsd ? (
+                  <div
+                    data-testid="vela-wr-hud-profit-usd"
+                    className={`text-[12px] font-bold leading-none ${profitToneClass}`}
+                  >
+                    {profitUsdStr}
+                  </div>
+                ) : (
+                  <div className={`text-[11px] font-semibold leading-none ${netRToneClass}`}>
+                    {bucket.netR > 0 ? `+${bucket.netR}R` : `${bucket.netR}R`}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Ultra-slim lot row + net R */}
+            <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+              {showProfitUsd ? (
+                <div className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => stepLot(effectiveLot > 0.1 ? -0.05 : -0.01)}
+                    aria-label={tr('Kurangi lot', 'Decrease lot')}
+                    className="inline-flex items-center justify-center h-4.5 w-4.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] cursor-pointer"
+                  >
+                    −
+                  </button>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    data-testid="vela-wr-hud-lot-input"
+                    aria-label={tr('Ukuran Lot Custom', 'Custom Lot Size')}
+                    value={lotDraft}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!/^[0-9.,]*$/.test(val)) return;
+                      setLotDraft(val);
+                      const parsed = Number(val.replace(',', '.'));
+                      if (Number.isFinite(parsed) && parsed >= 0.01 && parsed <= 100) {
+                        onChangeLotSize(Math.round(parsed * 100) / 100);
+                      }
+                    }}
+                    onBlur={() => commitLotValue(lotDraft)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        commitLotValue(lotDraft);
+                        (e.target as HTMLInputElement).blur();
+                      }
+                    }}
+                    className="w-10 h-4.5 px-0.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-center font-semibold text-[#0F172A] dark:text-[#F2F4F7] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => stepLot(effectiveLot >= 0.1 ? 0.05 : 0.01)}
+                    aria-label={tr('Tambah lot', 'Increase lot')}
+                    className="inline-flex items-center justify-center h-4.5 w-4.5 rounded border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#101318] cursor-pointer"
+                  >
+                    +
+                  </button>
+                  <span className="ml-0.5">L</span>
+                </div>
+              ) : (
+                <span>{bucket.netPips > 0 ? `+${bucket.netPips}` : bucket.netPips}p</span>
+              )}
+              <span className={netRToneClass}>
+                {bucket.netR > 0 ? `+${bucket.netR}R` : `${bucket.netR}R`} · {bucket.netPips > 0 ? `+${bucket.netPips}` : bucket.netPips}p
+              </span>
+            </div>
+          </>
+        )}
+
+        {/* Compact tier tabs */}
+        <div className="grid grid-cols-4 gap-1 text-[9px]">
+          {(
+            [
+              { id: 'all', label: tr('All', 'All') },
+              { id: 'aPlus', label: 'A+' },
+              { id: 'bStandard', label: 'B' },
+              { id: 'highRisk', label: 'HR' },
+            ] as const
+          ).map((tab) => {
+            const b = statsGroup[tab.id];
+            const active = tierTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setTierTab(tab.id)}
+                className={`py-0.5 px-1 rounded border text-center cursor-pointer transition-colors ${
+                  active
+                    ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+                    : 'border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9]'
+                }`}
+              >
+                <span className="font-medium">{tab.label}</span>{' '}
+                <span className="font-mono-numbers tabular-nums opacity-80">
+                  {b.winRatePct !== null ? `${Math.round(b.winRatePct)}%` : '—'}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Ultra-slim footer */}
+        <div className="pt-1 border-t border-[#E4E4E7]/80 dark:border-[#20252D]/80 flex items-center justify-between gap-1 text-[9.5px] text-[#526071] dark:text-[#929BA9]">
+          <span className="font-mono-numbers tabular-nums truncate">
+            {isBackgroundM5 ? 'M5 · ' : ''}
+            {snapshot.htfLabel} {snapshot.htfTrendBias} · {bucket.filled}
+          </span>
+          {effectiveSource === 'CHART_HISTORY' && snapshot.dismissedCount > 0 ? (
+            <button
+              type="button"
+              onClick={() => setUseFiltered((prev) => !prev)}
+              className="font-medium text-[#0F172A] dark:text-[#F2F4F7] hover:underline cursor-pointer shrink-0"
+            >
+              {useFiltered ? tr('Pilihan', 'Filtered') : tr('Mesin', 'Engine')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenSignalManager}
+              className="font-medium text-[#0F172A] dark:text-[#F2F4F7] hover:underline cursor-pointer shrink-0"
+            >
+              {tr('Kelola', 'Manage')}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (collapsed) {
     return (
