@@ -25,6 +25,8 @@ const SUPABASE_EDGE_SUPPORTED_PATHS = new Set([
   '/api/agent-desk/chat',
   '/api/agent-desk/end-session',
   '/api/agent-desk/qa-diagnose',
+  '/api/market-archive',
+  '/api/market-archive/sync',
 ]);
 
 /**
@@ -419,7 +421,8 @@ export async function testStandaloneBackendConnection(
 export async function nativeHttpGetText(
   targetUrl: string,
   timeoutMs = 7000,
-  acceptHeader = 'application/json, application/xml, text/xml, text/plain, */*'
+  acceptHeader = 'application/json, application/xml, text/xml, text/plain, */*',
+  extraHeaders?: Record<string, string>
 ): Promise<string | null> {
   if (!isNativeAndroidOrIos()) {
     return null;
@@ -449,6 +452,7 @@ export async function nativeHttpGetText(
         'Cache-Control': 'no-cache, no-store, must-revalidate',
         ...domainHeaders,
         ...authHeaders,
+        ...(extraHeaders || {}),
       },
     });
 

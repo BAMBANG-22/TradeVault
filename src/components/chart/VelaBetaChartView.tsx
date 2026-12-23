@@ -9,6 +9,8 @@ import { VelaWorkspace, type VelaWorkspaceOptions } from '@luxalgo/vela/workspac
 import {
   AlertTriangle,
   Clock,
+  CloudDownload,
+  CloudUpload,
   Database,
   Layers,
   Loader2,
@@ -51,6 +53,10 @@ import {
   VELA_HISTORY_UPDATED_EVENT,
   type VelaHistorySummary,
 } from '../../utils/velaCandleHistoryDb';
+import {
+  hydrateFromSharedArchiveIfNewer,
+  requestSharedArchiveRefresh,
+} from '../../utils/velaSharedMarketArchive';
 import {
   DEFAULT_VELA_SESSION_SETTINGS,
   ensureVelaSessionsIndicatorRegistered,
@@ -392,6 +398,11 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   const [historySummary, setHistorySummary] = useState<VelaHistorySummary | null>(null);
   const [syncProgress, setSyncProgress] = useState<SixMonthSyncProgress | null>(null);
   const [isSyncingHistory, setIsSyncingHistory] = useState<boolean>(false);
+  const [isCloudArchiveBusy, setIsCloudArchiveBusy] = useState<'pull' | 'sync' | null>(null);
+  const [cloudArchiveStatus, setCloudArchiveStatus] = useState<{
+    kind: 'ok' | 'warn' | 'error';
+    message: string;
+  } | null>(null);
   const syncAbortRef = useRef<AbortController | null>(null);
 
   const sessionsEnabledRef = useRef<boolean>(sessionsEnabled);
@@ -646,8 +657,105 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   const handleClearActiveHistory = async () => {
     await clearVelaHistory(activeTicker, activeTimeframe, feedPreference);
     setSyncProgress(null);
+    setCloudArchiveStatus(null);
     await refreshHistorySummary();
     setReloadNonce((n) => n + 1);
+  };
+
+  const handlePullSharedCloudArchive = async () => {
+    if (isCloudArchiveBusy || isSyncingHistory) return;
+    setIsCloudArchiveBusy('pull');
+    setCloudArchiveStatus(null);
+    try {
+      const res = await hydrateFromSharedArchiveIfNewer({
+        feed: feedPreference,
+        ticker: activeTicker,
+        timeframe: activeTimeframe,
+        force: true,
+        timeoutMs: 8000,
+      });
+      await refreshHistorySummary();
+      if (res.hydrated) {
+        setCloudArchiveStatus({
+          kind: 'ok',
+          message: tr(
+            `Berhasil tarik arsip cloud (+${res.barsAdded.toLocaleString()} bar · total ${res.totalLocalBars.toLocaleString()} bar).`,
+            `Pulled cloud archive (+${res.barsAdded.toLocaleString()} bars · ${res.totalLocalBars.toLocaleString()} total).`
+          ),
+        });
+        setReloadNonce((n) => n + 1);
+      } else if (res.reason === 'local-up-to-date') {
+        setCloudArchiveStatus({
+          kind: 'ok',
+          message: tr('Arsip lokal sudah sama atau lebih baru dari cloud.', 'Local archive is already up to date with cloud.'),
+        });
+      } else if (res.reason === 'cloud-empty') {
+        setCloudArchiveStatus({
+          kind: 'warn',
+          message: tr('Arsip cloud belum tersedia untuk pair/TF ini. Klik Update Cloud dulu.', 'No cloud archive yet for this pair/TF. Run Update Cloud first.'),
+        });
+      } else if (res.reason === 'offline') {
+        setCloudArchiveStatus({
+          kind: 'warn',
+          message: tr('Perangkat sedang offline.', 'Device is offline.'),
+        });
+      } else {
+        setCloudArchiveStatus({
+          kind: 'error',
+          message: tr(`Gagal mengambil arsip cloud (${res.reason}).`, `Failed to pull cloud archive (${res.reason}).`),
+        });
+      }
+    } catch {
+      setCloudArchiveStatus({
+        kind: 'error',
+        message: tr('Gagal menghubungi arsip cloud Supabase.', 'Failed to reach Supabase cloud archive.'),
+      });
+    } finally {
+      setIsCloudArchiveBusy(null);
+    }
+  };
+
+  const handleRefreshSharedCloudArchive = async () => {
+    if (isCloudArchiveBusy || isSyncingHistory) return;
+    setIsCloudArchiveBusy('sync');
+    setCloudArchiveStatus(null);
+    try {
+      const res = await requestSharedArchiveRefresh({
+        feed: feedPreference,
+        ticker: activeTicker,
+        timeframe: activeTimeframe,
+        force: true,
+      });
+      if (!res.ok) {
+        setCloudArchiveStatus({
+          kind: res.needsAuth || res.needsConfig ? 'warn' : 'error',
+          message: res.message,
+        });
+        return;
+      }
+      const pullRes = await hydrateFromSharedArchiveIfNewer({
+        feed: feedPreference,
+        ticker: activeTicker,
+        timeframe: activeTimeframe,
+        force: true,
+        timeoutMs: 8000,
+      });
+      await refreshHistorySummary();
+      if (pullRes.hydrated) {
+        setReloadNonce((n) => n + 1);
+      }
+      setCloudArchiveStatus({
+        kind: 'ok',
+        message: res.message,
+      });
+    } catch {
+      setCloudArchiveStatus({
+        kind: 'error',
+        message: tr('Gagal memperbarui arsip cloud bersama.', 'Failed to refresh shared cloud archive.'),
+      });
+    } finally {
+      setIsCloudArchiveBusy(null);
+    }
   };
 
   const handleQuickJumpDaysReplay = async (daysBack: number) => {
@@ -2060,6 +2168,56 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     </button>
                   </div>
                 )}
+
+                <div className="pt-2 border-t border-[#E4E4E7]/70 dark:border-[#20252D]/80 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] text-[#526071] dark:text-[#929BA9]">
+                    <span>{tr('Arsip Cloud Bersama (Lintas Device)', 'Shared Cloud Archive (Cross-Device)')}</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="vela-cloud-archive-pull"
+                      disabled={Boolean(isCloudArchiveBusy) || isSyncingHistory}
+                      onClick={() => void handlePullSharedCloudArchive()}
+                      className="inline-flex items-center justify-center gap-1 h-7 px-2 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#161A22] hover:bg-[#F4F4F5] dark:hover:bg-[#1D222C] text-[#0F172A] dark:text-[#F2F4F7] text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {isCloudArchiveBusy === 'pull' ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <CloudDownload className="h-3 w-3 stroke-[1.75]" />
+                      )}
+                      <span>{tr('Tarik Cloud', 'Pull Cloud')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="vela-cloud-archive-sync"
+                      disabled={Boolean(isCloudArchiveBusy) || isSyncingHistory}
+                      onClick={() => void handleRefreshSharedCloudArchive()}
+                      className="inline-flex items-center justify-center gap-1 h-7 px-2 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#161A22] hover:bg-[#F4F4F5] dark:hover:bg-[#1D222C] text-[#0F172A] dark:text-[#F2F4F7] text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {isCloudArchiveBusy === 'sync' ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <CloudUpload className="h-3 w-3 stroke-[1.75]" />
+                      )}
+                      <span>{tr('Update Cloud', 'Update Cloud')}</span>
+                    </button>
+                  </div>
+                  {cloudArchiveStatus && (
+                    <p
+                      data-testid="vela-cloud-archive-status"
+                      className={`text-[10px] leading-snug ${
+                        cloudArchiveStatus.kind === 'error'
+                          ? 'text-[#E11D48] dark:text-[#E05260]'
+                          : cloudArchiveStatus.kind === 'warn'
+                            ? 'text-[#D97706] dark:text-[#F59E0B]'
+                            : 'text-[#059669] dark:text-[#34D399]'
+                      }`}
+                    >
+                      {cloudArchiveStatus.message}
+                    </p>
+                  )}
+                </div>
               </div>
 
               {/* Reload Action */}

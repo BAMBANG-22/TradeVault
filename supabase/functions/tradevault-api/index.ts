@@ -6059,6 +6059,760 @@ async function handleFundamentalBtcFeeds(reqUrl: URL): Promise<Response> {
   }
 }
 
+// =============================================================================
+// Shared Cross-Device Market Archive (Supabase Storage + market_archive_meta)
+// =============================================================================
+
+const SHARED_ARCHIVE_BUCKET = 'market-archives';
+const SHARED_ARCHIVE_SYNC_COOLDOWN_MS = 5 * 60_000;
+const SHARED_ARCHIVE_ALLOWED_TFS = new Set(['1', '3', '5', '15', '30', '60', '240', '1D', '1W']);
+const SHARED_ARCHIVE_TICKER_RE = /^[A-Z0-9]{3,16}$/;
+const sharedArchiveCooldownMap = new Map<string, number>();
+
+const SHARED_ARCHIVE_SYMBOL_MAP: Record<
+  string,
+  { binanceSymbol: string | null; twelveDataSymbol: string | null; is24x7: boolean }
+> = {
+  XAUUSD: { binanceSymbol: 'PAXGUSDT', twelveDataSymbol: 'XAU/USD', is24x7: false },
+  XAGUSD: { binanceSymbol: null, twelveDataSymbol: 'XAG/USD', is24x7: false },
+  EURUSD: { binanceSymbol: 'EURUSDT', twelveDataSymbol: 'EUR/USD', is24x7: false },
+  GBPUSD: { binanceSymbol: 'GBPUSDT', twelveDataSymbol: 'GBP/USD', is24x7: false },
+  USDJPY: { binanceSymbol: null, twelveDataSymbol: 'USD/JPY', is24x7: false },
+  GBPJPY: { binanceSymbol: null, twelveDataSymbol: 'GBP/JPY', is24x7: false },
+  EURJPY: { binanceSymbol: null, twelveDataSymbol: 'EUR/JPY', is24x7: false },
+  AUDUSD: { binanceSymbol: 'AUDUSDT', twelveDataSymbol: 'AUD/USD', is24x7: false },
+  USDCAD: { binanceSymbol: null, twelveDataSymbol: 'USD/CAD', is24x7: false },
+  USDCHF: { binanceSymbol: null, twelveDataSymbol: 'USD/CHF', is24x7: false },
+  EURGBP: { binanceSymbol: null, twelveDataSymbol: 'EUR/GBP', is24x7: false },
+  BTCUSD: { binanceSymbol: 'BTCUSDT', twelveDataSymbol: 'BTC/USD', is24x7: true },
+  ETHUSD: { binanceSymbol: 'ETHUSDT', twelveDataSymbol: 'ETH/USD', is24x7: true },
+  SOLUSD: { binanceSymbol: 'SOLUSDT', twelveDataSymbol: 'SOL/USD', is24x7: true },
+  USDIDR: { binanceSymbol: null, twelveDataSymbol: 'USD/IDR', is24x7: false },
+};
+
+function edgeNormalizeArchiveTicker(raw: unknown): string {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/^.*:/, '')
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+function edgeNormalizeArchiveTf(raw: unknown): string {
+  const tf = String(raw || '').trim().toUpperCase();
+  if (tf === '1' || tf === '1M' || tf === '1MIN') return '1';
+  if (tf === '3' || tf === '3M' || tf === '3MIN') return '3';
+  if (tf === '5' || tf === '5M' || tf === '5MIN') return '5';
+  if (tf === '15' || tf === '15M' || tf === '15MIN') return '15';
+  if (tf === '30' || tf === '30M' || tf === '30MIN') return '30';
+  if (tf === '60' || tf === '1H' || tf === '60M') return '60';
+  if (tf === '240' || tf === '4H') return '240';
+  if (tf === '1D' || tf === 'D') return '1D';
+  if (tf === '1W' || tf === 'W') return '1W';
+  return '';
+}
+
+function edgeArchiveTfDurationMs(tf: string): number {
+  switch (tf) {
+    case '1':
+      return 60_000;
+    case '3':
+      return 3 * 60_000;
+    case '5':
+      return 5 * 60_000;
+    case '15':
+      return 15 * 60_000;
+    case '30':
+      return 30 * 60_000;
+    case '60':
+      return 60 * 60_000;
+    case '240':
+      return 4 * 60 * 60_000;
+    case '1D':
+      return 24 * 60 * 60_000;
+    case '1W':
+      return 7 * 24 * 60 * 60_000;
+    default:
+      return 15 * 60_000;
+  }
+}
+
+function edgeArchiveRetentionMs(tf: string): number {
+  const day = 24 * 60 * 60_000;
+  if (tf === '1' || tf === '3') return 30 * day;
+  return 180 * day;
+}
+
+function edgeArchiveMaxBars(tf: string): number {
+  if (tf === '1') return 35_000;
+  if (tf === '5') return 42_000;
+  return 24_000;
+}
+
+function edgeToBinanceInterval(tf: string): string {
+  switch (tf) {
+    case '1':
+      return '1m';
+    case '3':
+      return '3m';
+    case '5':
+      return '5m';
+    case '15':
+      return '15m';
+    case '30':
+      return '30m';
+    case '60':
+      return '1h';
+    case '240':
+      return '4h';
+    case '1D':
+      return '1d';
+    case '1W':
+      return '1w';
+    default:
+      return '15m';
+  }
+}
+
+function edgeToTwelveDataInterval(tf: string): string {
+  switch (tf) {
+    case '1':
+      return '1min';
+    case '3':
+      return '5min'; // TwelveData has no native 3min interval on free tier
+    case '5':
+      return '5min';
+    case '15':
+      return '15min';
+    case '30':
+      return '30min';
+    case '60':
+      return '1h';
+    case '240':
+      return '4h';
+    case '1D':
+      return '1day';
+    case '1W':
+      return '1week';
+    default:
+      return '15min';
+  }
+}
+
+function edgeIsWeekendUtcBar(timeMs: number, is24x7: boolean): boolean {
+  if (is24x7) return false;
+  const d = new Date(timeMs);
+  const day = d.getUTCDay();
+  const hour = d.getUTCHours();
+  if (day === 6) return true;
+  if (day === 0 && hour < 21) return true;
+  if (day === 5 && hour >= 22) return true;
+  return false;
+}
+
+function edgeParseTwelveDataUtcMs(rawDatetime: string): number {
+  const s = String(rawDatetime || '').trim();
+  if (!s) return NaN;
+  const isoLike = s.includes('T') ? s : s.replace(' ', 'T');
+  const withZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(isoLike) ? isoLike : `${isoLike}Z`;
+  const parsed = Date.parse(withZone);
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+async function edgeGzipJsonBytes(data: unknown): Promise<Uint8Array> {
+  const jsonText = JSON.stringify(data);
+  const input = new Blob([jsonText], { type: 'application/json' }).stream();
+  const compressed = input.pipeThrough(new CompressionStream('gzip'));
+  const buf = await new Response(compressed).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+async function edgeGunzipJson(bytes: ArrayBuffer): Promise<any | null> {
+  try {
+    const input = new Blob([bytes]).stream();
+    const decompressed = input.pipeThrough(new DecompressionStream('gzip'));
+    const text = await new Response(decompressed).text();
+    return JSON.parse(text);
+  } catch {
+    try {
+      const text = new TextDecoder().decode(bytes);
+      return text.trim().startsWith('{') ? JSON.parse(text) : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+function edgeUnpackArchiveBars(raw: any): any[] {
+  if (!raw || !Array.isArray(raw.bars)) return [];
+  const out: any[] = [];
+  for (const row of raw.bars) {
+    if (!Array.isArray(row) || row.length < 5) continue;
+    const time = Number(row[0]);
+    const open = Number(row[1]);
+    const high = Number(row[2]);
+    const low = Number(row[3]);
+    const close = Number(row[4]);
+    if (
+      !Number.isFinite(time) ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close) ||
+      high < low
+    ) {
+      continue;
+    }
+    const vol = row.length >= 6 ? Number(row[5]) : NaN;
+    out.push(Number.isFinite(vol) ? { time, open, high, low, close, volume: vol } : { time, open, high, low, close });
+  }
+  return out;
+}
+
+function edgeMergePruneArchiveBars(
+  existing: any[],
+  incoming: any[],
+  tf: string,
+  is24x7: boolean,
+  nowMs: number
+): any[] {
+  const byTime = new Map<number, any>();
+  const cutoffMs = nowMs - edgeArchiveRetentionMs(tf);
+
+  const upsert = (b: any) => {
+    if (!b) return;
+    const time = Number(b.time);
+    const open = Number(b.open);
+    const high = Number(b.high);
+    const low = Number(b.low);
+    const close = Number(b.close);
+    if (
+      !Number.isFinite(time) ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close) ||
+      high < low ||
+      time < cutoffMs ||
+      time > nowMs + 6 * 3600_000
+    ) {
+      return;
+    }
+    if (!is24x7 && edgeIsWeekendUtcBar(time, false)) {
+      return;
+    }
+    const vol = Number(b.volume);
+    byTime.set(
+      time,
+      Number.isFinite(vol) ? { time, open, high, low, close, volume: vol } : { time, open, high, low, close }
+    );
+  };
+
+  for (const b of existing) upsert(b);
+  for (const b of incoming) upsert(b);
+
+  const sorted = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+  const maxBars = edgeArchiveMaxBars(tf);
+  return sorted.length > maxBars ? sorted.slice(sorted.length - maxBars) : sorted;
+}
+
+function edgeFormatMetaWithUrl(row: any, supabaseUrl: string): any {
+  const cleanOrigin = supabaseUrl.replace(/\/+$/, '');
+  const storagePath = String(row.storage_path || '').trim();
+  return {
+    ...row,
+    publicUrl:
+      cleanOrigin && storagePath
+        ? `${cleanOrigin}/storage/v1/object/public/${SHARED_ARCHIVE_BUCKET}/${storagePath}`
+        : '',
+  };
+}
+
+async function edgeVerifySupabaseUserJwt(
+  req: Request,
+  supabaseUrl: string,
+  anonKey: string
+): Promise<{ ok: boolean; userId?: string; error?: string }> {
+  const authHeader = (req.headers.get('authorization') || '').trim();
+  const bearer = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  if (!bearer || bearer === anonKey) {
+    return { ok: false, error: 'Login akun Supabase diperlukan untuk memperbarui arsip cloud.' };
+  }
+  try {
+    const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
+      method: 'GET',
+      headers: {
+        apikey: anonKey,
+        Authorization: `Bearer ${bearer}`,
+      },
+    });
+    if (!res.ok) {
+      return { ok: false, error: 'Sesi login Supabase tidak valid atau kedaluwarsa.' };
+    }
+    const user = await res.json();
+    if (!user?.id) {
+      return { ok: false, error: 'Akun Supabase tidak terverifikasi.' };
+    }
+    return { ok: true, userId: String(user.id) };
+  } catch {
+    return { ok: false, error: 'Gagal memverifikasi sesi login Supabase.' };
+  }
+}
+
+async function edgeFetchBinanceArchiveBars(
+  binanceSymbol: string,
+  tf: string,
+  targetBars: number
+): Promise<any[]> {
+  const interval = edgeToBinanceInterval(tf);
+  const bases = ['https://data-api.binance.vision', 'https://api.binance.com'];
+  const maxPages = Math.min(Math.max(1, Math.ceil(targetBars / 1000)), 4);
+  const collected: any[] = [];
+  let endTime: number | undefined = undefined;
+
+  for (let page = 0; page < maxPages; page++) {
+    const limit = Math.min(1000, Math.max(50, targetBars - collected.length));
+    const qs = new URLSearchParams({
+      symbol: binanceSymbol,
+      interval,
+      limit: String(limit),
+    });
+    if (endTime !== undefined) qs.set('endTime', String(endTime));
+
+    let pageRows: any[] | null = null;
+    for (const base of bases) {
+      try {
+        const res = await fetch(`${base}/api/v3/klines?${qs.toString()}`, {
+          headers: { Accept: 'application/json' },
+        });
+        if (!res.ok) continue;
+        const json = await res.json();
+        if (Array.isArray(json) && json.length > 0) {
+          pageRows = json;
+          break;
+        }
+      } catch {
+        // try fallback base
+      }
+    }
+    if (!pageRows || pageRows.length === 0) break;
+
+    const mapped = pageRows
+      .map((k: any) => ({
+        time: Number(k[0]),
+        open: Number(k[1]),
+        high: Number(k[2]),
+        low: Number(k[3]),
+        close: Number(k[4]),
+        volume: Number(k[5]),
+      }))
+      .filter((b: any) => Number.isFinite(b.time) && Number.isFinite(b.open) && b.high >= b.low);
+
+    if (mapped.length === 0) break;
+    collected.push(...mapped);
+
+    const earliest = mapped[0].time;
+    if (pageRows.length < limit || collected.length >= targetBars) break;
+    endTime = earliest - 1;
+  }
+
+  return collected;
+}
+
+async function edgeFetchTwelveDataArchiveBars(
+  twelveDataSymbol: string,
+  tf: string,
+  outputsize: number,
+  apiKey: string
+): Promise<{ bars: any[]; status?: number; error?: string }> {
+  const interval = edgeToTwelveDataInterval(tf);
+  const clampedSize = Math.min(Math.max(30, outputsize), 5000);
+  const qs = new URLSearchParams({
+    symbol: twelveDataSymbol,
+    interval,
+    outputsize: String(clampedSize),
+    timezone: 'UTC',
+    apikey: apiKey,
+  });
+
+  try {
+    const res = await fetch(`https://api.twelvedata.com/time_series?${qs.toString()}`, {
+      headers: { Accept: 'application/json' },
+    });
+    const json = await res.json().catch(() => null);
+    if (res.status === 429 || json?.code === 429) {
+      return {
+        bars: [],
+        status: 429,
+        error: 'Kuota API TwelveData sedang penuh (429). Coba lagi beberapa menit lagi.',
+      };
+    }
+    if (!res.ok || json?.status === 'error' || !Array.isArray(json?.values)) {
+      return {
+        bars: [],
+        status: res.ok ? 502 : res.status,
+        error: json?.message || 'Gagal mengambil data candle dari TwelveData.',
+      };
+    }
+    const bars = json.values
+      .map((v: any) => ({
+        time: edgeParseTwelveDataUtcMs(v?.datetime),
+        open: Number(v?.open),
+        high: Number(v?.high),
+        low: Number(v?.low),
+        close: Number(v?.close),
+        volume: v?.volume !== undefined ? Number(v.volume) : undefined,
+      }))
+      .filter(
+        (b: any) =>
+          Number.isFinite(b.time) &&
+          Number.isFinite(b.open) &&
+          Number.isFinite(b.high) &&
+          Number.isFinite(b.low) &&
+          Number.isFinite(b.close) &&
+          b.high >= b.low
+      )
+      .sort((a: any, b: any) => a.time - b.time);
+
+    return { bars };
+  } catch (err: any) {
+    return { bars: [], status: 502, error: err?.message || 'Koneksi ke TwelveData gagal.' };
+  }
+}
+
+async function handleMarketArchiveGet(reqUrl: URL): Promise<Response> {
+  const feed = String(reqUrl.searchParams.get('feed') || '').trim().toLowerCase();
+  const ticker = edgeNormalizeArchiveTicker(reqUrl.searchParams.get('ticker'));
+  const timeframe = edgeNormalizeArchiveTf(reqUrl.searchParams.get('timeframe'));
+
+  if (
+    (feed !== 'twelvedata' && feed !== 'binance') ||
+    !SHARED_ARCHIVE_TICKER_RE.test(ticker) ||
+    !SHARED_ARCHIVE_ALLOWED_TFS.has(timeframe)
+  ) {
+    return jsonResponse({ success: false, error: 'Parameter feed/ticker/timeframe tidak valid.' }, 400);
+  }
+
+  const supabaseUrl = (Deno.env.get('SUPABASE_URL') || '').trim().replace(/\/+$/, '');
+  const apiKey = (
+    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ||
+    Deno.env.get('SUPABASE_ANON_KEY') ||
+    ''
+  ).trim();
+  if (!supabaseUrl || !apiKey) {
+    return jsonResponse({ success: false, error: 'Konfigurasi server Supabase belum lengkap.' }, 503);
+  }
+
+  const archiveKey = `${feed.toUpperCase()}|${ticker}|${timeframe}`;
+  try {
+    const restUrl = `${supabaseUrl}/rest/v1/market_archive_meta?archive_key=eq.${encodeURIComponent(
+      archiveKey
+    )}&select=archive_key,feed,ticker,timeframe,storage_path,first_bar_time,last_bar_time,bar_count,size_bytes,updated_at&limit=1`;
+    const res = await fetch(restUrl, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        apikey: apiKey,
+        Authorization: `Bearer ${apiKey}`,
+      },
+    });
+    if (!res.ok) {
+      return jsonResponse({
+        success: true,
+        exists: false,
+        needsConfig: res.status === 404,
+        meta: null,
+      });
+    }
+    const rows = await res.json();
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return jsonResponse({ success: true, exists: false, meta: null });
+    }
+    return jsonResponse({
+      success: true,
+      exists: true,
+      meta: edgeFormatMetaWithUrl(rows[0], supabaseUrl),
+    });
+  } catch (err: any) {
+    return jsonResponse({ success: false, error: err?.message || 'Gagal membaca metadata arsip.' }, 500);
+  }
+}
+
+async function handleMarketArchiveSync(req: Request): Promise<Response> {
+  const supabaseUrl = (Deno.env.get('SUPABASE_URL') || '').trim().replace(/\/+$/, '');
+  const anonKey = (Deno.env.get('SUPABASE_ANON_KEY') || '').trim();
+  const serviceRoleKey = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '').trim();
+  if (!supabaseUrl || !anonKey || !serviceRoleKey) {
+    return jsonResponse(
+      { success: false, error: 'Server Supabase belum dikonfigurasi untuk menulis arsip.' },
+      503
+    );
+  }
+
+  const authCheck = await edgeVerifySupabaseUserJwt(req, supabaseUrl, anonKey);
+  if (!authCheck.ok) {
+    return jsonResponse({ success: false, error: authCheck.error || 'Unauthorized.' }, 401);
+  }
+
+  let body: any = null;
+  try {
+    body = await req.json();
+  } catch {
+    return jsonResponse({ success: false, error: 'Body JSON tidak valid.' }, 400);
+  }
+
+  const feed = String(body?.feed || '').trim().toLowerCase();
+  const ticker = edgeNormalizeArchiveTicker(body?.ticker);
+  const timeframe = edgeNormalizeArchiveTf(body?.timeframe);
+  const symMeta = SHARED_ARCHIVE_SYMBOL_MAP[ticker];
+
+  if (
+    (feed !== 'twelvedata' && feed !== 'binance') ||
+    !SHARED_ARCHIVE_TICKER_RE.test(ticker) ||
+    !SHARED_ARCHIVE_ALLOWED_TFS.has(timeframe) ||
+    !symMeta
+  ) {
+    return jsonResponse(
+      { success: false, error: 'Pair atau timeframe tidak didukung untuk arsip bersama.' },
+      400
+    );
+  }
+
+  if (feed === 'binance' && !symMeta.binanceSymbol) {
+    return jsonResponse(
+      { success: false, error: `Feed Binance tidak tersedia untuk pair ${ticker}.` },
+      400
+    );
+  }
+  if (feed === 'twelvedata' && !symMeta.twelveDataSymbol) {
+    return jsonResponse(
+      { success: false, error: `Feed TwelveData tidak tersedia untuk pair ${ticker}.` },
+      400
+    );
+  }
+
+  const twelveDataKey = (Deno.env.get('TWELVE_DATA_API_KEY') || '').trim();
+  if (feed === 'twelvedata' && !twelveDataKey) {
+    return jsonResponse(
+      {
+        success: false,
+        error:
+          'Secret TWELVE_DATA_API_KEY belum ditambahkan di Supabase Secrets. Untuk Binance bisa langsung digunakan tanpa API key.',
+      },
+      503
+    );
+  }
+
+  const archiveKey = `${feed.toUpperCase()}|${ticker}|${timeframe}`;
+  const storagePath = `${feed}/${ticker}/${timeframe}.json.gz`;
+  const nowMs = Date.now();
+
+  // Check existing metadata row for cooldown & delta-sync sizing
+  let existingMeta: any = null;
+  try {
+    const metaRes = await fetch(
+      `${supabaseUrl}/rest/v1/market_archive_meta?archive_key=eq.${encodeURIComponent(
+        archiveKey
+      )}&select=archive_key,feed,ticker,timeframe,storage_path,first_bar_time,last_bar_time,bar_count,size_bytes,updated_at&limit=1`,
+      {
+        headers: {
+          Accept: 'application/json',
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+        },
+      }
+    );
+    if (metaRes.status === 404) {
+      return jsonResponse(
+        {
+          success: false,
+          error:
+            'Tabel market_archive_meta belum dibuat. Jalankan bagian 6 dari supabaseSchema.sql di Supabase SQL Editor.',
+        },
+        503
+      );
+    }
+    if (metaRes.ok) {
+      const rows = await metaRes.json();
+      if (Array.isArray(rows) && rows.length > 0) existingMeta = rows[0];
+    }
+  } catch {
+    // continue gracefully
+  }
+
+  const memLastSync = sharedArchiveCooldownMap.get(archiveKey) ?? 0;
+  const dbLastSync = existingMeta?.updated_at ? Date.parse(existingMeta.updated_at) : 0;
+  const latestSyncAt = Math.max(memLastSync, Number.isFinite(dbLastSync) ? dbLastSync : 0);
+  if (latestSyncAt > 0 && nowMs - latestSyncAt < SHARED_ARCHIVE_SYNC_COOLDOWN_MS && existingMeta) {
+    return jsonResponse({
+      success: true,
+      skipped: true,
+      meta: edgeFormatMetaWithUrl(existingMeta, supabaseUrl),
+      message: 'Arsip cloud baru saja diperbarui. Menggunakan versi terbaru.',
+    });
+  }
+
+  // Decide authoritative fetch size (delta when cloud archive already exists)
+  const barMs = edgeArchiveTfDurationMs(timeframe);
+  const existingLastMs = Number(existingMeta?.last_bar_time || 0);
+  const existingBarCount = Number(existingMeta?.bar_count || 0);
+  const missingBars =
+    existingLastMs > 0 ? Math.ceil(Math.max(0, nowMs - existingLastMs) / barMs) : Infinity;
+
+  let incomingBars: any[] = [];
+  if (feed === 'binance') {
+    const targetLimit =
+      existingBarCount >= 500 && missingBars <= 900 ? Math.min(Math.max(missingBars + 15, 50), 1000) : 3000;
+    incomingBars = await edgeFetchBinanceArchiveBars(symMeta.binanceSymbol!, timeframe, targetLimit);
+    if (incomingBars.length === 0) {
+      return jsonResponse({ success: false, error: 'Gagal mengambil data candle dari Binance.' }, 502);
+    }
+  } else {
+    const targetLimit =
+      existingBarCount >= 300 && missingBars <= 1400
+        ? Math.min(Math.max(missingBars + 15, 50), 1500)
+        : 5000;
+    const tdRes = await edgeFetchTwelveDataArchiveBars(
+      symMeta.twelveDataSymbol!,
+      timeframe,
+      targetLimit,
+      twelveDataKey
+    );
+    if (tdRes.bars.length === 0) {
+      return jsonResponse(
+        { success: false, error: tdRes.error || 'Gagal mengambil data candle dari TwelveData.' },
+        tdRes.status || 502
+      );
+    }
+    incomingBars = tdRes.bars;
+  }
+
+  // Download existing bundle so we merge incrementally rather than losing older depth
+  let existingBars: any[] = [];
+  if (existingMeta?.storage_path) {
+    try {
+      const objRes = await fetch(
+        `${supabaseUrl}/storage/v1/object/${SHARED_ARCHIVE_BUCKET}/${existingMeta.storage_path}`,
+        {
+          headers: {
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`,
+          },
+        }
+      );
+      if (objRes.ok) {
+        const buf = await objRes.arrayBuffer();
+        const decoded = await edgeGunzipJson(buf);
+        existingBars = edgeUnpackArchiveBars(decoded);
+      }
+    } catch {
+      existingBars = [];
+    }
+  }
+
+  const mergedBars = edgeMergePruneArchiveBars(
+    existingBars,
+    incomingBars,
+    timeframe,
+    symMeta.is24x7,
+    nowMs
+  );
+  if (mergedBars.length === 0) {
+    return jsonResponse({ success: false, error: 'Tidak ada data candle valid untuk disimpan.' }, 502);
+  }
+
+  const packed = mergedBars.map((b: any) =>
+    b.volume !== undefined && Number.isFinite(b.volume)
+      ? [b.time, b.open, b.high, b.low, b.close, b.volume]
+      : [b.time, b.open, b.high, b.low, b.close]
+  );
+  const payload = {
+    v: 1,
+    feed,
+    ticker,
+    timeframe,
+    updatedAt: nowMs,
+    bars: packed,
+  };
+  const gzipped = await edgeGzipJsonBytes(payload);
+
+  // Upload gzip bundle via service_role key
+  const uploadRes = await fetch(
+    `${supabaseUrl}/storage/v1/object/${SHARED_ARCHIVE_BUCKET}/${storagePath}`,
+    {
+      method: 'POST',
+      headers: {
+        apikey: serviceRoleKey,
+        Authorization: `Bearer ${serviceRoleKey}`,
+        'Content-Type': 'application/gzip',
+        'x-upsert': 'true',
+        'Cache-Control': 'public, max-age=60',
+      },
+      body: gzipped,
+    }
+  );
+  if (!uploadRes.ok) {
+    const errText = await uploadRes.text().catch(() => '');
+    return jsonResponse(
+      {
+        success: false,
+        error: `Gagal upload arsip ke Supabase Storage (${uploadRes.status}). Pastikan bucket '${SHARED_ARCHIVE_BUCKET}' sudah dibuat.${errText ? ` ${errText.slice(0, 120)}` : ''}`,
+      },
+      503
+    );
+  }
+
+  const rowPayload = {
+    archive_key: archiveKey,
+    feed,
+    ticker,
+    timeframe,
+    storage_path: storagePath,
+    first_bar_time: mergedBars[0].time,
+    last_bar_time: mergedBars[mergedBars.length - 1].time,
+    bar_count: mergedBars.length,
+    size_bytes: gzipped.byteLength,
+    updated_at: new Date(nowMs).toISOString(),
+  };
+
+  const upsertRes = await fetch(
+    `${supabaseUrl}/rest/v1/market_archive_meta?on_conflict=archive_key`,
+    {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        apikey: serviceRoleKey,
+        Authorization: `Bearer ${serviceRoleKey}`,
+        Prefer: 'resolution=merge-duplicates,return=representation',
+      },
+      body: JSON.stringify(rowPayload),
+    }
+  );
+  if (!upsertRes.ok) {
+    return jsonResponse(
+      { success: false, error: `Upload berhasil, tetapi gagal menyimpan metadata (${upsertRes.status}).` },
+      500
+    );
+  }
+
+  const savedRows = await upsertRes.json().catch(() => [rowPayload]);
+  const savedRow = Array.isArray(savedRows) && savedRows[0] ? savedRows[0] : rowPayload;
+  sharedArchiveCooldownMap.set(archiveKey, nowMs);
+
+  const barsAdded = Math.max(0, mergedBars.length - existingBars.length);
+  const sizeKb = Math.max(1, Math.round(gzipped.byteLength / 1024));
+  return jsonResponse({
+    success: true,
+    skipped: false,
+    barsAdded,
+    meta: edgeFormatMetaWithUrl(savedRow, supabaseUrl),
+    message: `Arsip cloud siap · ${mergedBars.length.toLocaleString()} bar (~${sizeKb} KB gzip)`,
+  });
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -6129,6 +6883,7 @@ Deno.serve(async (req: Request) => {
   const isProxyRoute =
     req.method === 'GET' &&
     (path.endsWith('/api/proxy') ||
+      path.endsWith('/api/market-archive') ||
       path.endsWith('/api/macro-news/official-feeds') ||
       path.endsWith('/api/macro-news/history-backfill') ||
       path.endsWith('/api/macro-news/fundamental-btc-feeds'));
@@ -6156,6 +6911,14 @@ Deno.serve(async (req: Request) => {
 
   if (req.method === 'GET' && path.endsWith('/api/proxy')) {
     return handleProxy(reqUrl);
+  }
+
+  if (req.method === 'GET' && path.endsWith('/api/market-archive')) {
+    return handleMarketArchiveGet(reqUrl);
+  }
+
+  if (req.method === 'POST' && path.endsWith('/api/market-archive/sync')) {
+    return handleMarketArchiveSync(req);
   }
 
   if (req.method === 'GET' && path.endsWith('/api/macro-news/official-feeds')) {

@@ -24,6 +24,7 @@ import {
   mergeVelaHistoryBars,
   readVelaHistoryBars,
 } from './velaCandleHistoryDb';
+import { hydrateFromSharedArchiveIfNewer } from './velaSharedMarketArchive';
 
 export type VelaFeedSourceKind = 'binance' | 'twelvedata' | 'cache' | 'indexeddb' | 'unavailable';
 export type VelaFeedPreference = 'twelvedata' | 'binance';
@@ -216,24 +217,86 @@ interface MemoryBarsEntry {
   note?: string;
 }
 
-function hasAdequateTwoWeekArchive(
+export interface ArchiveAdequacyTarget {
+  minBars: number;
+  minSpanMs: number;
+}
+
+/**
+ * Realistic per-timeframe minimum bar count and time span thresholds so higher timeframes
+ * (1D, 4h, 1h, 30m, 15m) properly hit the offline-first zero-API-call path and delta sync.
+ */
+export function getArchiveAdequacyTargets(
+  velaTf: string,
+  is24x7: boolean
+): ArchiveAdequacyTarget {
+  const tf = String(velaTf || '').trim().toUpperCase();
+  switch (tf) {
+    case '1':
+      return { minBars: is24x7 ? 4500 : 3200, minSpanMs: 3 * DAY_MS };
+    case '3':
+      return { minBars: is24x7 ? 3200 : 2200, minSpanMs: 7 * DAY_MS };
+    case '5':
+      return { minBars: is24x7 ? 4200 : 3800, minSpanMs: M5_TWO_WEEK_MIN_SPAN_MS };
+    case '15':
+      return { minBars: is24x7 ? 1500 : 1050, minSpanMs: M5_TWO_WEEK_MIN_SPAN_MS };
+    case '30':
+      return { minBars: is24x7 ? 750 : 520, minSpanMs: M5_TWO_WEEK_MIN_SPAN_MS };
+    case '60':
+    case '1H':
+      return { minBars: is24x7 ? 380 : 260, minSpanMs: M5_TWO_WEEK_MIN_SPAN_MS };
+    case '240':
+    case '4H':
+      return { minBars: is24x7 ? 95 : 65, minSpanMs: M5_TWO_WEEK_MIN_SPAN_MS };
+    case '1D':
+    case 'D':
+      return { minBars: is24x7 ? 30 : 22, minSpanMs: 30 * DAY_MS };
+    case '1W':
+    case 'W':
+      return { minBars: 10, minSpanMs: 70 * DAY_MS };
+    default:
+      return { minBars: is24x7 ? 380 : 260, minSpanMs: M5_TWO_WEEK_MIN_SPAN_MS };
+  }
+}
+
+export function hasAdequateArchiveForTimeframe(
   archive: readonly OHLCV[],
   velaTf: string,
-  is24x7: boolean,
-  nowMs: number = Date.now()
+  is24x7: boolean
 ): boolean {
   if (archive.length === 0) return false;
   const oldest = archive[0].time;
   const newest = archive[archive.length - 1].time;
   const spanMs = newest - oldest;
+  if (!Number.isFinite(spanMs) || spanMs < 0) return false;
+  const target = getArchiveAdequacyTargets(velaTf, is24x7);
+  return archive.length >= target.minBars && spanMs >= target.minSpanMs;
+}
 
-  if (velaTf === '5') {
-    const minBars = is24x7 ? 4200 : 3800;
-    const isFreshTail = nowMs - newest <= 3 * DAY_MS;
-    return archive.length >= minBars && spanMs >= M5_TWO_WEEK_MIN_SPAN_MS && isFreshTail;
-  }
+/**
+ * Allows delta fetching even when the app has been closed for several days, as long as the
+ * missing tail fits safely inside a single provider response cap (no silent gap left behind).
+ */
+export function canUseDeltaFetchForArchive(
+  archive: readonly OHLCV[],
+  velaTf: string,
+  is24x7: boolean,
+  nowMs: number = Date.now(),
+  maxDeltaBars: number = 1500
+): boolean {
+  if (!hasAdequateArchiveForTimeframe(archive, velaTf, is24x7)) return false;
+  const newest = archive[archive.length - 1].time;
+  const barMs = Math.max(60_000, getTimeframeDurationMs(velaTf));
+  const missingBars = Math.ceil(Math.max(0, nowMs - newest) / barMs);
+  return missingBars <= maxDeltaBars;
+}
 
-  return archive.length >= 2400 && spanMs >= M5_TWO_WEEK_MIN_SPAN_MS;
+function hasAdequateTwoWeekArchive(
+  archive: readonly OHLCV[],
+  velaTf: string,
+  is24x7: boolean
+): boolean {
+  return hasAdequateArchiveForTimeframe(archive, velaTf, is24x7);
 }
 
 /**
@@ -949,17 +1012,17 @@ export class TradeVaultVelaProvider implements DataProvider {
 
     // Load locally archived 6-month IndexedDB history strictly for the active feed
     const readNowMs = Date.now();
-    const idbStoredAll = await readVelaHistoryBars(
+    let idbStoredAll = await readVelaHistoryBars(
       meta.ticker,
       tf.velaTf,
       readNowMs,
       this.preferredFeed
     );
-    const legacyCacheAll =
+    let legacyCacheAll =
       idbStoredAll.length > 0
         ? []
         : readTradeVaultCandleCache(meta, tf.cacheInterval, this.preferredFeed);
-    const localArchive = idbStoredAll.length > 0 ? idbStoredAll : legacyCacheAll;
+    let localArchive = idbStoredAll.length > 0 ? idbStoredAll : legacyCacheAll;
 
     // Strictly respect Offline Mode & offline device state — never hang on network timeouts
     const isOffline =
@@ -1072,10 +1135,43 @@ export class TradeVaultVelaProvider implements DataProvider {
     }
 
     const nowMs = Date.now();
-    const archiveCoversTwoWeeks = hasAdequateTwoWeekArchive(localArchive, tf.velaTf, meta.is24x7, nowMs);
+    let archiveCoversTwoWeeks = hasAdequateTwoWeekArchive(localArchive, tf.velaTf, meta.is24x7);
 
-    // Offline-first zero-token path: if feed-isolated IndexedDB ALREADY covers 2+ weeks AND
-    // is either currently in Replay OR already contains the live/weekend closing bar,
+    // Cross-device shared cloud archive bootstrap: when this device's local archive is empty or
+    // sparse (e.g., new device, fresh APK install, or different account), download the compressed
+    // public market archive bundle from Supabase Storage BEFORE spending TwelveData/Binance quota.
+    if (isInitLoad && !this.replayActive && !archiveCoversTwoWeeks) {
+      try {
+        const cloudHydrate = await hydrateFromSharedArchiveIfNewer({
+          feed: this.preferredFeed,
+          ticker: meta.ticker,
+          timeframe: tf.velaTf,
+          timeoutMs: 5000,
+        });
+        if (cloudHydrate.hydrated) {
+          idbStoredAll = await readVelaHistoryBars(
+            meta.ticker,
+            tf.velaTf,
+            nowMs,
+            this.preferredFeed
+          );
+          if (idbStoredAll.length > 0) {
+            legacyCacheAll = [];
+            localArchive = idbStoredAll;
+            archiveCoversTwoWeeks = hasAdequateTwoWeekArchive(
+              localArchive,
+              tf.velaTf,
+              meta.is24x7
+            );
+          }
+        }
+      } catch {
+        // Non-fatal: continue smoothly to live provider fetch
+      }
+    }
+
+    // Offline-first zero-token path: if feed-isolated IndexedDB ALREADY meets timeframe-aware
+    // adequacy AND is either in Replay OR already contains the live/weekend closing bar,
     // serve 100% locally with ZERO API calls!
     if (
       !isLivePoll &&
@@ -1134,20 +1230,21 @@ export class TradeVaultVelaProvider implements DataProvider {
       if (providerKind === 'twelvedata') {
         if (twelveDataInCooldown && isLivePoll) continue;
 
-        // Only trust the 2-week coverage shortcut when evaluating the active feed's own archive.
-        const tdArchiveCoversTwoWeeks =
-          this.preferredFeed === 'twelvedata' ? archiveCoversTwoWeeks : false;
+        // Only trust delta fetch on the active feed's archive when the missing tail fits cleanly
+        // inside a single TwelveData request (up to 1,500 bars) so no gap is ever created.
+        const tdCanDelta =
+          this.preferredFeed === 'twelvedata'
+            ? canUseDeltaFetchForArchive(localArchive, tf.velaTf, meta.is24x7, nowMs, 1500)
+            : false;
 
-        // Only fetch the minimal missing delta when archive ALREADY spans 2+ full weeks cleanly.
-        // Otherwise always hydrate full 5,000 bars so 2-week history + EMA200 warmup is never cut short.
-        const tdDeltaLimit = computeDeltaFetchLimit(localArchive, tf.velaTf, nowMs, 50, 600);
+        const tdDeltaLimit = computeDeltaFetchLimit(localArchive, tf.velaTf, nowMs, 50, 1500);
         const smartTdLimit =
-          isLivePoll && tdArchiveCoversTwoWeeks
+          isLivePoll && tdCanDelta
             ? 50
-            : !isHistoricalBackfill && !isRangeFromOnly && tdArchiveCoversTwoWeeks
+            : !isHistoricalBackfill && !isRangeFromOnly && tdCanDelta
               ? tdDeltaLimit
-              : isRangeFromOnly && tdArchiveCoversTwoWeeks
-                ? Math.min(Math.max(tdDeltaLimit, 120), 1000)
+              : isRangeFromOnly && tdCanDelta
+                ? Math.min(Math.max(tdDeltaLimit, 120), 1500)
                 : !isHistoricalBackfill
                   ? desiredInitialBars
                   : Math.min(Math.max(apiLimit, 1500), 5000);
@@ -1208,16 +1305,18 @@ export class TradeVaultVelaProvider implements DataProvider {
           fallbackNote = td.errorNote;
         }
       } else {
-        const binanceArchiveCoversTwoWeeks =
-          this.preferredFeed === 'binance' ? archiveCoversTwoWeeks : false;
+        const binanceCanDelta =
+          this.preferredFeed === 'binance'
+            ? canUseDeltaFetchForArchive(localArchive, tf.velaTf, meta.is24x7, nowMs, 1000)
+            : false;
 
         const binDeltaLimit = computeDeltaFetchLimit(localArchive, tf.velaTf, nowMs, 50, 1000);
         const smartBinanceLimit =
-          isLivePoll && binanceArchiveCoversTwoWeeks
+          isLivePoll && binanceCanDelta
             ? 30
-            : !isHistoricalBackfill && !isRangeFromOnly && binanceArchiveCoversTwoWeeks
+            : !isHistoricalBackfill && !isRangeFromOnly && binanceCanDelta
               ? binDeltaLimit
-              : isRangeFromOnly && binanceArchiveCoversTwoWeeks
+              : isRangeFromOnly && binanceCanDelta
                 ? Math.min(Math.max(binDeltaLimit, 120), 1000)
                 : !isHistoricalBackfill
                   ? desiredInitialBars
@@ -1334,7 +1433,8 @@ export class TradeVaultVelaProvider implements DataProvider {
 
     const bgKey = `${this.preferredFeed}|${meta.ticker}|${tf.velaTf}`;
     const lastSyncAt = this.bgSyncAt.get(bgKey) ?? 0;
-    const adequate = hasAdequateTwoWeekArchive(existing, tf.velaTf, meta.is24x7, nowMs);
+    const adequate = hasAdequateArchiveForTimeframe(existing, tf.velaTf, meta.is24x7);
+    const canDelta = canUseDeltaFetchForArchive(existing, tf.velaTf, meta.is24x7, nowMs, 1000);
     const barDurationMs = getTimeframeDurationMs(tf.velaTf);
     const newestTime = existing.length > 0 ? existing[existing.length - 1].time : 0;
     const tailStale = existing.length === 0 || nowMs - newestTime >= barDurationMs;
@@ -1351,8 +1451,8 @@ export class TradeVaultVelaProvider implements DataProvider {
     }
 
     this.bgSyncAt.set(bgKey, nowMs);
-    const fetchLimit = adequate
-      ? computeDeltaFetchLimit(existing, tf.velaTf, nowMs, 50, 400)
+    const fetchLimit = canDelta
+      ? computeDeltaFetchLimit(existing, tf.velaTf, nowMs, 50, 1000)
       : 5000;
     const twelveDataInCooldown = nowMs < this.twelveDataCooldownUntilMs;
     const order: Array<'twelvedata' | 'binance'> =

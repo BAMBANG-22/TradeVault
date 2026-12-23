@@ -214,3 +214,44 @@ CREATE POLICY "Pengguna terautentikasi dapat menyimpan cache macro_news_snapshot
     TO authenticated
     WITH CHECK (auth.uid() IS NOT NULL);
 
+-- ====================================================================
+-- 6. ARSIP DATA CHART BERSAMA LINTAS PERANGKAT (market_archive_meta + bucket)
+-- ====================================================================
+-- Data candle OHLCV bersifat publik & identik untuk semua akun (bukan data privat trader).
+-- Klien (akun sama maupun berbeda di perangkat baru) hanya boleh MEMBACA.
+-- Penulisan/pembaruan arsip dilakukan secara otoritatif oleh Edge Function `tradevault-api`
+-- menggunakan service_role key agar terhindar dari manipulasi data maupun duplikasi kuota API.
+
+CREATE TABLE IF NOT EXISTS public.market_archive_meta (
+    archive_key TEXT PRIMARY KEY,
+    feed TEXT NOT NULL CHECK (feed IN ('twelvedata', 'binance')),
+    ticker TEXT NOT NULL CHECK (ticker ~ '^[A-Z0-9]{3,16}$'),
+    timeframe TEXT NOT NULL CHECK (timeframe IN ('1', '3', '5', '15', '30', '60', '240', '1D', '1W')),
+    storage_path TEXT NOT NULL CHECK (storage_path ~ '^(twelvedata|binance)/[A-Z0-9]{3,16}/(1|3|5|15|30|60|240|1D|1W)\.json\.gz$'),
+    first_bar_time BIGINT NOT NULL,
+    last_bar_time BIGINT NOT NULL,
+    bar_count INTEGER NOT NULL CHECK (bar_count >= 0),
+    size_bytes INTEGER NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_market_archive_meta_feed_ticker
+    ON public.market_archive_meta(feed, ticker, timeframe);
+
+ALTER TABLE public.market_archive_meta ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Semua pengguna dapat membaca metadata arsip pasar" ON public.market_archive_meta;
+CREATE POLICY "Semua pengguna dapat membaca metadata arsip pasar"
+    ON public.market_archive_meta FOR SELECT
+    USING (true);
+
+-- Bucket publik khusus file arsip pasar bersama (.json.gz) — tanpa policy tulis klien.
+INSERT INTO storage.buckets (id, name, public)
+VALUES ('market-archives', 'market-archives', true)
+ON CONFLICT (id) DO UPDATE SET public = true;
+
+DROP POLICY IF EXISTS "Semua pengguna dapat mengunduh arsip pasar" ON storage.objects;
+CREATE POLICY "Semua pengguna dapat mengunduh arsip pasar"
+    ON storage.objects FOR SELECT
+    USING (bucket_id = 'market-archives');
+
