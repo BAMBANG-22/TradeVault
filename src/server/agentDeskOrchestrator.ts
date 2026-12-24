@@ -86,12 +86,76 @@ export interface AgentDeskEnvKeys {
 
 const GEMINI_FAST_CHAT_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'] as const;
 const GEMINI_DEEP_CHAT_MODELS = ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
-const GROQ_MODELS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'] as const;
-const OPENROUTER_FREE_MODELS = [
-  'google/gemma-4-31b-it:free',
-  'google/gemma-4-26b-a4b-it:free',
-  'openrouter/free',
+const GROQ_MODELS = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3-32b',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
 ] as const;
+const GROQ_NON_CHAT_MODEL_RE = /whisper|tts|playai|guard|prompt-guard|embed|safeguard|orpheus/i;
+const GROQ_PREFERRED_MODEL_ORDER = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3-32b',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant',
+] as const;
+const OPENROUTER_FREE_MODELS = [
+  'openrouter/free',
+  'google/gemma-3-27b-it:free',
+  'google/gemma-4-31b-it:free',
+  'meta-llama/llama-3.3-70b-instruct:free',
+] as const;
+
+let cachedGroqModels: { models: string[]; expiresAt: number } | null = null;
+const GROQ_MODELS_CACHE_TTL_MS = 30 * 60 * 1000;
+
+async function resolveActiveGroqModels(apiKey: string, timeoutCapMs = 1800): Promise<readonly string[]> {
+  if (cachedGroqModels && Date.now() < cachedGroqModels.expiresAt && cachedGroqModels.models.length > 0) {
+    return cachedGroqModels.models;
+  }
+  try {
+    const res = await withAbortTimeout(
+      (signal) =>
+        fetch('https://api.groq.com/openai/v1/models', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${apiKey}` },
+          signal,
+        }),
+      Math.min(timeoutCapMs, 1800),
+      'groq(models)'
+    );
+    if (!res.ok) return GROQ_MODELS;
+    const payload = (await res.json()) as { data?: Array<{ id?: unknown }> };
+    const available = Array.isArray(payload?.data)
+      ? payload.data
+          .map((m) => (typeof m?.id === 'string' ? m.id.trim() : ''))
+          .filter((id) => Boolean(id) && !GROQ_NON_CHAT_MODEL_RE.test(id))
+      : [];
+    if (available.length === 0) return GROQ_MODELS;
+
+    const availableSet = new Set(available);
+    const ranked = GROQ_PREFERRED_MODEL_ORDER.filter((id) => availableSet.has(id));
+    for (const id of available) {
+      if (ranked.length >= 4) break;
+      if (!ranked.includes(id as (typeof GROQ_PREFERRED_MODEL_ORDER)[number])) {
+        ranked.push(id as (typeof GROQ_PREFERRED_MODEL_ORDER)[number]);
+      }
+    }
+    if (ranked.length > 0) {
+      cachedGroqModels = {
+        models: ranked.slice(0, 4),
+        expiresAt: Date.now() + GROQ_MODELS_CACHE_TTL_MS,
+      };
+      return cachedGroqModels.models;
+    }
+  } catch {
+    // Non-fatal: fall back cleanly to static GROQ_MODELS roster
+  }
+  return GROQ_MODELS;
+}
 
 // Short in-memory cooldown when an external provider fails with 401/402/403/404/429
 // so subsequent chat turns skip broken/unavailable providers in 0ms.
@@ -476,10 +540,18 @@ async function callOpenAiCompatibleProvider(params: {
           model,
           messages,
           temperature: params.temperature ?? (params.expectJson ? 0.35 : 0.7),
-          max_tokens: 1300,
+          max_tokens: 2600,
         };
-        if (params.expectJson && params.provider === 'groq') {
-          body.response_format = { type: 'json_object' };
+        if (params.provider === 'openrouter') {
+          body.reasoning = { effort: 'low', exclude: true };
+        }
+        if (params.provider === 'groq') {
+          if (model.startsWith('openai/gpt-oss-')) {
+            body.reasoning_effort = 'low';
+          }
+          if (params.expectJson) {
+            body.response_format = { type: 'json_object' };
+          }
         }
 
         const res = await withAbortTimeout(
@@ -583,11 +655,15 @@ async function runWithProviderCascade(params: {
     }
     try {
       if (prov === 'groq' && params.keys.groqKeys.length > 0) {
+        const activeGroqModels = await resolveActiveGroqModels(
+          params.keys.groqKeys[0],
+          getRemainingBudgetMs(params.deadlineMs, Math.min(params.timeoutMs, 5_000))
+        );
         const res = await callOpenAiCompatibleProvider({
           provider: 'groq',
           endpoint: 'https://api.groq.com/openai/v1/chat/completions',
           keys: params.keys.groqKeys,
-          models: GROQ_MODELS,
+          models: activeGroqModels,
           systemInstruction: params.systemInstruction,
           userPrompt: params.userPrompt,
           history: params.history,
@@ -714,8 +790,8 @@ Keluarkan memo padat (maks 320 kata) hanya dari angka nyata di dataset.`;
       };
     }
   } catch (err) {
-    // Non-blocking: Boss Gemini still completes the full analysis directly (non-secret log)
-    console.warn(`[SpecialistDraft:${params.division}] fallback to Gemini:`, sanitizeAgentError(err));
+    // Non-blocking: Boss Gemini still completes the full analysis directly (non-secret info log)
+    console.info(`[SpecialistDraft:${params.division}] fallback to Gemini:`, sanitizeAgentError(err));
   }
   return { used: false, provider: null, model: null, draftText: '', latencyMs: 0 };
 }

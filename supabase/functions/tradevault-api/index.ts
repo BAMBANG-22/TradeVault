@@ -3809,12 +3809,73 @@ CRITICAL RULES:
 
 const AGENT_GEMINI_FAST_CHAT_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'];
 const AGENT_GEMINI_DEEP_CHAT_MODELS = ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
-const AGENT_GROQ_MODELS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
-const AGENT_OPENROUTER_FREE_MODELS = [
-  'google/gemma-4-31b-it:free',
-  'google/gemma-4-26b-a4b-it:free',
-  'openrouter/free',
+const AGENT_GROQ_MODELS = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3-32b',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
 ];
+const EDGE_GROQ_NON_CHAT_MODEL_RE = /whisper|tts|playai|guard|prompt-guard|embed|safeguard|orpheus/i;
+const EDGE_GROQ_PREFERRED_MODEL_ORDER = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3-32b',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant',
+];
+const AGENT_OPENROUTER_FREE_MODELS = [
+  'openrouter/free',
+  'google/gemma-3-27b-it:free',
+  'google/gemma-4-31b-it:free',
+  'meta-llama/llama-3.3-70b-instruct:free',
+];
+
+let edgeCachedGroqModels: { models: string[]; expiresAt: number } | null = null;
+const EDGE_GROQ_MODELS_CACHE_TTL_MS = 30 * 60 * 1000;
+
+async function edgeResolveActiveGroqModels(apiKey: string, timeoutCapMs = 1800): Promise<string[]> {
+  if (edgeCachedGroqModels && Date.now() < edgeCachedGroqModels.expiresAt && edgeCachedGroqModels.models.length > 0) {
+    return edgeCachedGroqModels.models;
+  }
+  try {
+    const res = await withTimeoutAbort(
+      (signal) =>
+        fetch('https://api.groq.com/openai/v1/models', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${apiKey}` },
+          signal,
+        }),
+      Math.min(timeoutCapMs, 1800),
+      'Edge-groq(models)'
+    );
+    if (!res.ok) return AGENT_GROQ_MODELS;
+    const payload = await res.json();
+    const available: string[] = Array.isArray(payload?.data)
+      ? payload.data
+          .map((m: any) => (typeof m?.id === 'string' ? m.id.trim() : ''))
+          .filter((id: string) => Boolean(id) && !EDGE_GROQ_NON_CHAT_MODEL_RE.test(id))
+      : [];
+    if (available.length === 0) return AGENT_GROQ_MODELS;
+    const availableSet = new Set(available);
+    const ranked: string[] = EDGE_GROQ_PREFERRED_MODEL_ORDER.filter((id) => availableSet.has(id));
+    for (const id of available) {
+      if (ranked.length >= 4) break;
+      if (!ranked.includes(id)) ranked.push(id);
+    }
+    if (ranked.length > 0) {
+      edgeCachedGroqModels = {
+        models: ranked.slice(0, 4),
+        expiresAt: Date.now() + EDGE_GROQ_MODELS_CACHE_TTL_MS,
+      };
+      return edgeCachedGroqModels.models;
+    }
+  } catch {
+    // Non-fatal fallback to static roster
+  }
+  return AGENT_GROQ_MODELS;
+}
 
 const edgeProviderCooldownUntil = new Map<string, { until: number; reason: string }>();
 const EDGE_PROVIDER_COOLDOWN_MS = 120_000;
@@ -4142,10 +4203,18 @@ async function edgeCallOpenAiCompatibleAgent(params: {
           model,
           messages,
           temperature: params.temperature ?? (params.expectJson ? 0.35 : 0.7),
-          max_tokens: 1300,
+          max_tokens: 2600,
         };
-        if (params.expectJson && params.provider === 'groq') {
-          body.response_format = { type: 'json_object' };
+        if (params.provider === 'openrouter') {
+          body.reasoning = { effort: 'low', exclude: true };
+        }
+        if (params.provider === 'groq') {
+          if (model.startsWith('openai/gpt-oss-')) {
+            body.reasoning_effort = 'low';
+          }
+          if (params.expectJson) {
+            body.response_format = { type: 'json_object' };
+          }
         }
         const res = await withTimeoutAbort(
           (signal) => fetch(params.endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal }),
@@ -4230,11 +4299,15 @@ async function edgeRunAgentCascade(params: {
     }
     try {
       if (prov === 'groq' && params.keys.groqKeys.length > 0) {
+        const activeGroqModels = await edgeResolveActiveGroqModels(
+          params.keys.groqKeys[0],
+          getEdgeRemainingBudgetMs(params.deadlineMs, Math.min(params.timeoutMs, 5_000))
+        );
         const res = await edgeCallOpenAiCompatibleAgent({
           provider: 'groq',
           endpoint: 'https://api.groq.com/openai/v1/chat/completions',
           keys: params.keys.groqKeys,
-          models: AGENT_GROQ_MODELS,
+          models: activeGroqModels,
           systemInstruction: params.systemInstruction,
           userPrompt: params.userPrompt,
           history: params.history,
@@ -4321,8 +4394,8 @@ async function edgeRunSpecialistNewsDraft(params: {
       return { used: true, provider: res.provider, model: res.model, draftText: res.text.slice(0, 2600) };
     }
   } catch (err) {
-    // Non-blocking fallback directly to Boss Gemini (non-secret diagnostic log)
-    console.warn(`[SpecialistDraft:${params.division}] fallback to Gemini:`, sanitizeEdgeAgentError(err));
+    // Non-blocking fallback directly to Boss Gemini (non-secret info log)
+    console.info(`[SpecialistDraft:${params.division}] fallback to Gemini:`, sanitizeEdgeAgentError(err));
   }
   return { used: false, provider: null, model: null, draftText: '' };
 }
