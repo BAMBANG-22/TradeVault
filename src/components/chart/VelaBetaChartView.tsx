@@ -15,6 +15,7 @@ import {
   CloudDownload,
   CloudUpload,
   Database,
+  Download,
   GripVertical,
   Layers,
   Loader2,
@@ -31,6 +32,7 @@ import {
   Square,
   Trash2,
   Unlock,
+  Upload,
   X,
   ZoomIn,
   ZoomOut,
@@ -63,6 +65,10 @@ import {
   hydrateFromSharedArchiveIfNewer,
   requestSharedArchiveRefresh,
 } from '../../utils/velaSharedMarketArchive';
+import {
+  exportVelaDeviceMirror,
+  importVelaDeviceMirrorFile,
+} from '../../utils/velaDeviceSnapshot';
 import {
   DEFAULT_VELA_SESSION_SETTINGS,
   ensureVelaSessionsIndicatorRegistered,
@@ -727,6 +733,12 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     kind: 'ok' | 'warn' | 'error';
     message: string;
   } | null>(null);
+  const [isMirrorBusy, setIsMirrorBusy] = useState<'export' | 'import' | null>(null);
+  const [mirrorStatus, setMirrorStatus] = useState<{
+    kind: 'ok' | 'warn' | 'error';
+    message: string;
+  } | null>(null);
+  const mirrorFileInputRef = useRef<HTMLInputElement | null>(null);
   const syncAbortRef = useRef<AbortController | null>(null);
 
   const sessionsEnabledRef = useRef<boolean>(sessionsEnabled);
@@ -1205,6 +1217,84 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       });
     } finally {
       setIsCloudArchiveBusy(null);
+    }
+  };
+
+  const handleExportDeviceMirror = async () => {
+    if (isMirrorBusy || isSyncingHistory || isCloudArchiveBusy) return;
+    setIsMirrorBusy('export');
+    setMirrorStatus(null);
+    try {
+      const res = await exportVelaDeviceMirror({
+        ticker: activeTicker,
+        feed: feedPreference,
+        activeTimeframe,
+      });
+      if (res.exportResult.status === 'cancelled') {
+        setMirrorStatus({
+          kind: 'warn',
+          message: tr('Ekspor mirror dibatalkan.', 'Mirror export cancelled.'),
+        });
+      } else {
+        setMirrorStatus({
+          kind: 'ok',
+          message: tr(
+            `Mirror ${res.ticker} diekspor (${res.timeframeCount} TF · ${res.totalBars.toLocaleString()} bar + semua setting).`,
+            `Exported ${res.ticker} mirror (${res.timeframeCount} TF · ${res.totalBars.toLocaleString()} bars + all settings).`
+          ),
+        });
+      }
+    } catch (err: any) {
+      setMirrorStatus({
+        kind: 'error',
+        message: err?.message || tr('Gagal mengekspor mirror chart.', 'Failed to export chart mirror.'),
+      });
+    } finally {
+      setIsMirrorBusy(null);
+    }
+  };
+
+  const handleImportDeviceMirror = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || isMirrorBusy || isSyncingHistory || isCloudArchiveBusy) return;
+
+    setIsMirrorBusy('import');
+    setMirrorStatus(null);
+    try {
+      const res = await importVelaDeviceMirrorFile(file);
+      const st = res.settings;
+      setFeedPreference(st.feedPreference);
+      setSmcSnrEnabled(st.smcSnrEnabled);
+      setSmcSnrSettings(st.smcSnrSettings);
+      setDismissedSignalIds(st.smcSnrDismissedIds);
+      setSnrSndEnabled(st.snrSndEnabled);
+      setSnrSndSettings(st.snrSndSettings);
+      setSnrDismissedIds(st.snrSndDismissedIds);
+      setCapitalConfig(st.capitalConfig);
+      setSessionsEnabled(st.sessionsEnabled);
+      setSessionSettings(st.sessionSettings);
+      setCombinedHudEnabled(st.combinedHudEnabled);
+      setSmcSnrSnapshot(null);
+      setM5Snapshot(null);
+      setSnrSndSnapshot(null);
+      setSnrM5Snapshot(null);
+      await refreshHistorySummary();
+      setReloadNonce((n) => n + 1);
+      setMirrorStatus({
+        kind: 'ok',
+        message: tr(
+          `Mirror ${res.ticker} (${res.feed}) diterapkan: ${res.timeframeCount} TF · ${res.totalBars.toLocaleString()} bar + semua setting identik.`,
+          `Applied ${res.ticker} (${res.feed}) mirror: ${res.timeframeCount} TF · ${res.totalBars.toLocaleString()} bars + exact settings.`
+        ),
+      });
+    } catch (err: any) {
+      setMirrorStatus({
+        kind: 'error',
+        message: err?.message || tr('Gagal mengimpor file mirror.', 'Failed to import mirror file.'),
+      });
+    } finally {
+      setIsMirrorBusy(null);
     }
   };
 
@@ -3093,6 +3183,64 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                       }`}
                     >
                       {cloudArchiveStatus.message}
+                    </p>
+                  )}
+                </div>
+
+                {/* Exact Device Mirror (Candles + All Indicator/Capital Settings) */}
+                <div className="pt-2 border-t border-[#E4E4E7]/70 dark:border-[#20252D]/80 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] text-[#526071] dark:text-[#929BA9]">
+                    <span>{tr('Mirror HP ↔ Browser (Candle + Setting)', 'Mirror Phone ↔ Browser (Candles + Settings)')}</span>
+                  </div>
+                  <input
+                    ref={mirrorFileInputRef}
+                    type="file"
+                    accept=".gz,.json,application/gzip,application/json"
+                    onChange={(ev) => void handleImportDeviceMirror(ev)}
+                    className="hidden"
+                  />
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="vela-mirror-export"
+                      disabled={Boolean(isMirrorBusy) || Boolean(isCloudArchiveBusy) || isSyncingHistory}
+                      onClick={() => void handleExportDeviceMirror()}
+                      className="inline-flex items-center justify-center gap-1 h-7 px-2 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#161A22] hover:bg-[#F4F4F5] dark:hover:bg-[#1D222C] text-[#0F172A] dark:text-[#F2F4F7] text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {isMirrorBusy === 'export' ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Download className="h-3 w-3 stroke-[1.75]" />
+                      )}
+                      <span>{tr('Ekspor Mirror', 'Export Mirror')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="vela-mirror-import"
+                      disabled={Boolean(isMirrorBusy) || Boolean(isCloudArchiveBusy) || isSyncingHistory}
+                      onClick={() => mirrorFileInputRef.current?.click()}
+                      className="inline-flex items-center justify-center gap-1 h-7 px-2 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#161A22] hover:bg-[#F4F4F5] dark:hover:bg-[#1D222C] text-[#0F172A] dark:text-[#F2F4F7] text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {isMirrorBusy === 'import' ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Upload className="h-3 w-3 stroke-[1.75]" />
+                      )}
+                      <span>{tr('Impor Mirror', 'Import Mirror')}</span>
+                    </button>
+                  </div>
+                  {mirrorStatus && (
+                    <p
+                      data-testid="vela-mirror-status"
+                      className={`text-[10px] leading-snug ${
+                        mirrorStatus.kind === 'error'
+                          ? 'text-[#E11D48] dark:text-[#E05260]'
+                          : mirrorStatus.kind === 'warn'
+                            ? 'text-[#D97706] dark:text-[#F59E0B]'
+                            : 'text-[#059669] dark:text-[#34D399]'
+                      }`}
+                    >
+                      {mirrorStatus.message}
                     </p>
                   )}
                 </div>

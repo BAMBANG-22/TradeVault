@@ -368,6 +368,50 @@ export async function mergeVelaHistoryBars(
   return merged;
 }
 
+/**
+ * Replaces the stored IndexedDB series for (feed, ticker, timeframe) with an exact
+ * validated snapshot so cross-device mirror imports leave zero stale bars or gaps.
+ */
+export async function replaceVelaHistoryBars(
+  ticker: string,
+  timeframe: string,
+  incoming: readonly OHLCV[],
+  source: string,
+  nowMs: number = Date.now()
+): Promise<OHLCV[]> {
+  const cleanFeed = normalizeVelaHistoryFeed(source);
+  const key = buildHistoryKey(ticker, timeframe, cleanFeed);
+  const normalized = mergeAndPruneOhlcvBars([], incoming, timeframe, nowMs);
+
+  if (normalized.length === 0) {
+    await deleteRecordRaw(key);
+    dispatchHistoryUpdated(ticker, timeframe, cleanFeed);
+    return [];
+  }
+
+  const parts = key.split('|');
+  const cleanTicker = parts[1] || String(ticker || 'XAUUSD').trim().toUpperCase().replace(/^.*:/, '');
+  const cleanTf = parts[2] || String(timeframe || '60').trim().toUpperCase();
+
+  const record: VelaHistoryRecord = {
+    key,
+    feed: cleanFeed,
+    ticker: cleanTicker,
+    timeframe: cleanTf,
+    source: cleanFeed,
+    updatedAt: nowMs,
+    firstBarTime: normalized[0].time,
+    lastBarTime: normalized[normalized.length - 1].time,
+    barCount: normalized.length,
+    bars: packBars(normalized),
+  };
+
+  await writeRecordRaw(record);
+  await deleteRecordRaw(buildLegacyUnscopedKey(cleanTicker, cleanTf));
+  dispatchHistoryUpdated(cleanTicker, cleanTf, cleanFeed);
+  return normalized;
+}
+
 function recordToSummary(rec: VelaHistoryRecord): VelaHistorySummary {
   const retentionDays = getRetentionDaysForTimeframe(rec.timeframe);
   const spanMs = Math.max(0, rec.lastBarTime - rec.firstBarTime);
