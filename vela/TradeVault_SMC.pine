@@ -1,0 +1,611 @@
+//@version=5
+// TradeVault EA Scalping SMC — Standalone Pine Script v5 Port for LuxAlgo Vela & TradingView
+// Mirrors src/utils/velaSmcSnrIndicator.ts (M15 Structure Map -> M5 Execution Only, Pure SMC).
+indicator("TradeVault EA Scalping SMC", shorttitle="TV SMC", overlay=true, max_boxes_count=400, max_lines_count=400, max_labels_count=200)
+
+// ── Inputs ───────────────────────────────────────────────────────────────────
+grpCore = "Strategy Settings"
+i_target      = input.string("TP2 (1:2)", "Default Target", options=["TP1 (1:1)", "TP2 (1:2)", "TP Max (1:3)"], group=grpCore)
+i_showAPlus   = input.bool(true, "Show Tier A+ (Primary M15 OB + M5 MSS)", group=grpCore)
+i_showB       = input.bool(true, "Show Tier B (OB Rejection / Valid OB / M15 FVG)", group=grpCore)
+i_showHr      = input.bool(true, "Show Tier High Risk (M5 OB+FVG / M15 FLAT)", group=grpCore)
+i_filterSess  = input.bool(true, "Skip Rollover (21-22 UTC) & Asia (00-06 UTC)", group=grpCore)
+
+grpRisk = "Risk & Simulation"
+i_maxSlPips    = input.float(70.0, "Max SL (pips)", minval=35.0, maxval=150.0, step=1.0, group=grpRisk)
+i_autoBe       = input.bool(true, "Auto-BE at +1.5R (non-TP1)", group=grpRisk)
+i_limitExpiry  = input.int(12, "Tier A+ Midpoint Limit Expiry (bars)", minval=3, maxval=40, group=grpRisk)
+i_lotSize      = input.float(0.10, "Lot Size (std lots)", minval=0.01, maxval=100.0, step=0.01, group=grpRisk)
+i_pipUnit      = input.float(0.0, "Pip Size Override (0 = Auto)", minval=0.0, step=0.0001, group=grpRisk)
+i_pipValStdLot = input.float(0.0, "$ / Pip per 1.0 Lot (0 = Auto)", minval=0.0, step=0.5, group=grpRisk)
+i_initCapital  = input.float(1000.0, "Initial Capital ($)", minval=10.0, step=100.0, group=grpRisk)
+
+grpVis = "Visuals"
+i_showZones   = input.bool(true, "Show Active M15/M5 OB & FVG Zones", group=grpVis)
+i_showBoxes   = input.bool(true, "Show Position RR Boxes", group=grpVis)
+i_showHud     = input.bool(true, "Show WR / Profit Table", group=grpVis)
+i_maxHistVis  = input.int(30, "Max Closed Boxes Shown", minval=3, maxval=80, group=grpVis)
+i_tpColor     = input.color(color.rgb(23, 105, 232), "TP Color", group=grpVis)
+i_slColor     = input.color(color.rgb(107, 114, 128), "SL Color", group=grpVis)
+i_zoneColor   = input.color(color.rgb(148, 163, 184), "OB / FVG Zone Color", group=grpVis)
+
+// ── Pair Pip Spec Auto-Detection ─────────────────────────────────────────────
+symUp = str.upper(syminfo.ticker)
+isXau = str.contains(symUp, "XAU") or str.contains(symUp, "GOLD") or str.contains(symUp, "PAXG")
+isXag = str.contains(symUp, "XAG") or str.contains(symUp, "SILVER")
+isJpy = str.contains(symUp, "JPY")
+isCrypto = str.contains(symUp, "BTC") or str.contains(symUp, "ETH") or str.contains(symUp, "SOL") or str.contains(symUp, "BNB") or str.contains(symUp, "XRP") or str.contains(symUp, "PAXG") or str.contains(symUp, "USDT")
+
+autoPipUnit = isXau ? 0.1 : isXag ? 0.01 : isJpy ? 0.01 : str.contains(symUp, "BTC") ? 1.0 : 0.0001
+pipUnit = i_pipUnit > 0.0 ? i_pipUnit : autoPipUnit
+
+autoPipVal = isXau ? 10.0 : isXag ? 50.0 : isJpy ? 6.7 : str.contains(symUp, "BTC") ? 1.0 : 10.0
+pipValStdLot = i_pipValStdLot > 0.0 ? i_pipValStdLot : autoPipVal
+
+minSlPips = isXau ? 38.0 : isJpy ? 18.0 : 12.0
+minSlUsd  = minSlPips * pipUnit
+maxSlUsd  = i_maxSlPips * pipUnit
+bufMinUsd = (isXau ? 6.0 : 3.0) * pipUnit
+bufMaxUsd = (isXau ? 16.0 : 8.0) * pipUnit
+obPadUsd  = (isXau ? 5.0 : 2.0) * pipUnit
+
+targetRR  = i_target == "TP1 (1:1)" ? 1.0 : i_target == "TP2 (1:2)" ? 2.0 : 3.0
+isTp1     = i_target == "TP1 (1:1)"
+targetTag = isTp1 ? "TP1" : i_target == "TP2 (1:2)" ? "TP2" : "TP Max"
+
+// ── M5 Core Series ───────────────────────────────────────────────────────────
+ema20  = ta.ema(close, 20)
+ema50  = ta.ema(close, 50)
+ema200 = ta.ema(close, 200)
+atr    = math.max(syminfo.mintick, ta.atr(14))
+
+// Session Filter (UTC)
+hUtc = hour(time, "UTC")
+isDeadRollover = hUtc == 21 or hUtc == 22
+isAsiaHours    = hUtc >= 0 and hUtc <= 6
+sessionBlocked = not isCrypto and i_filterSess and (isDeadRollover or isAsiaHours)
+
+// Healthy volatility window (skip dead flat ticks & news storms)
+minHealthyAtr = pipUnit * (isXau ? 5.0 : 2.0)
+maxStormAtr   = maxSlUsd * 1.45
+
+// ── Causal M15 Structure Map (strictly zero-lookahead on closed M15 bars) ───
+f_m15_smc() =>
+    [diP, diM, adx15] = ta.dmi(14, 14)
+    atr15 = math.max(syminfo.mintick, ta.atr(14))
+    pHi = ta.pivothigh(high, 2, 2)
+    pLo = ta.pivotlow(low, 2, 2)
+
+    var float lastSwHi = na
+    var float lastSwLo = na
+    var int   bias     = 0     // 1=BULL, -1=BEAR, 0=FLAT
+    var int   sigKind  = 0     // 1=BOS_B, -1=BOS_S, 2=CHOCH_B, -2=CHOCH_S, 0=RANGE
+
+    var float bullObLo = na
+    var float bullObHi = na
+    var bool  bullObFvg = false
+    var float bearObLo = na
+    var float bearObHi = na
+    var bool  bearObFvg = false
+
+    var float bullFvgLo = na
+    var float bullFvgHi = na
+    var float bearFvgLo = na
+    var float bearFvgHi = na
+
+    if not na(pHi)
+        lastSwHi := pHi
+    if not na(pLo)
+        lastSwLo := pLo
+
+    // BOS / CHoCH detection
+    if not na(lastSwHi) and close > lastSwHi and close[1] <= lastSwHi
+        sigKind := bias == -1 ? 2 : 1
+        bias := 1
+    else if not na(lastSwLo) and close < lastSwLo and close[1] >= lastSwLo
+        sigKind := bias == 1 ? -2 : -1
+        bias := -1
+
+    // M15 Fair Value Gaps (3-candle imbalance)
+    bFvg = low > high[2] and (low - high[2]) >= atr15 * 0.28
+    sFvg = high < low[2] and (low[2] - high) >= atr15 * 0.28
+    if bFvg
+        bullFvgLo := high[2]
+        bullFvgHi := low
+    if sFvg
+        bearFvgLo := high
+        bearFvgHi := low[2]
+
+    // Invalidate mitigated M15 FVGs
+    if not na(bullFvgLo) and close < bullFvgLo
+        bullFvgLo := na
+        bullFvgHi := na
+    if not na(bearFvgHi) and close > bearFvgHi
+        bearFvgLo := na
+        bearFvgHi := na
+
+    // M15 Bullish / Bearish Order Blocks (last opposite candle before impulsive move)
+    impUp = close > open and (close - open) >= atr15 * 0.75 and close[1] < open[1]
+    impDn = close < open and (open - close) >= atr15 * 0.75 and close[1] > open[1]
+    if impUp
+        bullObLo  := low[1]
+        bullObHi  := high[1]
+        bullObFvg := bFvg
+    if impDn
+        bearObLo  := low[1]
+        bearObHi  := high[1]
+        bearObFvg := sFvg
+
+    // Invalidate broken M15 OBs
+    if not na(bullObLo) and close < bullObLo - atr15 * 0.2
+        bullObLo  := na
+        bullObHi  := na
+        bullObFvg := false
+    if not na(bearObHi) and close > bearObHi + atr15 * 0.2
+        bearObLo  := na
+        bearObHi  := na
+        bearObFvg := false
+
+    bObFvgI = bullObFvg ? 1 : 0
+    sObFvgI = bearObFvg ? 1 : 0
+    [bias[1], sigKind[1], adx15[1], bullObLo[1], bullObHi[1], bObFvgI[1], bearObLo[1], bearObHi[1], sObFvgI[1], bullFvgLo[1], bullFvgHi[1], bearFvgLo[1], bearFvgHi[1]]
+
+[m15BiasRaw, m15SigRaw, m15AdxRaw, m15BObLo, m15BObHi, m15BObFvgI, m15SObLo, m15SObHi, m15SObFvgI, m15BFvgLo, m15BFvgHi, m15SFvgLo, m15SFvgHi] = request.security(syminfo.tickerid, "15", f_m15_smc(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+
+m15Bias      = nz(m15BiasRaw, 0)
+m15Sig       = nz(m15SigRaw, 0)
+m15Adx       = nz(m15AdxRaw, 0.0)
+m15BObFvg    = m15BObFvgI == 1
+m15SObFvg    = m15SObFvgI == 1
+m15Trending  = m15Bias != 0 and m15Adx >= 18.0
+isUnconfChoch = m15Sig == 2 or m15Sig == -2
+
+// ── Track Latest Strict M5 OB+FVG & M5 FVG (causal) ──────────────────────────
+var float m5BObLo  = na
+var float m5BObHi  = na
+var int   m5BObBar = -1
+var float m5SObLo  = na
+var float m5SObHi  = na
+var int   m5SObBar = -1
+
+var float m5BFvgLo  = na
+var float m5BFvgHi  = na
+var int   m5BFvgBar = -1
+var float m5SFvgLo  = na
+var float m5SFvgHi  = na
+var int   m5SFvgBar = -1
+
+if barstate.isconfirmed
+    bFvg5 = low > high[2] and (low - high[2]) >= atr * 0.35
+    sFvg5 = high < low[2] and (low[2] - high) >= atr * 0.35
+    if bFvg5
+        m5BFvgLo  := high[2]
+        m5BFvgHi  := low
+        m5BFvgBar := bar_index - 1
+    if sFvg5
+        m5SFvgLo  := high
+        m5SFvgHi  := low[2]
+        m5SFvgBar := bar_index - 1
+
+    if bFvg5 and close[2] < open[2]
+        m5BObLo  := low[2]
+        m5BObHi  := high[2]
+        m5BObBar := bar_index - 2
+    if sFvg5 and close[2] > open[2]
+        m5SObLo  := low[2]
+        m5SObHi  := high[2]
+        m5SObBar := bar_index - 2
+
+    // Expire or invalidate stale M5 zones
+    if not na(m5BObLo) and (close < m5BObLo - atr * 0.15 or bar_index - m5BObBar > 48)
+        m5BObLo := na
+        m5BObHi := na
+    if not na(m5SObHi) and (close > m5SObHi + atr * 0.15 or bar_index - m5SObBar > 48)
+        m5SObLo := na
+        m5SObHi := na
+    if not na(m5BFvgLo) and (close < m5BFvgLo - atr * 0.12 or bar_index - m5BFvgBar > 40)
+        m5BFvgLo := na
+        m5BFvgHi := na
+    if not na(m5SFvgHi) and (close > m5SFvgHi + atr * 0.12 or bar_index - m5SFvgBar > 40)
+        m5SFvgLo := na
+        m5SFvgHi := na
+
+// ── Active Trade State & Canonical Lock (sequential hygiene) ─────────────────
+var bool   inTrade      = false
+var bool   isFilled     = false
+var int    trDir        = 0
+var int    trTier       = 0     // 1=A+, 2=B, 3=HR
+var float  trEntry      = na
+var float  trSl         = na
+var float  trTp         = na
+var float  trRisk       = na
+var float  trSlPips     = na
+var bool   trBeArmed    = false
+var int    trOpenBar    = -1
+var string trLabel      = ""
+
+var int cdBuyUntil  = -1
+var int cdSellUntil = -1
+POST_SL_COOLDOWN  = 6
+POST_WIN_COOLDOWN = 2
+
+var int   stWins     = 0
+var int   stLosses   = 0
+var int   stBe       = 0
+var float stNetR     = 0.0
+var float stNetPips  = 0.0
+var float stNetUsd   = 0.0
+var float stEquity   = i_initCapital
+var float stPeakEq   = i_initCapital
+var float stMaxDdUsd = 0.0
+var float stMaxDdPct = 0.0
+
+var int stAPlusW = 0
+var int stAPlusL = 0
+var int stBW     = 0
+var int stBL     = 0
+var int stHrW    = 0
+var int stHrL    = 0
+
+var box   curTpBox   = na
+var box   curSlBox   = na
+var line  curEntLine = na
+var label curTagLbl  = na
+
+var box[]   histBoxes  = array.new_box()
+var line[]  histLines  = array.new_line()
+var label[] histLabels = array.new_label()
+
+f_trimHistory() =>
+    while array.size(histBoxes) > i_maxHistVis * 2
+        b = array.shift(histBoxes)
+        if not na(b)
+            box.delete(b)
+    while array.size(histLines) > i_maxHistVis
+        l = array.shift(histLines)
+        if not na(l)
+            line.delete(l)
+    while array.size(histLabels) > i_maxHistVis
+        lb = array.shift(histLabels)
+        if not na(lb)
+            label.delete(lb)
+
+// ── 1. Manage Open / Pending Trade Chronologically ───────────────────────────
+if inTrade and bar_index > trOpenBar
+    isBuy = trDir == 1
+    if not isFilled
+        // Pending Tier A+ midpoint limit order
+        touchedEntry = isBuy ? low <= trEntry : high >= trEntry
+        hitSlPre     = isBuy ? low <= trSl    : high >= trSl
+        ranToTp2     = isBuy ? high >= (trEntry + trRisk * 2.0) : low <= (trEntry - trRisk * 2.0)
+        expired      = (bar_index - trOpenBar) > i_limitExpiry
+        if touchedEntry
+            isFilled := true
+        else if hitSlPre or ranToTp2 or expired
+            // Cancelled/expired before fill — remove pending box cleanly
+            if not na(curTpBox)
+                box.delete(curTpBox)
+            if not na(curSlBox)
+                box.delete(curSlBox)
+            if not na(curEntLine)
+                line.delete(curEntLine)
+            if not na(curTagLbl)
+                label.delete(curTagLbl)
+            inTrade    := false
+            isFilled   := false
+            curTpBox   := na
+            curSlBox   := na
+            curEntLine := na
+            curTagLbl  := na
+
+    if inTrade and isFilled
+        effStop = trBeArmed ? trEntry : trSl
+        hitStop = isBuy ? low <= effStop : high >= effStop
+        hitTp   = isBuy ? high >= trTp   : low <= trTp
+
+        if hitStop or hitTp
+            int resultType = hitStop ? (trBeArmed ? 0 : -1) : 1
+            float tradeR    = resultType == 1 ? targetRR : resultType == -1 ? -1.0 : 0.0
+            float tradePips = resultType == 1 ? math.round(math.abs(trTp - trEntry) / pipUnit) : resultType == -1 ? -trSlPips : 0.0
+            float tradeUsd  = tradePips * pipValStdLot * i_lotSize
+
+            if resultType == 1
+                stWins += 1
+                if trTier == 1
+                    stAPlusW += 1
+                else if trTier == 2
+                    stBW += 1
+                else
+                    stHrW += 1
+                if isBuy
+                    cdBuyUntil := bar_index + POST_WIN_COOLDOWN
+                else
+                    cdSellUntil := bar_index + POST_WIN_COOLDOWN
+            else if resultType == -1
+                stLosses += 1
+                if trTier == 1
+                    stAPlusL += 1
+                else if trTier == 2
+                    stBL += 1
+                else
+                    stHrL += 1
+                if isBuy
+                    cdBuyUntil := bar_index + POST_SL_COOLDOWN
+                else
+                    cdSellUntil := bar_index + POST_SL_COOLDOWN
+            else
+                stBe += 1
+                if isBuy
+                    cdBuyUntil := bar_index + POST_WIN_COOLDOWN
+                else
+                    cdSellUntil := bar_index + POST_WIN_COOLDOWN
+
+            stNetR    += tradeR
+            stNetPips += tradePips
+            stNetUsd  += tradeUsd
+            stEquity  += tradeUsd
+            if stEquity > stPeakEq
+                stPeakEq := stEquity
+            ddUsd = stPeakEq - stEquity
+            ddPct = stPeakEq > 0.0 ? (ddUsd / stPeakEq) * 100.0 : 0.0
+            if ddUsd > stMaxDdUsd
+                stMaxDdUsd := ddUsd
+            if ddPct > stMaxDdPct
+                stMaxDdPct := ddPct
+
+            if i_showBoxes and not na(curTpBox) and not na(curSlBox)
+                box.set_right(curTpBox, bar_index)
+                box.set_right(curSlBox, bar_index)
+                line.set_x2(curEntLine, bar_index)
+                if resultType == 1
+                    box.set_bgcolor(curTpBox, color.new(i_tpColor, 48))
+                    box.set_text(curTpBox, "TP +" + str.tostring(tradePips, "0") + "p (+$" + str.tostring(tradeUsd, "0.00") + ")")
+                    box.set_text_color(curTpBox, color.white)
+                else if resultType == -1
+                    box.set_bgcolor(curSlBox, color.new(i_slColor, 48))
+                    box.set_text(curSlBox, "SL " + str.tostring(tradePips, "0") + "p (-$" + str.tostring(math.abs(tradeUsd), "0.00") + ")")
+                    box.set_text_color(curSlBox, color.white)
+                else
+                    box.set_bgcolor(curTpBox, color.new(color.gray, 68))
+                    box.set_text(curTpBox, "BE 0p ($0)")
+                    box.set_text_color(curTpBox, color.white)
+                array.push(histBoxes, curTpBox)
+                array.push(histBoxes, curSlBox)
+                array.push(histLines, curEntLine)
+                if not na(curTagLbl)
+                    array.push(histLabels, curTagLbl)
+                f_trimHistory()
+
+            inTrade    := false
+            isFilled   := false
+            trBeArmed  := false
+            curTpBox   := na
+            curSlBox   := na
+            curEntLine := na
+            curTagLbl  := na
+        else
+            if i_showBoxes and not na(curTpBox)
+                box.set_right(curTpBox, bar_index + 2)
+                box.set_right(curSlBox, bar_index + 2)
+                line.set_x2(curEntLine, bar_index + 2)
+            if i_autoBe and not trBeArmed and not isTp1
+                beTrig = isBuy ? trEntry + trRisk * 1.5 : trEntry - trRisk * 1.5
+                if (isBuy ? high >= beTrig : low <= beTrig)
+                    trBeArmed := true
+    else if inTrade and not isFilled
+        if i_showBoxes and not na(curTpBox)
+            box.set_right(curTpBox, bar_index + 2)
+            box.set_right(curSlBox, bar_index + 2)
+            line.set_x2(curEntLine, bar_index + 2)
+
+// ── 2. M5 SMC Setup Scanner (Zero Lookahead on Closed Bar) ───────────────────
+barRange    = math.max(1e-8, high - low)
+upperWick   = high - math.max(open, close)
+lowerWick   = math.min(open, close) - low
+isBullClose = close > open
+isBearClose = close < open
+closePos    = (close - low) / barRange
+
+minLow3  = math.min(low, math.min(low[1], low[2]))
+maxHigh3 = math.max(high, math.max(high[1], high[2]))
+
+// M5 Sweep & MSS helpers
+priorHi5 = ta.highest(high[1], 5)
+priorLo5 = ta.lowest(low[1], 5)
+priorSwLo6 = ta.lowest(low[1], 6)
+priorSwHi6 = ta.highest(high[1], 6)
+
+bullMss   = isBullClose and close > priorHi5
+bearMss   = isBearClose and close < priorLo5
+bullSweep = minLow3 < priorSwLo6 and close > priorSwLo6
+bearSweep = maxHigh3 > priorSwHi6 and close < priorSwHi6
+
+bullRej = isBullClose and closePos >= 0.65 and (lowerWick >= barRange * 0.28 or close > high[1])
+bearRej = isBearClose and closePos <= 0.35 and (upperWick >= barRange * 0.28 or close < low[1])
+
+canScan = barstate.isconfirmed and bar_index >= 60 and not inTrade and not sessionBlocked and not isUnconfChoch and atr >= minHealthyAtr and atr <= maxStormAtr and barRange <= maxSlUsd * 1.1 and barRange <= atr * 2.2
+
+bool sigBuy  = false
+bool sigSell = false
+
+if canScan
+    int candDir = 0
+    if m15Trending
+        candDir := m15Bias == 1 ? 1 : -1
+    else
+        candDir := ema20 > ema50 ? 1 : ema20 < ema50 ? -1 : 0
+
+    isBuy = candDir == 1
+    cdOk  = candDir != 0 and (isBuy ? bar_index >= cdBuyUntil : bar_index >= cdSellUntil)
+    pineAlign = m15Bias == candDir and (isBuy ? ema20 > ema50 and close > ema20 : ema20 < ema50 and close < ema20)
+    macroOk   = pineAlign or (isBuy ? ema50 >= ema200 - atr * 0.3 : ema50 <= ema200 + atr * 0.3)
+    hasMss    = isBuy ? bullMss : bearMss
+    hasRej    = isBuy ? bullRej : bearRej
+    hasSweep  = isBuy ? bullSweep : bearSweep
+    m5TrendOk = isBuy ? ema20 > ema50 : ema20 < ema50
+
+    if cdOk and macroOk and (hasMss or hasRej)
+        ob15Lo = isBuy ? m15BObLo : m15SObLo
+        ob15Hi = isBuy ? m15BObHi : m15SObHi
+        ob15Fvg = isBuy ? m15BObFvg : m15SObFvg
+        tapOb15 = not na(ob15Lo) and (isBuy ? minLow3 <= ob15Hi + atr * 0.35 and close >= ob15Lo - atr * 0.2 : maxHigh3 >= ob15Lo - atr * 0.35 and close <= ob15Hi + atr * 0.2)
+
+        fvg15Lo = isBuy ? m15BFvgLo : m15SFvgLo
+        fvg15Hi = isBuy ? m15BFvgHi : m15SFvgHi
+        tapFvg15 = not tapOb15 and not na(fvg15Lo) and (isBuy ? minLow3 <= fvg15Hi + atr * 0.18 and close >= fvg15Lo - atr * 0.15 : maxHigh3 >= fvg15Lo - atr * 0.18 and close <= fvg15Hi + atr * 0.15)
+
+        ob5Lo = isBuy ? m5BObLo : m5SObLo
+        ob5Hi = isBuy ? m5BObHi : m5SObHi
+        tapOb5 = not tapOb15 and not tapFvg15 and not na(ob5Lo) and (isBuy ? minLow3 <= ob5Hi + atr * 0.15 and close >= ob5Lo - atr * 0.15 : maxHigh3 >= ob5Lo - atr * 0.15 and close <= ob5Hi + atr * 0.15)
+
+        fvg5Lo = isBuy ? m5BFvgLo : m5SFvgLo
+        fvg5Hi = isBuy ? m5BFvgHi : m5SFvgHi
+        tapFvg5 = not tapOb15 and not tapFvg15 and not tapOb5 and not na(fvg5Lo) and (isBuy ? minLow3 <= fvg5Hi + atr * 0.12 and close >= fvg5Lo - atr * 0.12 : maxHigh3 >= fvg5Lo - atr * 0.12 and close <= fvg5Hi + atr * 0.12)
+
+        int    tier = 0
+        string poi  = ""
+        if m15Trending
+            if tapOb15 and hasMss
+                tier := 1
+                poi  := ob15Fvg ? "OB+FVG M15" : "OB M15"
+            else if tapOb15 and hasRej
+                tier := 2
+                poi  := ob15Fvg ? "OB+FVG M15" : "OB M15"
+            else if tapFvg15 and hasMss and hasSweep
+                tier := 2
+                poi  := "FVG M15"
+            else if tapOb5 and hasMss and m5TrendOk
+                tier := 3
+                poi  := "OB+FVG M5"
+            else if tapFvg5 and hasMss and m5TrendOk
+                tier := 3
+                poi  := "FVG M5"
+        else
+            if tapOb15 and hasMss
+                tier := 3
+                poi  := ob15Fvg ? "OB+FVG M15" : "OB M15"
+            else if tapFvg15 and hasMss
+                tier := 3
+                poi  := "FVG M15"
+            else if tapOb5 and hasMss
+                tier := 3
+                poi  := "OB+FVG M5"
+            else if tapFvg5 and hasMss
+                tier := 3
+                poi  := "FVG M5"
+
+        tierEnabled = (tier == 1 and i_showAPlus) or (tier == 2 and i_showB) or (tier == 3 and i_showHr)
+        if tier > 0 and tierEnabled
+            entryPrice = tier == 1 ? (open + close) * 0.5 : close
+            stopAnchor = isBuy ? minLow3 : maxHigh3
+            buffer     = math.max(bufMinUsd, math.min(atr * 0.25, bufMaxUsd))
+            rawRisk    = math.abs(entryPrice - (isBuy ? stopAnchor - buffer : stopAnchor + buffer))
+
+            if rawRisk <= maxSlUsd
+                initRisk = math.min(maxSlUsd, math.max(minSlUsd, rawRisk))
+                initStop = isBuy ? entryPrice - initRisk : entryPrice + initRisk
+
+                // Protect SL from sitting inside active M15 OB
+                protStop = initStop
+                if not na(ob15Lo) and not na(ob15Hi)
+                    if isBuy and initStop > ob15Lo and initStop < ob15Hi
+                        cand = ob15Lo - obPadUsd
+                        if entryPrice - cand <= maxSlUsd
+                            protStop := cand
+                    else if not isBuy and initStop < ob15Hi and initStop > ob15Lo
+                        cand = ob15Hi + obPadUsd
+                        if cand - entryPrice <= maxSlUsd
+                            protStop := cand
+
+                finalRisk = math.min(maxSlUsd, math.max(minSlUsd, math.abs(entryPrice - protStop)))
+                slPrice   = isBuy ? entryPrice - finalRisk : entryPrice + finalRisk
+                tpPrice   = isBuy ? entryPrice + finalRisk * targetRR : entryPrice - finalRisk * targetRR
+                tierTxt   = tier == 1 ? "A+" : tier == 2 ? "B" : "HR"
+
+                inTrade   := true
+                isFilled  := tier != 1
+                trDir     := candDir
+                trTier    := tier
+                trEntry   := entryPrice
+                trSl      := slPrice
+                trTp      := tpPrice
+                trRisk    := finalRisk
+                trSlPips  := math.round(finalRisk / pipUnit)
+                trBeArmed := false
+                trOpenBar := bar_index
+                trLabel   := tierTxt + " " + poi
+
+                sigBuy  := isBuy
+                sigSell := not isBuy
+
+                if i_showBoxes
+                    tpTop = math.max(entryPrice, tpPrice)
+                    tpBot = math.min(entryPrice, tpPrice)
+                    slTop = math.max(entryPrice, slPrice)
+                    slBot = math.min(entryPrice, slPrice)
+                    curTpBox   := box.new(bar_index, tpTop, bar_index + 8, tpBot, border_color=color.new(i_tpColor, 40), bgcolor=color.new(i_tpColor, 82), text=targetTag + " (" + trLabel + ")", text_size=size.tiny, text_color=color.new(color.white, 15))
+                    curSlBox   := box.new(bar_index, slTop, bar_index + 8, slBot, border_color=color.new(i_slColor, 50), bgcolor=color.new(i_slColor, 84), text_size=size.tiny, text_color=color.new(color.white, 20))
+                    curEntLine := line.new(bar_index, entryPrice, bar_index + 8, entryPrice, color=color.new(color.white, 25), width=1, style=isFilled ? line.style_solid : line.style_dotted)
+                    curTagLbl  := label.new(bar_index, isBuy ? low : high, (isBuy ? "▲ " : "▼ ") + trLabel, style=isBuy ? label.style_label_up : label.style_label_down, color=isBuy ? i_tpColor : color.rgb(225, 29, 72), textcolor=color.white, size=size.tiny)
+
+// ── 3. Draw Active M15/M5 OB & FVG Zones ─────────────────────────────────────
+var box[]  zBoxes = array.new_box()
+var line[] zMids  = array.new_line()
+
+f_drawZone(float lo, float hi, int leftBar, string lbl) =>
+    if not na(lo) and not na(hi) and hi > lo
+        zb = box.new(math.max(0, leftBar), hi, bar_index + 8, lo, border_color=color.new(i_zoneColor, 48), bgcolor=color.new(i_zoneColor, 91), text=lbl, text_size=size.tiny, text_color=color.new(color.silver, 20), text_halign=text.align_right)
+        mid = (lo + hi) * 0.5
+        zm = line.new(math.max(0, leftBar), mid, bar_index + 8, mid, color=color.new(i_zoneColor, 62), style=line.style_dashed, width=1)
+        array.push(zBoxes, zb)
+        array.push(zMids, zm)
+
+if barstate.islast and i_showZones
+    while array.size(zBoxes) > 0
+        box.delete(array.pop(zBoxes))
+    while array.size(zMids) > 0
+        line.delete(array.pop(zMids))
+
+    f_drawZone(m15BObLo,  m15BObHi,  bar_index - 36, m15BObFvg ? "OB+FVG M15 (B)" : "OB M15 (B)")
+    f_drawZone(m15SObLo,  m15SObHi,  bar_index - 36, m15SObFvg ? "OB+FVG M15 (S)" : "OB M15 (S)")
+    f_drawZone(m15BFvgLo, m15BFvgHi, bar_index - 24, "FVG M15 (B)")
+    f_drawZone(m15SFvgLo, m15SFvgHi, bar_index - 24, "FVG M15 (S)")
+    if not na(m5BObLo)
+        f_drawZone(m5BObLo, m5BObHi, m5BObBar, "OB+FVG M5 (B)")
+    if not na(m5SObLo)
+        f_drawZone(m5SObLo, m5SObHi, m5SObBar, "OB+FVG M5 (S)")
+
+// ── 4. Win Rate & Profit Dashboard Table ─────────────────────────────────────
+var table hud = table.new(position.bottom_right, 2, 7, bgcolor=color.new(color.rgb(12, 15, 20), 10), border_color=color.rgb(38, 44, 54), border_width=1)
+
+if barstate.islast and i_showHud
+    decisive = stWins + stLosses
+    wrTxt    = decisive > 0 ? str.tostring((stWins / decisive) * 100.0, "0.0") + "%" : "—"
+    usdSign  = stNetUsd >= 0 ? "+" : ""
+    rSign    = stNetR >= 0 ? "+" : ""
+    pnlCol   = stNetUsd > 0 ? i_tpColor : stNetUsd < 0 ? color.rgb(225, 29, 72) : color.silver
+    biasTxt  = m15Trending ? (m15Bias == 1 ? "M15 BULL" : "M15 BEAR") : "M15 FLAT"
+
+    table.cell(hud, 0, 0, "TV SMC · " + targetTag, text_color=color.white, text_size=size.tiny, bgcolor=color.rgb(22, 26, 34), text_halign=text.align_left)
+    table.cell(hud, 1, 0, biasTxt + " | ADX " + str.tostring(m15Adx, "0.0"), text_color=color.silver, text_size=size.tiny, bgcolor=color.rgb(22, 26, 34), text_halign=text.align_right)
+
+    table.cell(hud, 0, 1, "Win Rate", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 1, wrTxt + "  (" + str.tostring(stWins) + "W / " + str.tostring(stLosses) + "L / " + str.tostring(stBe) + "BE)", text_color=color.white, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 2, "Net Profit (" + str.tostring(i_lotSize, "0.00") + " lot)", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 2, usdSign + "$" + str.tostring(stNetUsd, "#,##0.00"), text_color=pnlCol, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 3, "Net R / Pips", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 3, rSign + str.tostring(stNetR, "0.00") + "R · " + str.tostring(stNetPips, "0") + "p", text_color=pnlCol, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 4, "Equity / Max DD", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 4, "$" + str.tostring(stEquity, "#,##0") + " / -$" + str.tostring(stMaxDdUsd, "#,##0") + " (" + str.tostring(stMaxDdPct, "0.0") + "%)", text_color=color.white, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 5, "A+ / B / HR", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 5, str.tostring(stAPlusW) + "-" + str.tostring(stAPlusL) + " | " + str.tostring(stBW) + "-" + str.tostring(stBL) + " | " + str.tostring(stHrW) + "-" + str.tostring(stHrL), text_color=color.silver, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 6, "Status", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 6, inTrade ? (isFilled ? (trDir == 1 ? "RUNNING BUY" : "RUNNING SELL") : (trDir == 1 ? "LIMIT BUY" : "LIMIT SELL")) : sessionBlocked ? "SESSION FILTER" : "SCANNING", text_color=inTrade ? i_tpColor : color.silver, text_size=size.tiny, text_halign=text.align_right)
+
+alertcondition(sigBuy,  "TradeVault SMC BUY",  "TradeVault SMC BUY setup detected on {{ticker}} {{interval}}")
+alertcondition(sigSell, "TradeVault SMC SELL", "TradeVault SMC SELL setup detected on {{ticker}} {{interval}}")

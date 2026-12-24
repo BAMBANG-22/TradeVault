@@ -1,0 +1,606 @@
+//@version=5
+// TradeVault Scalping SNR/SND — Standalone Pine Script v5 Port for LuxAlgo Vela & TradingView
+// Mirrors src/utils/velaSnrSndIndicator.ts (zero-lookahead walk-forward, lag=2 fractal pivots).
+indicator("TradeVault Scalping SNR/SND", shorttitle="TV SNR", overlay=true, max_boxes_count=400, max_lines_count=400, max_labels_count=200)
+
+// ── Inputs ───────────────────────────────────────────────────────────────────
+grpCore = "Strategy Settings"
+i_target      = input.string("TP1 (1:1)", "Default Target", options=["TP1 (1:1)", "TP2 (1:2)", "TP Max (1:3)"], group=grpCore)
+i_regimeMode  = input.string("ALL", "Regime Filter (M15 ADX/ER)", options=["ALL", "SIDEWAYS_ONLY"], group=grpCore)
+i_sessionMode = input.string("ROLLOVER_ONLY", "Session Filter (UTC)", options=["OFF", "ROLLOVER_ONLY", "SKIP_ASIA"], group=grpCore)
+i_minTouches  = input.int(4, "Min Zone Touches", minval=2, maxval=6, group=grpCore)
+i_showBounce  = input.bool(true, "Enable Bounce Setups", group=grpCore)
+i_showFlip    = input.bool(true, "Enable RBS/SBR Flip Retests", group=grpCore)
+i_showSfp     = input.bool(true, "Enable SFP Sweep Fakeouts", group=grpCore)
+
+grpRisk = "Risk & Simulation"
+i_maxSlPips    = input.float(70.0, "Max SL (pips)", minval=30.0, maxval=150.0, step=1.0, group=grpRisk)
+i_autoBe       = input.bool(true, "Auto-BE at +1.5R (non-TP1)", group=grpRisk)
+i_lotSize      = input.float(0.10, "Lot Size (std lots)", minval=0.01, maxval=100.0, step=0.01, group=grpRisk)
+i_pipUnit      = input.float(0.0, "Pip Size Override (0 = Auto)", minval=0.0, step=0.0001, group=grpRisk)
+i_pipValStdLot = input.float(0.0, "$ / Pip per 1.0 Lot (0 = Auto)", minval=0.0, step=0.5, group=grpRisk)
+i_initCapital  = input.float(1000.0, "Initial Capital ($)", minval=10.0, step=100.0, group=grpRisk)
+
+grpVis = "Visuals"
+i_showZones   = input.bool(true, "Show Active SNR Zones", group=grpVis)
+i_showBoxes   = input.bool(true, "Show Position RR Boxes", group=grpVis)
+i_showHud     = input.bool(true, "Show WR / Profit Table", group=grpVis)
+i_maxHistVis  = input.int(25, "Max Closed Boxes Shown", minval=3, maxval=80, group=grpVis)
+i_tpColor     = input.color(color.rgb(0, 168, 120), "TP Color", group=grpVis)
+i_slColor     = input.color(color.rgb(107, 114, 128), "SL Color", group=grpVis)
+i_supColor    = input.color(color.rgb(148, 163, 184), "Support Zone Color", group=grpVis)
+i_resColor    = input.color(color.rgb(203, 213, 225), "Resistance Zone Color", group=grpVis)
+
+// ── Pair Pip Spec Auto-Detection ─────────────────────────────────────────────
+symUp = str.upper(syminfo.ticker)
+isXau = str.contains(symUp, "XAU") or str.contains(symUp, "GOLD") or str.contains(symUp, "PAXG")
+isXag = str.contains(symUp, "XAG") or str.contains(symUp, "SILVER")
+isJpy = str.contains(symUp, "JPY")
+isCrypto = str.contains(symUp, "BTC") or str.contains(symUp, "ETH") or str.contains(symUp, "SOL") or str.contains(symUp, "BNB") or str.contains(symUp, "XRP") or str.contains(symUp, "PAXG") or str.contains(symUp, "USDT")
+
+autoPipUnit = isXau ? 0.1 : isXag ? 0.01 : isJpy ? 0.01 : str.contains(symUp, "BTC") ? 1.0 : 0.0001
+pipUnit = i_pipUnit > 0.0 ? i_pipUnit : autoPipUnit
+
+autoPipVal = isXau ? 10.0 : isXag ? 50.0 : isJpy ? 6.7 : str.contains(symUp, "BTC") ? 1.0 : 10.0
+pipValStdLot = i_pipValStdLot > 0.0 ? i_pipValStdLot : autoPipVal
+
+targetRR = i_target == "TP1 (1:1)" ? 1.0 : i_target == "TP2 (1:2)" ? 2.0 : 3.0
+isTp1 = i_target == "TP1 (1:1)"
+targetTag = isTp1 ? "TP1" : i_target == "TP2 (1:2)" ? "TP2" : "TP Max"
+
+// ── Constants matching velaSnrSndIndicator.ts ────────────────────────────────
+ZONE_COOLDOWN_BARS    = 8
+POST_SL_COOLDOWN_BARS = 6
+ZONE_EXPIRE_BARS      = 420
+MAX_ZONES_POOL        = 36
+MIN_SL_ABS_PIPS       = 12.0
+baseMinSlPips         = isXau ? 38.0 : isJpy ? 18.0 : 12.0
+minSlPips             = math.max(MIN_SL_ABS_PIPS, math.min(baseMinSlPips, i_maxSlPips * 0.45))
+
+// ── Indicators & Causal M15 Regime (zero lookahead) ──────────────────────────
+atr = math.max(syminfo.mintick, ta.atr(14))
+
+f_m15_regime() =>
+    [diP, diM, adxV] = ta.dmi(14, 14)
+    netChg = math.abs(close - close[14])
+    volSum = math.sum(math.abs(close - close[1]), 14)
+    erV = volSum > 0.0 ? netChg / volSum : 0.0
+    [adxV[1], erV[1]]
+
+[m15AdxRaw, m15ErRaw] = request.security(syminfo.tickerid, "15", f_m15_regime(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+m15Adx = nz(m15AdxRaw, 0.0)
+m15Er  = nz(m15ErRaw, 0.0)
+// Ranging / Transition = sideways regime
+isTrendingRegime = m15Adx >= 25.0 and m15Er >= 0.35
+isSidewaysRegime = not isTrendingRegime
+regimeLabel = isTrendingRegime ? "TREND" : m15Adx < 18.0 ? "RANGE" : "TRANS"
+
+// Session Filter (UTC)
+hUtc = hour(time, "UTC")
+isRolloverUtc = hUtc == 21 or hUtc == 22
+isAsiaUtc = hUtc >= 0 and hUtc <= 6
+sessionBlocked = not isCrypto and i_sessionMode != "OFF" and (isRolloverUtc or (i_sessionMode == "SKIP_ASIA" and isAsiaUtc))
+
+// ── Persistent Zone Pool Arrays ──────────────────────────────────────────────
+var int[]   zKind      = array.new_int()    // 1 = SUPPORT, -1 = RESISTANCE
+var bool[]  zFlipped   = array.new_bool()
+var float[] zLow       = array.new_float()
+var float[] zHigh      = array.new_float()
+var float[] zCenter    = array.new_float()
+var int[]   zTouches   = array.new_int()
+var int[]   zRej       = array.new_int()
+var int[]   zCreated   = array.new_int()
+var int[]   zLastTouch = array.new_int()
+var int[]   zLastSig   = array.new_int()
+var int[]   zBreakCnt  = array.new_int()
+var bool[]  zAlive     = array.new_bool()
+
+f_addOrClusterZone(int kind, float pivotPrice, int pivotIdx, bool hasWick, float curAtr) =>
+    clusterTol = math.max(pipUnit * 10.0, math.min(curAtr * 0.65, pipUnit * 40.0))
+    halfPad    = math.max(pipUnit * 4.0,  math.min(curAtr * 0.24, pipUnit * 18.0))
+    maxWidth   = math.max(pipUnit * 14.0, curAtr * 1.15)
+    int matchedIdx = -1
+    float bestDist = 1e20
+    int sz = array.size(zAlive)
+    if sz > 0
+        for idx = 0 to sz - 1
+            if array.get(zAlive, idx) and array.get(zKind, idx) == kind
+                d = math.abs(pivotPrice - array.get(zCenter, idx))
+                if d <= clusterTol and d < bestDist
+                    bestDist := d
+                    matchedIdx := idx
+    if matchedIdx >= 0
+        if pivotIdx - array.get(zLastTouch, matchedIdx) >= 4
+            array.set(zTouches, matchedIdx, array.get(zTouches, matchedIdx) + 1)
+            array.set(zLastTouch, matchedIdx, pivotIdx)
+            if hasWick
+                array.set(zRej, matchedIdx, array.get(zRej, matchedIdx) + 1)
+        nLo = math.min(array.get(zLow, matchedIdx),  pivotPrice - halfPad * 0.6)
+        nHi = math.max(array.get(zHigh, matchedIdx), pivotPrice + halfPad * 0.6)
+        if nHi - nLo <= maxWidth
+            array.set(zLow, matchedIdx, nLo)
+            array.set(zHigh, matchedIdx, nHi)
+            array.set(zCenter, matchedIdx, (nLo + nHi) * 0.5)
+    else
+        // Evict oldest alive zone if pool exceeds MAX_ZONES_POOL
+        aliveCnt = 0
+        int oldestIdx = -1
+        int oldestTouch = 999999999
+        if sz > 0
+            for idx = 0 to sz - 1
+                if array.get(zAlive, idx)
+                    aliveCnt += 1
+                    lt = array.get(zLastTouch, idx)
+                    if lt < oldestTouch
+                        oldestTouch := lt
+                        oldestIdx := idx
+        if aliveCnt >= MAX_ZONES_POOL and oldestIdx >= 0
+            array.set(zAlive, oldestIdx, false)
+        // Compact dead slot if pool gets large
+        int slot = -1
+        if sz > 0
+            for idx = 0 to sz - 1
+                if not array.get(zAlive, idx)
+                    slot := idx
+                    break
+        if slot >= 0
+            array.set(zKind, slot, kind)
+            array.set(zFlipped, slot, false)
+            array.set(zLow, slot, pivotPrice - halfPad)
+            array.set(zHigh, slot, pivotPrice + halfPad)
+            array.set(zCenter, slot, pivotPrice)
+            array.set(zTouches, slot, 1)
+            array.set(zRej, slot, hasWick ? 1 : 0)
+            array.set(zCreated, slot, pivotIdx)
+            array.set(zLastTouch, slot, pivotIdx)
+            array.set(zLastSig, slot, -999)
+            array.set(zBreakCnt, slot, 0)
+            array.set(zAlive, slot, true)
+        else
+            array.push(zKind, kind)
+            array.push(zFlipped, false)
+            array.push(zLow, pivotPrice - halfPad)
+            array.push(zHigh, pivotPrice + halfPad)
+            array.push(zCenter, pivotPrice)
+            array.push(zTouches, 1)
+            array.push(zRej, hasWick ? 1 : 0)
+            array.push(zCreated, pivotIdx)
+            array.push(zLastTouch, pivotIdx)
+            array.push(zLastSig, -999)
+            array.push(zBreakCnt, 0)
+            array.push(zAlive, true)
+
+// ── Active Trade State & Cumulative Stats ────────────────────────────────────
+var bool  inTrade      = false
+var int   trDir        = 0
+var float trEntry      = na
+var float trSl         = na
+var float trTp         = na
+var float trRisk       = na
+var float trSlPips     = na
+var bool  trBeArmed    = false
+var int   trOpenBar    = -1
+var string trLabel     = ""
+var int   trSetupType  = 0  // 1=BOUNCE, 2=FLIP, 3=SFP
+
+var int lastLossBuyBar  = -999
+var int lastLossSellBar = -999
+
+var int   stWins     = 0
+var int   stLosses   = 0
+var int   stBe       = 0
+var float stNetR     = 0.0
+var float stNetPips  = 0.0
+var float stNetUsd   = 0.0
+var float stEquity   = i_initCapital
+var float stPeakEq   = i_initCapital
+var float stMaxDdUsd = 0.0
+var float stMaxDdPct = 0.0
+
+var int stBounceW = 0
+var int stBounceL = 0
+var int stFlipW   = 0
+var int stFlipL   = 0
+var int stSfpW    = 0
+var int stSfpL    = 0
+
+// Active visual handles for the open position
+var box   curTpBox    = na
+var box   curSlBox    = na
+var line  curEntLine  = na
+var label curTagLbl   = na
+
+// Ring buffers for closed historical boxes
+var box[]   histBoxes  = array.new_box()
+var line[]  histLines  = array.new_line()
+var label[] histLabels = array.new_label()
+
+f_trimHistory() =>
+    while array.size(histBoxes) > i_maxHistVis * 2
+        b = array.shift(histBoxes)
+        if not na(b)
+            box.delete(b)
+    while array.size(histLines) > i_maxHistVis
+        l = array.shift(histLines)
+        if not na(l)
+            line.delete(l)
+    while array.size(histLabels) > i_maxHistVis
+        lb = array.shift(histLabels)
+        if not na(lb)
+            label.delete(lb)
+
+// ── 1. Manage Open Trade Chronologically (SL strictly takes precedence) ─────
+if inTrade and bar_index > trOpenBar
+    isBuy = trDir == 1
+    effStop = trBeArmed ? trEntry : trSl
+    hitStop = isBuy ? low <= effStop : high >= effStop
+    hitTp   = isBuy ? high >= trTp   : low <= trTp
+
+    if hitStop or hitTp
+        int resultType = 0  // -1=LOSS, 0=BE, 1=WIN
+        if hitStop
+            resultType := trBeArmed ? 0 : -1
+        else
+            resultType := 1
+
+        float tradeR    = resultType == 1 ? targetRR : resultType == -1 ? -1.0 : 0.0
+        float tradePips = resultType == 1 ? math.round(math.abs(trTp - trEntry) / pipUnit) : resultType == -1 ? -trSlPips : 0.0
+        float tradeUsd  = tradePips * pipValStdLot * i_lotSize
+
+        if resultType == 1
+            stWins += 1
+            if trSetupType == 1
+                stBounceW += 1
+            else if trSetupType == 2
+                stFlipW += 1
+            else
+                stSfpW += 1
+        else if resultType == -1
+            stLosses += 1
+            if trSetupType == 1
+                stBounceL += 1
+            else if trSetupType == 2
+                stFlipL += 1
+            else
+                stSfpL += 1
+            if isBuy
+                lastLossBuyBar := bar_index
+            else
+                lastLossSellBar := bar_index
+        else
+            stBe += 1
+
+        stNetR    += tradeR
+        stNetPips += tradePips
+        stNetUsd  += tradeUsd
+        stEquity  += tradeUsd
+        if stEquity > stPeakEq
+            stPeakEq := stEquity
+        ddUsd = stPeakEq - stEquity
+        ddPct = stPeakEq > 0.0 ? (ddUsd / stPeakEq) * 100.0 : 0.0
+        if ddUsd > stMaxDdUsd
+            stMaxDdUsd := ddUsd
+        if ddPct > stMaxDdPct
+            stMaxDdPct := ddPct
+
+        // Finalize position box visually
+        if i_showBoxes and not na(curTpBox) and not na(curSlBox)
+            box.set_right(curTpBox, bar_index)
+            box.set_right(curSlBox, bar_index)
+            line.set_x2(curEntLine, bar_index)
+            if resultType == 1
+                box.set_bgcolor(curTpBox, color.new(i_tpColor, 48))
+                box.set_text(curTpBox, "TP +" + str.tostring(tradePips, "0") + "p (+$" + str.tostring(tradeUsd, "0.00") + ")")
+                box.set_text_color(curTpBox, color.white)
+            else if resultType == -1
+                box.set_bgcolor(curSlBox, color.new(i_slColor, 48))
+                box.set_text(curSlBox, "SL " + str.tostring(tradePips, "0") + "p (-$" + str.tostring(math.abs(tradeUsd), "0.00") + ")")
+                box.set_text_color(curSlBox, color.white)
+            else
+                box.set_bgcolor(curTpBox, color.new(color.gray, 68))
+                box.set_text(curTpBox, "BE 0p ($0)")
+                box.set_text_color(curTpBox, color.white)
+            array.push(histBoxes, curTpBox)
+            array.push(histBoxes, curSlBox)
+            array.push(histLines, curEntLine)
+            if not na(curTagLbl)
+                array.push(histLabels, curTagLbl)
+            f_trimHistory()
+
+        inTrade   := false
+        trBeArmed := false
+        curTpBox  := na
+        curSlBox  := na
+        curEntLine := na
+        curTagLbl := na
+    else
+        // Update live open box right edge
+        if i_showBoxes and not na(curTpBox)
+            box.set_right(curTpBox, bar_index + 2)
+            box.set_right(curSlBox, bar_index + 2)
+            line.set_x2(curEntLine, bar_index + 2)
+        // Arm Auto-BE at +1.5R for non-TP1 targets
+        if i_autoBe and not trBeArmed and not isTp1
+            beTrig = isBuy ? trEntry + trRisk * 1.5 : trEntry - trRisk * 1.5
+            if (isBuy ? high >= beTrig : low <= beTrig)
+                trBeArmed := true
+
+// ── 2. Confirm Causal Fractal Swing Pivots (lag = 2) ─────────────────────────
+if bar_index >= 5 and barstate.isconfirmed
+    pHigh = high[2]
+    pLow  = low[2]
+    pSpan = math.max(1e-6, pHigh - pLow)
+    pBodyHi = math.max(open[2], close[2])
+    pBodyLo = math.min(open[2], close[2])
+    pIdx = bar_index - 2
+
+    isSwingHi = pHigh >= high[3] and pHigh >= high[4] and pHigh >= high[1] and pHigh >= high
+    isSwingLo = pLow  <= low[3]  and pLow  <= low[4]  and pLow  <= low[1]  and pLow  <= low
+
+    if isSwingHi
+        hasUpperWick = (pHigh - pBodyHi) / pSpan >= 0.30
+        f_addOrClusterZone(-1, pHigh, pIdx, hasUpperWick, atr)
+    if isSwingLo
+        hasLowerWick = (pBodyLo - pLow) / pSpan >= 0.30
+        f_addOrClusterZone(1, pLow, pIdx, hasLowerWick, atr)
+
+// ── 3. Maintain Touches, Breaks & RBS/SBR Flips ──────────────────────────────
+breakBuf    = atr * 0.42
+touchMargin = atr * 0.22
+span        = math.max(1e-6, high - low)
+bodyHi      = math.max(open, close)
+bodyLo      = math.min(open, close)
+loWickRatio = (bodyLo - low) / span
+hiWickRatio = (high - bodyHi) / span
+
+if barstate.isconfirmed and array.size(zAlive) > 0
+    for idx = 0 to array.size(zAlive) - 1
+        if not array.get(zAlive, idx)
+            continue
+        if bar_index - array.get(zLastTouch, idx) > ZONE_EXPIRE_BARS
+            array.set(zAlive, idx, false)
+            continue
+
+        zk = array.get(zKind, idx)
+        zl = array.get(zLow, idx)
+        zh = array.get(zHigh, idx)
+        zf = array.get(zFlipped, idx)
+        zt = array.get(zTouches, idx)
+        zb = array.get(zBreakCnt, idx)
+
+        if zk == 1
+            if close < zl - breakBuf
+                nb = zb + 1
+                if nb >= 2
+                    if not zf and zt >= 2
+                        array.set(zKind, idx, -1)
+                        array.set(zFlipped, idx, true)
+                        array.set(zBreakCnt, idx, 0)
+                        array.set(zLastTouch, idx, bar_index)
+                        array.set(zLastSig, idx, -999)
+                    else
+                        array.set(zAlive, idx, false)
+                else
+                    array.set(zBreakCnt, idx, nb)
+            else
+                array.set(zBreakCnt, idx, 0)
+                if low <= zh + touchMargin and low >= zl - touchMargin * 1.6 and close >= zl - atr * 0.15 and bar_index - array.get(zLastTouch, idx) >= 4
+                    array.set(zTouches, idx, zt + 1)
+                    array.set(zLastTouch, idx, bar_index)
+                    if loWickRatio >= 0.30
+                        array.set(zRej, idx, array.get(zRej, idx) + 1)
+        else
+            if close > zh + breakBuf
+                nb = zb + 1
+                if nb >= 2
+                    if not zf and zt >= 2
+                        array.set(zKind, idx, 1)
+                        array.set(zFlipped, idx, true)
+                        array.set(zBreakCnt, idx, 0)
+                        array.set(zLastTouch, idx, bar_index)
+                        array.set(zLastSig, idx, -999)
+                    else
+                        array.set(zAlive, idx, false)
+                else
+                    array.set(zBreakCnt, idx, nb)
+            else
+                array.set(zBreakCnt, idx, 0)
+                if high >= zl - touchMargin and high <= zh + touchMargin * 1.6 and close <= zh + atr * 0.15 and bar_index - array.get(zLastTouch, idx) >= 4
+                    array.set(zTouches, idx, zt + 1)
+                    array.set(zLastTouch, idx, bar_index)
+                    if hiWickRatio >= 0.30
+                        array.set(zRej, idx, array.get(zRej, idx) + 1)
+
+// ── 4. Detect Best SNR/SND Setup on Closed M5 Bar ────────────────────────────
+isBullBar    = close > open
+isBearBar    = close < open
+isBullEngulf = isBullBar and close[1] < open[1] and close >= open[1]
+isBearEngulf = isBearBar and close[1] > open[1] and close <= open[1]
+isRegimeOk   = i_regimeMode == "ALL" or isSidewaysRegime
+canScan      = barstate.isconfirmed and bar_index >= 45 and not inTrade and not sessionBlocked and isRegimeOk and span >= atr * 0.45
+
+bool sigBuy  = false
+bool sigSell = false
+
+if canScan and array.size(zAlive) > 0
+    int   bestIdx   = -1
+    int   bestScore = -1
+    int   bestType  = 0
+
+    for idx = 0 to array.size(zAlive) - 1
+        if not array.get(zAlive, idx)
+            continue
+        zt = array.get(zTouches, idx)
+        if zt < i_minTouches
+            continue
+        if bar_index - array.get(zCreated, idx) < 6
+            continue
+        if bar_index - array.get(zLastSig, idx) < ZONE_COOLDOWN_BARS
+            continue
+
+        zk = array.get(zKind, idx)
+        zf = array.get(zFlipped, idx)
+        zl = array.get(zLow, idx)
+        zh = array.get(zHigh, idx)
+        zc = array.get(zCenter, idx)
+        zr = array.get(zRej, idx)
+        int st = 0
+
+        if zk == 1
+            if bar_index - lastLossBuyBar < POST_SL_COOLDOWN_BARS
+                continue
+            sweptBelow  = low < zl - pipUnit * 2.0 and close > zh - atr * 0.1
+            touchedZone = low <= zh + touchMargin and low >= zl - atr * 0.35 and close > zc
+            if sweptBelow and loWickRatio >= 0.38 and isBullBar and i_showSfp
+                st := 3
+            else if zf and touchedZone and (loWickRatio >= 0.32 or isBullEngulf) and close >= zh and i_showFlip
+                st := 2
+            else if not zf and touchedZone and ((loWickRatio >= 0.36 and isBullBar) or (isBullEngulf and close > zh)) and i_showBounce
+                st := 1
+        else
+            if bar_index - lastLossSellBar < POST_SL_COOLDOWN_BARS
+                continue
+            sweptAbove  = high > zh + pipUnit * 2.0 and close < zl + atr * 0.1
+            touchedZone = high >= zl - touchMargin and high <= zh + atr * 0.35 and close < zc
+            if sweptAbove and hiWickRatio >= 0.38 and isBearBar and i_showSfp
+                st := 3
+            else if zf and touchedZone and (hiWickRatio >= 0.32 or isBearEngulf) and close <= zl and i_showFlip
+                st := 2
+            else if not zf and touchedZone and ((hiWickRatio >= 0.36 and isBearBar) or (isBearEngulf and close < zl)) and i_showBounce
+                st := 1
+
+        if st > 0
+            bonus = st == 3 ? 12 : st == 2 ? 8 : 5
+            score = zt * 10 + zr * 4 + bonus
+            if score > bestScore
+                bestScore := score
+                bestIdx   := idx
+                bestType  := st
+
+    if bestIdx >= 0
+        zk = array.get(zKind, bestIdx)
+        zf = array.get(zFlipped, bestIdx)
+        zl = array.get(zLow, bestIdx)
+        zh = array.get(zHigh, bestIdx)
+        zt = array.get(zTouches, bestIdx)
+        isBuy = zk == 1
+
+        entryPrice = close
+        slBuffer   = math.max(pipUnit * 5.0, atr * 0.28)
+        rawSl      = isBuy ? math.min(zl, low) - slBuffer : math.max(zh, high) + slBuffer
+        rawRisk    = math.abs(entryPrice - rawSl)
+        rawSlPips  = rawRisk / pipUnit
+
+        if rawSlPips <= i_maxSlPips
+            clampedRisk = rawSlPips < minSlPips ? minSlPips * pipUnit : rawRisk
+            slPrice     = isBuy ? entryPrice - clampedRisk : entryPrice + clampedRisk
+            tpPrice     = isBuy ? entryPrice + clampedRisk * targetRR : entryPrice - clampedRisk * targetRR
+            roleTxt     = zf ? (isBuy ? "RBS" : "SBR") : (isBuy ? "SUP" : "RES")
+            typeTxt     = bestType == 3 ? "SFP " + roleTxt : bestType == 2 ? roleTxt + " Retest" : roleTxt + " Bounce"
+
+            inTrade     := true
+            trDir       := isBuy ? 1 : -1
+            trEntry     := entryPrice
+            trSl        := slPrice
+            trTp        := tpPrice
+            trRisk      := clampedRisk
+            trSlPips    := math.round(clampedRisk / pipUnit)
+            trBeArmed   := false
+            trOpenBar   := bar_index
+            trSetupType := bestType
+            trLabel     := typeTxt + " " + str.tostring(zt) + "x"
+            array.set(zLastSig, bestIdx, bar_index)
+
+            sigBuy  := isBuy
+            sigSell := not isBuy
+
+            if i_showBoxes
+                tpTop = math.max(entryPrice, tpPrice)
+                tpBot = math.min(entryPrice, tpPrice)
+                slTop = math.max(entryPrice, slPrice)
+                slBot = math.min(entryPrice, slPrice)
+                curTpBox   := box.new(bar_index, tpTop, bar_index + 8, tpBot, border_color=color.new(i_tpColor, 40), bgcolor=color.new(i_tpColor, 82), text=targetTag + " (" + trLabel + ")", text_size=size.tiny, text_color=color.new(color.white, 15))
+                curSlBox   := box.new(bar_index, slTop, bar_index + 8, slBot, border_color=color.new(i_slColor, 50), bgcolor=color.new(i_slColor, 84), text_size=size.tiny, text_color=color.new(color.white, 20))
+                curEntLine := line.new(bar_index, entryPrice, bar_index + 8, entryPrice, color=color.new(color.white, 25), width=1, style=line.style_solid)
+                curTagLbl  := label.new(bar_index, isBuy ? low : high, (isBuy ? "▲ " : "▼ ") + trLabel, style=isBuy ? label.style_label_up : label.style_label_down, color=isBuy ? i_tpColor : color.rgb(225, 29, 72), textcolor=color.white, size=size.tiny)
+
+// ── 5. Draw Active Multi-Touch Zones (latest 8 nearest to price) ─────────────
+var box[]  activeZoneBoxes = array.new_box()
+var line[] activeZoneMids  = array.new_line()
+
+if barstate.islast and i_showZones
+    while array.size(activeZoneBoxes) > 0
+        box.delete(array.pop(activeZoneBoxes))
+    while array.size(activeZoneMids) > 0
+        line.delete(array.pop(activeZoneMids))
+
+    int sz = array.size(zAlive)
+    if sz > 0
+        // Mark up to 8 closest qualified zones
+        int[]   picked = array.new_int()
+        for k = 0 to 7
+            int   bestI = -1
+            float bestD = 1e20
+            for idx = 0 to sz - 1
+                if not array.get(zAlive, idx) or array.get(zTouches, idx) < i_minTouches
+                    continue
+                if array.includes(picked, idx)
+                    continue
+                d = math.abs(array.get(zCenter, idx) - close)
+                if d < bestD
+                    bestD := d
+                    bestI := idx
+            if bestI >= 0
+                array.push(picked, bestI)
+            else
+                break
+
+        for pIdx = 0 to array.size(picked) - 1
+            zi = array.get(picked, pIdx)
+            zk = array.get(zKind, zi)
+            zf = array.get(zFlipped, zi)
+            zl = array.get(zLow, zi)
+            zh = array.get(zHigh, zi)
+            zc = array.get(zCenter, zi)
+            zt = array.get(zTouches, zi)
+            zleft = math.max(bar_index - 350, array.get(zCreated, zi))
+            zcol = zk == 1 ? i_supColor : i_resColor
+            role = zf ? (zk == 1 ? "RBS" : "SBR") : (zk == 1 ? "SUP" : "RES")
+            zb = box.new(zleft, zh, bar_index + 8, zl, border_color=color.new(zcol, zf ? 48 : 60), border_style=zf ? line.style_dashed : line.style_solid, bgcolor=color.new(zcol, 92), text=role + " · " + str.tostring(zt) + "x", text_size=size.tiny, text_color=color.new(color.silver, 20), text_halign=text.align_right)
+            zm = line.new(zleft, zc, bar_index + 8, zc, color=color.new(zcol, 65), style=line.style_dashed, width=1)
+            array.push(activeZoneBoxes, zb)
+            array.push(activeZoneMids, zm)
+
+// ── 6. Win Rate & Profit Dashboard Table ─────────────────────────────────────
+var table hud = table.new(position.bottom_right, 2, 7, bgcolor=color.new(color.rgb(12, 15, 20), 10), border_color=color.rgb(38, 44, 54), border_width=1)
+
+if barstate.islast and i_showHud
+    decisive = stWins + stLosses
+    wrTxt    = decisive > 0 ? str.tostring((stWins / decisive) * 100.0, "0.0") + "%" : "—"
+    usdSign  = stNetUsd >= 0 ? "+" : ""
+    rSign    = stNetR >= 0 ? "+" : ""
+    pnlCol   = stNetUsd > 0 ? i_tpColor : stNetUsd < 0 ? color.rgb(225, 29, 72) : color.silver
+
+    table.cell(hud, 0, 0, "TV SNR · " + targetTag, text_color=color.white, text_size=size.tiny, bgcolor=color.rgb(22, 26, 34), text_halign=text.align_left)
+    table.cell(hud, 1, 0, regimeLabel + " | ADX " + str.tostring(m15Adx, "0.0"), text_color=color.silver, text_size=size.tiny, bgcolor=color.rgb(22, 26, 34), text_halign=text.align_right)
+
+    table.cell(hud, 0, 1, "Win Rate", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 1, wrTxt + "  (" + str.tostring(stWins) + "W / " + str.tostring(stLosses) + "L / " + str.tostring(stBe) + "BE)", text_color=color.white, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 2, "Net Profit (" + str.tostring(i_lotSize, "0.00") + " lot)", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 2, usdSign + "$" + str.tostring(stNetUsd, "#,##0.00"), text_color=pnlCol, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 3, "Net R / Pips", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 3, rSign + str.tostring(stNetR, "0.00") + "R · " + str.tostring(stNetPips, "0") + "p", text_color=pnlCol, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 4, "Equity / Max DD", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 4, "$" + str.tostring(stEquity, "#,##0") + " / -$" + str.tostring(stMaxDdUsd, "#,##0") + " (" + str.tostring(stMaxDdPct, "0.0") + "%)", text_color=color.white, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 5, "Bounce / Flip / SFP", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 5, str.tostring(stBounceW) + "-" + str.tostring(stBounceL) + " | " + str.tostring(stFlipW) + "-" + str.tostring(stFlipL) + " | " + str.tostring(stSfpW) + "-" + str.tostring(stSfpL), text_color=color.silver, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 6, "Status", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 6, inTrade ? (trDir == 1 ? "RUNNING BUY" : "RUNNING SELL") : sessionBlocked ? "SESSION FILTER" : "SCANNING", text_color=inTrade ? i_tpColor : color.silver, text_size=size.tiny, text_halign=text.align_right)
+
+alertcondition(sigBuy,  "TradeVault SNR BUY",  "TradeVault SNR BUY setup detected on {{ticker}} {{interval}}")
+alertcondition(sigSell, "TradeVault SNR SELL", "TradeVault SNR SELL setup detected on {{ticker}} {{interval}}")
