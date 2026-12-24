@@ -82,6 +82,7 @@ import {
   runEndSessionMemoryDistillation,
   runAiQaDiagnostics,
 } from './src/server/agentDeskOrchestrator';
+import { registerMt5BridgeRoutes } from './src/server/mt5BridgeRoutes';
 
 dotenv.config();
 
@@ -96,6 +97,10 @@ const PORT = Number(process.env.PORT) || 3000;
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 app.use('/api', (req, res, next) => {
+  if (req.path.startsWith('/mt5-bridge')) {
+    next();
+    return;
+  }
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Cache-Control, Pragma');
@@ -6909,6 +6914,8 @@ app.post('/api/agent-desk/qa-diagnose', async (req, res) => {
     });
   }
 });
+
+registerMt5BridgeRoutes(app, __dirname);
 
 const httpServer = http.createServer(app);
 let viteServer: { close: () => Promise<void> } | null = null;

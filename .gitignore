@@ -36,3 +36,4 @@ public/assets/aistudio/
 # Environment & Secrets
 .env*
 !.env.example
+data/

@@ -43,6 +43,13 @@ import {
   NEWS_CYCLE_OFFLINE_MODE_STORAGE_KEY,
 } from '../../utils/apiConfig';
 import {
+  collectFreshBridgeSignals,
+  fetchMt5BridgeStatus,
+  publishMt5BridgeSignals,
+  type Mt5BridgeStatusPayload,
+} from '../../utils/mt5BridgeClient';
+import { Mt5BridgePanel } from './Mt5BridgePanel';
+import {
   MT5_PRICE_OFFSET_CHANGE_EVENT,
   MT5_PRICE_OFFSET_STORAGE_KEY,
   SIGNAL_STRATEGY_MODE_CHANGE_EVENT,
@@ -545,6 +552,93 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   snrSndSettingsRef.current = snrSndSettings;
   const snrDismissedIdsRef = useRef<string[]>(snrDismissedIds);
   snrDismissedIdsRef.current = snrDismissedIds;
+
+  // MT5 Signal Bridge (Option 2: App Master -> Server Queue -> MT5 Executor)
+  // Token lives strictly in React state (memory only), never persisted in localStorage.
+  const [mt5BridgeToken, setMt5BridgeToken] = useState<string>('');
+  const [mt5BridgeAutoSend, setMt5BridgeAutoSend] = useState<boolean>(false);
+  const [mt5BridgeStatus, setMt5BridgeStatus] = useState<Mt5BridgeStatusPayload | null>(null);
+  const [mt5BridgeError, setMt5BridgeError] = useState<string | null>(null);
+  const mt5BridgeSentIdsRef = useRef<Set<string>>(new Set());
+
+  const runMt5BridgeSync = useCallback(async () => {
+    const token = mt5BridgeToken.trim();
+    if (!token) return;
+    try {
+      const liveSmcSnap =
+        smcSnrSnapshot &&
+        !smcSnrSnapshot.isScalpingTf &&
+        !smcSnrSnapshot.isReplay &&
+        m5Snapshot &&
+        normalizeVelaTickerKey(m5Snapshot.ticker) === normalizeVelaTickerKey(smcSnrSnapshot.ticker)
+          ? m5Snapshot
+          : smcSnrSnapshot;
+      const liveSnrSnap =
+        snrSndSnapshot &&
+        !snrSndSnapshot.isScalpingTf &&
+        !snrSndSnapshot.isReplay &&
+        snrM5Snapshot &&
+        normalizeVelaTickerKey(snrM5Snapshot.ticker) === normalizeVelaTickerKey(snrSndSnapshot.ticker)
+          ? snrM5Snapshot
+          : snrSndSnapshot;
+
+      const isAnyReplay = Boolean(liveSmcSnap?.isReplay || liveSnrSnap?.isReplay);
+      if (mt5BridgeAutoSend && !isAnyReplay) {
+        const fresh = collectFreshBridgeSignals({
+          smcSnapshot: liveSmcSnap,
+          smcSettings: smcSnrSettings,
+          smcEnabled: smcSnrEnabled,
+          snrSnapshot: liveSnrSnap,
+          snrSettings: snrSndSettings,
+          snrEnabled: snrSndEnabled,
+        });
+        const unsent = fresh.filter((s) => !mt5BridgeSentIdsRef.current.has(s.id));
+        if (unsent.length > 0) {
+          const pub = await publishMt5BridgeSignals(token, unsent);
+          if (!pub.success) {
+            setMt5BridgeError(pub.error || 'Gagal mengirim sinyal ke bridge MT5.');
+            return;
+          }
+          for (const id of [...pub.acceptedIds, ...pub.skippedIds]) {
+            mt5BridgeSentIdsRef.current.add(id);
+          }
+          if (pub.status) {
+            setMt5BridgeStatus(pub.status);
+            setMt5BridgeError(null);
+            return;
+          }
+        }
+      }
+      const nextStatus = await fetchMt5BridgeStatus(token);
+      setMt5BridgeStatus(nextStatus);
+      setMt5BridgeError(null);
+    } catch (err) {
+      setMt5BridgeError(err instanceof Error ? err.message : 'Gagal sinkronisasi bridge MT5.');
+    }
+  }, [
+    mt5BridgeToken,
+    mt5BridgeAutoSend,
+    smcSnrSnapshot,
+    m5Snapshot,
+    smcSnrSettings,
+    smcSnrEnabled,
+    snrSndSnapshot,
+    snrM5Snapshot,
+    snrSndSettings,
+    snrSndEnabled,
+  ]);
+
+  useEffect(() => {
+    if (!mt5BridgeToken.trim()) {
+      mt5BridgeSentIdsRef.current.clear();
+      return;
+    }
+    void runMt5BridgeSync();
+    const timer = window.setInterval(() => {
+      void runMt5BridgeSync();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [mt5BridgeToken, runMt5BridgeSync]);
 
   // Standalone read-only Combined Profit HUD toggle & Capital/Dynamic Lot Simulation state
   const [combinedHudEnabled, setCombinedHudEnabled] = useState<boolean>(() =>
@@ -3244,6 +3338,20 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     </p>
                   )}
                 </div>
+
+                <Mt5BridgePanel
+                  tr={tr}
+                  bridgeToken={mt5BridgeToken}
+                  onTokenChange={setMt5BridgeToken}
+                  autoSend={mt5BridgeAutoSend}
+                  onAutoSendChange={setMt5BridgeAutoSend}
+                  status={mt5BridgeStatus}
+                  onStatusChange={setMt5BridgeStatus}
+                  lastError={mt5BridgeError}
+                  onErrorChange={setMt5BridgeError}
+                  isReplayActive={Boolean(smcSnrSnapshot?.isReplay || snrSndSnapshot?.isReplay)}
+                  onManualSync={() => void runMt5BridgeSync()}
+                />
               </div>
 
               {/* Reload Action */}

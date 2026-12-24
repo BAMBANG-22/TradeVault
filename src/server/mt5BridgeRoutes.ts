@@ -1,0 +1,628 @@
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import type { Express, Request, Response } from 'express';
+
+export type Mt5BridgeEngine = 'SMC' | 'SNR';
+export type Mt5BridgeDirection = 'BUY' | 'SELL';
+export type Mt5BridgeOrderKind = 'MARKET' | 'LIMIT';
+export type Mt5BridgeStatus =
+  | 'PENDING'
+  | 'DISPATCHED'
+  | 'EXECUTED'
+  | 'SKIPPED'
+  | 'FAILED'
+  | 'EXPIRED';
+
+export interface Mt5BridgeSignal {
+  id: string;
+  symbol: string;
+  engine: Mt5BridgeEngine;
+  direction: Mt5BridgeDirection;
+  orderKind: Mt5BridgeOrderKind;
+  tier: string;
+  label: string;
+  targetLabel: string;
+  rr: number;
+  entry: number;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  tpMax: number;
+  activeTarget: number;
+  slPips: number;
+  lotSize: number;
+  autoBreakeven: boolean;
+  createdTimeMs: number;
+  publishedAtMs: number;
+  expiresAtMs: number;
+  status: Mt5BridgeStatus;
+  mt5Ticket: number | null;
+  mt5FillPrice: number | null;
+  ackMessage: string | null;
+  ackedAtMs: number | null;
+}
+
+interface StoredTokenAuth {
+  saltHex: string;
+  hashHex: string;
+  updatedAtMs: number;
+}
+
+interface Mt5BridgePersistedState {
+  version: number;
+  paused: boolean;
+  tokenAuth: StoredTokenAuth | null;
+  lastMt5PollMs: number | null;
+  lastMt5Account: string | null;
+  lastMt5Symbol: string | null;
+  seenIds: string[];
+  signals: Mt5BridgeSignal[];
+}
+
+const MAX_SEEN_IDS = 500;
+const MAX_SIGNALS_KEPT = 120;
+const MARKET_EXPIRY_MS = 10 * 60_000;
+const LIMIT_EXPIRY_MS = 40 * 60_000;
+const MAX_SIGNAL_AGE_MS = 20 * 60_000;
+
+const SYMBOL_REGEX = /^[A-Z0-9._-]{3,16}$/;
+const SIGNAL_ID_REGEX = /^[A-Za-z0-9._:-]{6,140}$/;
+const ALLOWED_ENGINES = new Set<string>(['SMC', 'SNR']);
+const ALLOWED_DIRECTIONS = new Set<string>(['BUY', 'SELL']);
+const ALLOWED_ORDER_KINDS = new Set<string>(['MARKET', 'LIMIT']);
+const ALLOWED_ACK_STATUS = new Set<string>(['EXECUTED', 'SKIPPED', 'FAILED']);
+
+function hashTokenScrypt(token: string, saltHex?: string): StoredTokenAuth {
+  const salt = saltHex || crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(token, salt, 32).toString('hex');
+  return { saltHex: salt, hashHex: derived, updatedAtMs: Date.now() };
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function extractRequestToken(req: Request): string {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  const customHeader = req.headers['x-bridge-token'];
+  if (typeof customHeader === 'string') {
+    return customHeader.trim();
+  }
+  return '';
+}
+
+function sanitizeSymbol(raw: unknown): string {
+  const clean = String(raw ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/^.*:/, '')
+    .replace(/[/\s-]/g, '');
+  return SYMBOL_REGEX.test(clean) ? clean : '';
+}
+
+function sanitizeShortText(raw: unknown, maxLen: number): string {
+  return String(raw ?? '')
+    .replace(/[\r\n\t|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function isFinitePositive(val: unknown): val is number {
+  return typeof val === 'number' && Number.isFinite(val) && val > 0;
+}
+
+function isOriginAllowedForBridge(req: Request): boolean {
+  const origin = req.headers.origin;
+  if (!origin || typeof origin !== 'string') {
+    // Non-browser callers such as MT5 WebRequest omit Origin header.
+    return true;
+  }
+  try {
+    const parsed = new URL(origin);
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    return Boolean(reqHost) && parsed.host.toLowerCase() === reqHost;
+  } catch {
+    return false;
+  }
+}
+
+export function registerMt5BridgeRoutes(app: Express, baseDir: string): void {
+  const dataDir = path.resolve(baseDir, 'data');
+  const stateFilePath = path.resolve(dataDir, 'mt5_bridge_state.json');
+
+  if (!stateFilePath.startsWith(dataDir + path.sep)) {
+    throw new Error('Invalid MT5 bridge storage path');
+  }
+
+  const createEmptyState = (): Mt5BridgePersistedState => ({
+    version: 1,
+    paused: false,
+    tokenAuth: null,
+    lastMt5PollMs: null,
+    lastMt5Account: null,
+    lastMt5Symbol: null,
+    seenIds: [],
+    signals: [],
+  });
+
+  const loadState = (): Mt5BridgePersistedState => {
+    try {
+      if (!fs.existsSync(stateFilePath)) return createEmptyState();
+      const raw = fs.readFileSync(stateFilePath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<Mt5BridgePersistedState>;
+      return {
+        version: 1,
+        paused: Boolean(parsed.paused),
+        tokenAuth:
+          parsed.tokenAuth &&
+          typeof parsed.tokenAuth.saltHex === 'string' &&
+          typeof parsed.tokenAuth.hashHex === 'string'
+            ? parsed.tokenAuth
+            : null,
+        lastMt5PollMs:
+          typeof parsed.lastMt5PollMs === 'number' && Number.isFinite(parsed.lastMt5PollMs)
+            ? parsed.lastMt5PollMs
+            : null,
+        lastMt5Account:
+          typeof parsed.lastMt5Account === 'string' ? parsed.lastMt5Account.slice(0, 64) : null,
+        lastMt5Symbol:
+          typeof parsed.lastMt5Symbol === 'string' ? parsed.lastMt5Symbol.slice(0, 24) : null,
+        seenIds: Array.isArray(parsed.seenIds)
+          ? parsed.seenIds.filter((s): s is string => typeof s === 'string').slice(-MAX_SEEN_IDS)
+          : [],
+        signals: Array.isArray(parsed.signals)
+          ? parsed.signals.slice(-MAX_SIGNALS_KEPT)
+          : [],
+      };
+    } catch {
+      return createEmptyState();
+    }
+  };
+
+  let state: Mt5BridgePersistedState = loadState();
+
+  const saveState = (): void => {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      const tmpPath = `${stateFilePath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
+      fs.renameSync(tmpPath, stateFilePath);
+    } catch (err) {
+      console.error('[MT5 Bridge] Failed to persist bridge state:', err);
+    }
+  };
+
+  const getEnvToken = (): string => (process.env.MT5_BRIDGE_TOKEN || '').trim();
+
+  const isTokenConfigured = (): boolean => Boolean(getEnvToken() || state.tokenAuth);
+
+  const verifyBridgeToken = (req: Request): boolean => {
+    const provided = extractRequestToken(req);
+    if (!provided || provided.length < 8 || provided.length > 256) return false;
+
+    const envToken = getEnvToken();
+    if (envToken) {
+      return timingSafeStringEqual(provided, envToken);
+    }
+
+    if (!state.tokenAuth) return false;
+    try {
+      const candidate = crypto.scryptSync(provided, state.tokenAuth.saltHex, 32).toString('hex');
+      return timingSafeStringEqual(candidate, state.tokenAuth.hashHex);
+    } catch {
+      return false;
+    }
+  };
+
+  const pruneAndExpireSignals = (nowMs: number): boolean => {
+    let changed = false;
+    for (const sig of state.signals) {
+      if ((sig.status === 'PENDING' || sig.status === 'DISPATCHED') && nowMs > sig.expiresAtMs) {
+        sig.status = 'EXPIRED';
+        sig.ackMessage = 'Expired before MT5 execution';
+        sig.ackedAtMs = nowMs;
+        changed = true;
+      }
+    }
+    if (state.signals.length > MAX_SIGNALS_KEPT) {
+      state.signals = state.signals.slice(-MAX_SIGNALS_KEPT);
+      changed = true;
+    }
+    if (state.seenIds.length > MAX_SEEN_IDS) {
+      state.seenIds = state.seenIds.slice(-MAX_SEEN_IDS);
+      changed = true;
+    }
+    return changed;
+  };
+
+  const buildPublicStatus = () => {
+    const now = Date.now();
+    const pendingCount = state.signals.filter(
+      (s) => s.status === 'PENDING' || s.status === 'DISPATCHED'
+    ).length;
+    const executedCount = state.signals.filter((s) => s.status === 'EXECUTED').length;
+    const skippedCount = state.signals.filter((s) => s.status === 'SKIPPED').length;
+    const failedCount = state.signals.filter((s) => s.status === 'FAILED').length;
+    const mt5Online =
+      state.lastMt5PollMs !== null && now - state.lastMt5PollMs <= 20_000;
+    return {
+      configured: isTokenConfigured(),
+      envManaged: Boolean(getEnvToken()),
+      paused: state.paused,
+      mt5Online,
+      lastMt5PollMs: state.lastMt5PollMs,
+      lastMt5Account: state.lastMt5Account,
+      lastMt5Symbol: state.lastMt5Symbol,
+      counts: {
+        total: state.signals.length,
+        pending: pendingCount,
+        executed: executedCount,
+        skipped: skippedCount,
+        failed: failedCount,
+      },
+      recentSignals: state.signals
+        .slice(-15)
+        .reverse()
+        .map((s) => ({
+          id: s.id,
+          symbol: s.symbol,
+          engine: s.engine,
+          direction: s.direction,
+          orderKind: s.orderKind,
+          tier: s.tier,
+          label: s.label,
+          targetLabel: s.targetLabel,
+          entry: s.entry,
+          stopLoss: s.stopLoss,
+          activeTarget: s.activeTarget,
+          slPips: s.slPips,
+          lotSize: s.lotSize,
+          status: s.status,
+          mt5Ticket: s.mt5Ticket,
+          mt5FillPrice: s.mt5FillPrice,
+          ackMessage: s.ackMessage,
+          createdTimeMs: s.createdTimeMs,
+          publishedAtMs: s.publishedAtMs,
+          ackedAtMs: s.ackedAtMs,
+        })),
+    };
+  };
+
+  // Restrict CORS & disable caching specifically on bridge routes
+  app.use('/api/mt5-bridge', (req: Request, res: Response, next) => {
+    res.removeHeader('Access-Control-Allow-Origin');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Vary', 'Origin');
+    if (!isOriginAllowedForBridge(req)) {
+      res.status(403).json({ success: false, error: 'Origin tidak diizinkan untuk bridge MT5.' });
+      return;
+    }
+    const origin = req.headers.origin;
+    if (origin && typeof origin === 'string') {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Bridge-Token');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  // Unauthenticated readiness probe (exposes NO signals or secrets)
+  app.get('/api/mt5-bridge/config', (_req: Request, res: Response) => {
+    res.json({
+      success: true,
+      configured: isTokenConfigured(),
+      envManaged: Boolean(getEnvToken()),
+    });
+  });
+
+  // One-time first-run token claim (locked once MT5_BRIDGE_TOKEN env or stored hash exists)
+  app.post('/api/mt5-bridge/setup-token', (req: Request, res: Response) => {
+    if (isTokenConfigured()) {
+      res.status(409).json({
+        success: false,
+        error: 'Token bridge sudah dikonfigurasi. Gunakan token yang ada atau atur MT5_BRIDGE_TOKEN di server.',
+      });
+      return;
+    }
+    const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    if (rawToken.length < 16 || rawToken.length > 128) {
+      res.status(400).json({
+        success: false,
+        error: 'Token bridge harus minimal 16 karakter (maks 128).',
+      });
+      return;
+    }
+    state.tokenAuth = hashTokenScrypt(rawToken);
+    saveState();
+    res.json({ success: true, configured: true, message: 'Token bridge MT5 berhasil disimpan.' });
+  });
+
+  // Authenticated status endpoint for App UI & monitoring
+  app.get('/api/mt5-bridge/status', (req: Request, res: Response) => {
+    if (!verifyBridgeToken(req)) {
+      res.status(401).json({ success: false, error: 'Token bridge tidak valid.' });
+      return;
+    }
+    if (pruneAndExpireSignals(Date.now())) saveState();
+    res.json({ success: true, ...buildPublicStatus() });
+  });
+
+  // Toggle pause/resume publishing/dispatching
+  app.post('/api/mt5-bridge/pause', (req: Request, res: Response) => {
+    if (!verifyBridgeToken(req)) {
+      res.status(401).json({ success: false, error: 'Token bridge tidak valid.' });
+      return;
+    }
+    const nextPaused = Boolean(req.body?.paused);
+    state.paused = nextPaused;
+    saveState();
+    res.json({ success: true, paused: state.paused });
+  });
+
+  // App publishes live SMC / SNR signals here
+  app.post('/api/mt5-bridge/publish', (req: Request, res: Response) => {
+    if (!verifyBridgeToken(req)) {
+      res.status(401).json({ success: false, error: 'Token bridge tidak valid.' });
+      return;
+    }
+    const now = Date.now();
+    pruneAndExpireSignals(now);
+
+    if (state.paused) {
+      res.json({ success: true, paused: true, acceptedIds: [], skippedIds: [] });
+      return;
+    }
+
+    const rawList = Array.isArray(req.body?.signals) ? req.body.signals : [];
+    if (rawList.length > 20) {
+      res.status(400).json({ success: false, error: 'Maksimal 20 sinyal per permintaan.' });
+      return;
+    }
+
+    const acceptedIds: string[] = [];
+    const skippedIds: string[] = [];
+    let mutated = false;
+
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id ?? '').trim();
+      const symbol = sanitizeSymbol(item.symbol);
+      const engine = String(item.engine ?? '').toUpperCase();
+      const direction = String(item.direction ?? '').toUpperCase();
+      const orderKind = String(item.orderKind ?? 'MARKET').toUpperCase();
+
+      if (
+        !SIGNAL_ID_REGEX.test(id) ||
+        !symbol ||
+        !ALLOWED_ENGINES.has(engine) ||
+        !ALLOWED_DIRECTIONS.has(direction) ||
+        !ALLOWED_ORDER_KINDS.has(orderKind)
+      ) {
+        skippedIds.push(id || 'invalid');
+        continue;
+      }
+
+      if (state.seenIds.includes(id)) {
+        skippedIds.push(id);
+        continue;
+      }
+
+      const entry = Number(item.entry);
+      const stopLoss = Number(item.stopLoss);
+      const tp1 = Number(item.tp1);
+      const tp2 = Number(item.tp2);
+      const tpMax = Number(item.tpMax);
+      const activeTarget = Number(item.activeTarget);
+      const createdTimeMs = Number(item.createdTimeMs);
+      const rr = Number(item.rr);
+      const slPips = Number(item.slPips);
+      const lotSize = Number(item.lotSize);
+
+      if (
+        !isFinitePositive(entry) ||
+        !isFinitePositive(stopLoss) ||
+        !isFinitePositive(activeTarget) ||
+        !Number.isFinite(createdTimeMs) ||
+        createdTimeMs <= 0
+      ) {
+        skippedIds.push(id);
+        continue;
+      }
+
+      // Direction/SL/TP sanity validation
+      const isBuy = direction === 'BUY';
+      const validGeometry = isBuy
+        ? stopLoss < entry && activeTarget > entry
+        : stopLoss > entry && activeTarget < entry;
+      if (!validGeometry) {
+        skippedIds.push(id);
+        continue;
+      }
+
+      // Reject stale signals so old history never fires live orders on MT5
+      if (now - createdTimeMs > MAX_SIGNAL_AGE_MS || createdTimeMs > now + 5 * 60_000) {
+        skippedIds.push(id);
+        continue;
+      }
+
+      const safeLot =
+        Number.isFinite(lotSize) && lotSize >= 0.01 && lotSize <= 100
+          ? Number(lotSize.toFixed(2))
+          : 0.1;
+
+      const sig: Mt5BridgeSignal = {
+        id,
+        symbol,
+        engine: engine as Mt5BridgeEngine,
+        direction: direction as Mt5BridgeDirection,
+        orderKind: orderKind as Mt5BridgeOrderKind,
+        tier: sanitizeShortText(item.tier || 'STANDARD', 24),
+        label: sanitizeShortText(item.label || `${engine} ${direction}`, 64),
+        targetLabel: sanitizeShortText(item.targetLabel || 'TP2', 16),
+        rr: Number.isFinite(rr) && rr > 0 && rr <= 20 ? Number(rr.toFixed(2)) : 2,
+        entry,
+        stopLoss,
+        tp1: isFinitePositive(tp1) ? tp1 : activeTarget,
+        tp2: isFinitePositive(tp2) ? tp2 : activeTarget,
+        tpMax: isFinitePositive(tpMax) ? tpMax : activeTarget,
+        activeTarget,
+        slPips: Number.isFinite(slPips) && slPips > 0 && slPips <= 1000 ? Math.round(slPips) : 50,
+        lotSize: safeLot,
+        autoBreakeven: Boolean(item.autoBreakeven),
+        createdTimeMs,
+        publishedAtMs: now,
+        expiresAtMs: now + (orderKind === 'LIMIT' ? LIMIT_EXPIRY_MS : MARKET_EXPIRY_MS),
+        status: 'PENDING',
+        mt5Ticket: null,
+        mt5FillPrice: null,
+        ackMessage: null,
+        ackedAtMs: null,
+      };
+
+      state.seenIds.push(id);
+      state.signals.push(sig);
+      acceptedIds.push(id);
+      mutated = true;
+    }
+
+    if (mutated) {
+      pruneAndExpireSignals(now);
+      saveState();
+    }
+
+    res.json({
+      success: true,
+      acceptedIds,
+      skippedIds,
+      ...buildPublicStatus(),
+    });
+  });
+
+  // MT5 Executor polls this endpoint for pending signals.
+  // Supports `?format=tsv` so MQL5 can parse cleanly without fragile JSON parsing!
+  app.get('/api/mt5-bridge/pending', (req: Request, res: Response) => {
+    if (!verifyBridgeToken(req)) {
+      res.status(401).send('ERR|UNAUTHORIZED');
+      return;
+    }
+    const now = Date.now();
+    const expiredChanged = pruneAndExpireSignals(now);
+    const reqSymbol = sanitizeSymbol(req.query.symbol);
+    const accountTag = sanitizeShortText(req.query.account || '', 64);
+
+    state.lastMt5PollMs = now;
+    if (accountTag) state.lastMt5Account = accountTag;
+    if (reqSymbol) state.lastMt5Symbol = reqSymbol;
+
+    const matchSymbol = (sigSym: string): boolean => {
+      if (!reqSymbol) return true;
+      return reqSymbol === sigSym || reqSymbol.startsWith(sigSym) || sigSym.startsWith(reqSymbol);
+    };
+
+    const pending = state.paused
+      ? []
+      : state.signals.filter(
+          (s) =>
+            (s.status === 'PENDING' || s.status === 'DISPATCHED') &&
+            now <= s.expiresAtMs &&
+            matchSymbol(s.symbol)
+        );
+
+    let dispatchedNow = false;
+    for (const s of pending) {
+      if (s.status === 'PENDING') {
+        s.status = 'DISPATCHED';
+        dispatchedNow = true;
+      }
+    }
+
+    if (expiredChanged || dispatchedNow || reqSymbol || accountTag) {
+      saveState();
+    }
+
+    const fmt = String(req.query.format || 'json').toLowerCase();
+    if (fmt === 'tsv') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      if (state.paused) {
+        res.send('PAUSED\n');
+        return;
+      }
+      if (pending.length === 0) {
+        res.send('EMPTY\n');
+        return;
+      }
+      const lines = pending.map((s) =>
+        [
+          'SIG',
+          s.id,
+          s.symbol,
+          s.engine,
+          s.direction,
+          s.orderKind,
+          s.entry.toFixed(5),
+          s.stopLoss.toFixed(5),
+          s.activeTarget.toFixed(5),
+          s.lotSize.toFixed(2),
+          s.autoBreakeven ? '1' : '0',
+          s.targetLabel === 'TP1' ? '1' : '0',
+          String(s.expiresAtMs),
+          s.label,
+        ].join('|')
+      );
+      res.send(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    res.json({
+      success: true,
+      paused: state.paused,
+      serverTimeMs: now,
+      signals: pending,
+    });
+  });
+
+  // MT5 Executor acknowledges execution/skip/error for a signal
+  app.post('/api/mt5-bridge/ack', (req: Request, res: Response) => {
+    if (!verifyBridgeToken(req)) {
+      res.status(401).json({ success: false, error: 'Token bridge tidak valid.' });
+      return;
+    }
+    const id = String(req.body?.id ?? '').trim();
+    const status = String(req.body?.status ?? '').toUpperCase();
+    if (!SIGNAL_ID_REGEX.test(id) || !ALLOWED_ACK_STATUS.has(status)) {
+      res.status(400).json({ success: false, error: 'Payload ack tidak valid.' });
+      return;
+    }
+    const target = state.signals.find((s) => s.id === id);
+    if (!target) {
+      res.status(404).json({ success: false, error: 'Sinyal tidak ditemukan.' });
+      return;
+    }
+    target.status = status as Mt5BridgeStatus;
+    const rawTicket = Number(req.body?.ticket);
+    target.mt5Ticket =
+      Number.isFinite(rawTicket) && rawTicket > 0 ? Math.floor(rawTicket) : target.mt5Ticket;
+    const rawFill = Number(req.body?.fillPrice);
+    target.mt5FillPrice = isFinitePositive(rawFill) ? rawFill : target.mt5FillPrice;
+    target.ackMessage = sanitizeShortText(req.body?.message || status, 120);
+    target.ackedAtMs = Date.now();
+    state.lastMt5PollMs = Date.now();
+    saveState();
+    res.json({ success: true, id: target.id, status: target.status });
+  });
+}
