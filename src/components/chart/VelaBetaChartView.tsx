@@ -55,6 +55,7 @@ import {
   type Mt5BridgeStatusPayload,
 } from '../../utils/mt5BridgeClient';
 import { Mt5BridgePanel } from './Mt5BridgePanel';
+import { BinanceFuturesPanel } from './BinanceFuturesPanel';
 import {
   loadStoredTradingConfluenceMode,
   MT5_PRICE_OFFSET_CHANGE_EVENT,
@@ -653,6 +654,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   const [mt5BridgeConfig, setMt5BridgeConfig] = useState<Mt5BridgeConfigInfo | null>(null);
   const [mt5BridgeConfigLoading, setMt5BridgeConfigLoading] = useState<boolean>(true);
   const [mt5BridgePanelOpen, setMt5BridgePanelOpen] = useState<boolean>(false);
+  const [binancePanelOpen, setBinancePanelOpen] = useState<boolean>(false);
   const [mt5BridgeAutoSend, setMt5BridgeAutoSend] = useState<boolean>(() =>
     loadMt5BridgeAutoSend()
   );
@@ -3005,6 +3007,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 setSmcSnrSettingsOpen(false);
                 setSnrSndSettingsOpen(false);
                 setCryptoVwapFibSettingsOpen(false);
+                setBinancePanelOpen(false);
                 setMt5BridgePanelOpen((prev) => !prev);
               }}
               aria-expanded={mt5BridgePanelOpen}
@@ -3061,6 +3064,34 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                           : 'Idle'}
                 </span>
               )}
+            </button>
+
+            {/* Standalone Binance USD-M Futures (BTCUSDT Demo/Dry-Run) Trigger */}
+            <button
+              type="button"
+              data-testid="vela-binance-futures-button"
+              onClick={() => {
+                setWorkspaceOptionsOpen(false);
+                setSessionSettingsOpen(false);
+                setSmcSnrSettingsOpen(false);
+                setSnrSndSettingsOpen(false);
+                setCryptoVwapFibSettingsOpen(false);
+                setMt5BridgePanelOpen(false);
+                setBinancePanelOpen((prev) => !prev);
+              }}
+              aria-expanded={binancePanelOpen}
+              title={tr(
+                'Binance USDⓈ-M Futures Demo Executor (BTCUSDT)',
+                'Binance USDⓈ-M Futures Demo Executor (BTCUSDT)'
+              )}
+              className={`inline-flex items-center gap-1 h-6 px-1.5 sm:px-2 rounded-lg border text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
+                binancePanelOpen
+                  ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+                  : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+              }`}
+            >
+              <span className="inline-block w-1.5 h-1.5 rounded-[2px] shrink-0 bg-[#F59E0B]" />
+              <span>Binance</span>
             </button>
 
             {/* Bar Replay Toggle (idle) or Pick Candle (during active Replay tools drawer) */}
@@ -3326,6 +3357,34 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
             isPickingCutPoint ? 'cursor-crosshair' : ''
           }`}
         />
+
+        {/* Standalone Binance USD-M Futures Popover (BTCUSDT only) */}
+        {binancePanelOpen && (
+          <div
+            data-testid="vela-binance-futures-popover"
+            role="dialog"
+            aria-label={tr('Binance Futures Demo (BTCUSDT)', 'Binance Futures Demo (BTCUSDT)')}
+            className="absolute top-2 right-2 z-30 w-[calc(100%-1rem)] max-w-[390px] rounded-xl bg-[#0C0F14] border border-[#20252D] shadow-[0_16px_40px_-8px_rgba(0,0,0,0.75)] text-[#F2F4F7] text-xs select-none animate-in fade-in duration-150"
+          >
+            <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#20252D]">
+              <h4 className="text-[12.5px] font-semibold tracking-tight">
+                {tr('Binance Futures · BTCUSDT', 'Binance Futures · BTCUSDT')}
+              </h4>
+              <button
+                type="button"
+                onClick={() => setBinancePanelOpen(false)}
+                aria-label={tr('Tutup panel Binance', 'Close Binance panel')}
+                className="inline-flex items-center justify-center h-6 w-6 rounded-lg text-[#929BA9] hover:text-[#F2F4F7] hover:bg-[#161A22] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <BinanceFuturesPanel
+              isEn={tr('id', 'en') === 'en'}
+              onClose={() => setBinancePanelOpen(false)}
+            />
+          </div>
+        )}
 
         {/* Dedicated MT5 Signal Bridge Popover */}
         {mt5BridgePanelOpen && (
