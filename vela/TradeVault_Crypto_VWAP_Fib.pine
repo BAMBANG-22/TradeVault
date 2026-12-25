@@ -1,0 +1,573 @@
+//@version=5
+// TradeVault Crypto VWAP-Fib (Binance USD-M Futures) — Standalone Pine Script v5 Indicator
+// Designed specifically for LuxAlgo Vela & TradingView chart visuals (BUY/SELL boxes, SL/TP, HUD WR & Futures Wallet).
+// Mirrors src/utils/velaCryptoVwapFibIndicator.ts (100% isolated from Gold/Forex SMC & SNR).
+//
+// Zero-lookahead guarantees:
+// - Strictly uses CLOSED 4H EMA20/EMA50 (`[1]` with `barmerge.lookahead_off`)
+// - Scans swing impulse strictly on past bars `1..i_swingLen` (never includes current bar)
+// - Evaluates triggers only on confirmed closed bars (`barstate.isconfirmed`)
+// - Conservative SL-first intra-bar checks + isolated margin liquidation check via max adverse excursion
+indicator("TradeVault Crypto VWAP-Fib", shorttitle="TV Crypto VF", overlay=true, max_boxes_count=400, max_lines_count=400, max_labels_count=200)
+
+// ── Inputs ───────────────────────────────────────────────────────────────────
+grpExec = "Execution & Time-Stop"
+i_execMode   = input.string("LIMIT_MAKER", "Order Mode", options=["LIMIT_MAKER", "MARKET_TAKER"], group=grpExec)
+i_target     = input.string("TP2 (2.0R)", "Default Target", options=["TP1 (1.5R)", "TP2 (2.0R)", "TP3 (2.5R)"], group=grpExec)
+i_limitExp   = input.int(6, "Limit Expiry (bars)", minval=2, maxval=12, group=grpExec)
+i_maxHoldHrs = input.int(36, "Max Hold Time-Stop (hours, 0=Off)", minval=0, maxval=48, step=6, group=grpExec)
+i_feeRtPct   = input.float(-1.0, "Round-Trip Fee % (-1 = Auto: 0.04 LMT / 0.10 MKT)", minval=-1.0, maxval=0.40, step=0.01, group=grpExec)
+i_autoBe     = input.bool(false, "Auto-BE at +1.0R", group=grpExec)
+
+grpFut = "Binance Futures Wallet & Sizing"
+i_sizingMode   = input.string("MARGIN_LEVERAGE", "Sizing Mode", options=["MARGIN_LEVERAGE", "RISK_PERCENT"], group=grpFut)
+i_walletMode   = input.string("COMPOUND", "Wallet Mode", options=["COMPOUND", "FIXED"], group=grpFut)
+i_initCapital  = input.float(100.0, "Initial Capital (USDT)", minval=10.0, step=50.0, group=grpFut)
+i_marginOpenPc = input.float(10.0, "Margin Open % (Margin×Lev)", minval=1.0, maxval=100.0, step=1.0, group=grpFut)
+i_riskPct      = input.float(1.0, "Risk % per SL (Risk% mode)", minval=0.25, maxval=10.0, step=0.25, group=grpFut)
+i_levX         = input.int(10, "Isolated Leverage (x)", minval=1, maxval=50, group=grpFut)
+
+grpStrat = "VWAP-Fib & Structural SL"
+i_fibMin     = input.float(0.50, "Fib Retrace Min", minval=0.35, maxval=0.65, step=0.05, group=grpStrat)
+i_fibMax     = input.float(0.786, "Fib Retrace Max", minval=0.60, maxval=0.82, step=0.02, group=grpStrat)
+i_swingLen   = input.int(24, "Swing Impulse Lookback", minval=16, maxval=36, group=grpStrat)
+i_minImpAtr  = input.float(3.0, "Min Impulse Leg (× ATR)", minval=1.5, maxval=6.0, step=0.5, group=grpStrat)
+i_minSlPct   = input.float(0.6, "Min Structural SL (%)", minval=0.3, maxval=1.5, step=0.1, group=grpStrat)
+i_maxSlPct   = input.float(4.5, "Max Structural SL (%)", minval=1.5, maxval=8.0, step=0.5, group=grpStrat)
+i_reqVol     = input.bool(true, "Require Volume >= 0.8× EMA20", group=grpStrat)
+i_req4H      = input.bool(true, "Require Closed 4H EMA20/50 Trend", group=grpStrat)
+i_cooldownSl = input.int(4, "Post-SL Cooldown (bars)", minval=0, maxval=16, group=grpStrat)
+
+grpVis = "Visuals (App Market Chart Style)"
+i_showVwap    = input.bool(true, "Show Daily UTC VWAP", group=grpVis)
+i_showFibBox  = input.bool(true, "Show Active Fib Golden Pocket", group=grpVis)
+i_showBoxes   = input.bool(true, "Show BUY/SELL RR Position Boxes", group=grpVis)
+i_showLabels  = input.bool(true, "Show BUY/SELL Entry Labels", group=grpVis)
+i_showNetUsd  = input.bool(true, "Show Net USDT on Box Badges", group=grpVis)
+i_showHud     = input.bool(true, "Show WR / Futures Wallet HUD", group=grpVis)
+i_hudPos      = input.string("bottom_right", "HUD Corner", options=["bottom_right", "top_right", "bottom_left", "top_left"], group=grpVis)
+i_maxHistVis  = input.int(25, "Max Closed Boxes Shown", minval=3, maxval=80, group=grpVis)
+i_vwapColor   = input.color(color.rgb(245, 158, 11), "VWAP Color (#F59E0B)", group=grpVis)
+i_fibColor    = input.color(color.rgb(56, 189, 248), "Fib GP Color (#38BDF8)", group=grpVis)
+i_tpColor     = input.color(color.rgb(14, 165, 233), "TP Color (#0EA5E9)", group=grpVis)
+i_slColor     = input.color(color.rgb(107, 114, 128), "SL Color (#6B7280)", group=grpVis)
+
+// ── Derived Parameters ───────────────────────────────────────────────────────
+isLimitMode = i_execMode == "LIMIT_MAKER"
+feeRtPct    = i_feeRtPct >= 0.0 ? i_feeRtPct : (isLimitMode ? 0.04 : 0.10)
+rrMult      = i_target == "TP1 (1.5R)" ? 1.5 : i_target == "TP3 (2.5R)" ? 2.5 : 2.0
+targetTag   = i_target == "TP1 (1.5R)" ? "TP1" : i_target == "TP3 (2.5R)" ? "TP3" : "TP2"
+liqDistPct  = math.max(0.1, (1.0 / i_levX - 0.005) * 100.0)
+tfMult      = math.max(1, timeframe.multiplier)
+tfLabel     = timeframe.isminutes ? "M" + str.tostring(tfMult) : timeframe.isdaily ? "D" + str.tostring(tfMult) : timeframe.period
+maxHoldMs   = i_maxHoldHrs > 0 ? i_maxHoldHrs * 3600000 : 0
+
+// ── Causal Core Series (Zero Lookahead) ──────────────────────────────────────
+// 1. Daily UTC VWAP
+var float pvSum = 0.0
+var float vSum  = 0.0
+utcDay   = math.floor(time / 86400000)
+isNewDay = ta.change(utcDay) != 0
+if isNewDay
+    pvSum := 0.0
+    vSum  := 0.0
+tpSrc   = hlc3
+volSafe = math.max(0.0, nz(volume))
+pvSum  += tpSrc * volSafe
+vSum   += volSafe
+dailyVwap = vSum > 0.0 ? pvSum / vSum : tpSrc
+
+// 2. ATR(14) & Volume EMA(20)
+atr14  = ta.atr(14)
+volEma = ta.ema(volSafe, 20)
+
+// 3. Strictly CLOSED 4H EMA20 & EMA50
+f_h4_emas() =>
+    [ta.ema(close, 20)[1], ta.ema(close, 50)[1]]
+
+[h4Ema20, h4Ema50] = request.security(syminfo.tickerid, "240", f_h4_emas(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+htfBias = na(h4Ema20) or na(h4Ema50) ? 0 : h4Ema20 > h4Ema50 ? 1 : h4Ema20 < h4Ema50 ? -1 : 0
+
+// ── Helper Functions ─────────────────────────────────────────────────────────
+f_sign(float v) =>
+    v >= 0.0 ? "+" : ""
+
+f_fmtUsd(float v) =>
+    f_sign(v) + "$" + str.tostring(math.abs(v), "#,##0.00")
+
+// Global FIFO arrays for closed trade drawings (safer across both TradingView & Vela Pine parsers)
+var box[]   cTpBoxes   = array.new_box()
+var box[]   cSlBoxes   = array.new_box()
+var box[]   cFillBoxes = array.new_box()
+var line[]  cEntLines  = array.new_line()
+var label[] cTagLabels = array.new_label()
+
+f_pushClosed(box tpB, box slB, box fillB, line entL, label tagL) =>
+    array.push(cTpBoxes, tpB)
+    array.push(cSlBoxes, slB)
+    array.push(cFillBoxes, fillB)
+    array.push(cEntLines, entL)
+    array.push(cTagLabels, tagL)
+    while array.size(cTpBoxes) > i_maxHistVis
+        oldTp   = array.shift(cTpBoxes)
+        oldSl   = array.shift(cSlBoxes)
+        oldFill = array.shift(cFillBoxes)
+        oldEnt  = array.shift(cEntLines)
+        oldLbl  = array.shift(cTagLabels)
+        if not na(oldTp)
+            box.delete(oldTp)
+        if not na(oldSl)
+            box.delete(oldSl)
+        if not na(oldFill)
+            box.delete(oldFill)
+        if not na(oldEnt)
+            line.delete(oldEnt)
+        if not na(oldLbl)
+            label.delete(oldLbl)
+
+// ── Active Trade & Wallet State ──────────────────────────────────────────────
+var bool   inTrade       = false
+var bool   trFilled      = false
+var int    trDir         = 0       // 1 = BUY, -1 = SELL
+var float  trEntry       = na
+var float  trInitSl      = na
+var float  trSl          = na
+var float  trTp          = na
+var float  trRisk        = na
+var float  trSlPct       = na
+var float  trNotional    = 0.0
+var float  trMargin      = 0.0
+var float  trMaxAdvPct   = 0.0
+var float  trReachPx     = na
+var bool   trBeArmed     = false
+var int    trOpenBar     = na
+var int    trFillBar     = na
+var int    trFillTime    = na
+var int    lastSlBar     = -9999
+
+// Active drawing handles
+var box    curTpBox   = na
+var box    curSlBox   = na
+var box    curFillBox = na
+var line   curEntLine = na
+var line   curTgtLine = na
+var label  curTagLbl  = na
+
+// Futures Wallet & Stats
+var float  stEquity     = i_initCapital
+var float  stPeakEq     = i_initCapital
+var float  stMaxDdUsd   = 0.0
+var float  stMaxDdPct   = 0.0
+var float  stTotalFee   = 0.0
+var float  stNetR       = 0.0
+var float  stSumHoldHrs = 0.0
+var int    stWins       = 0
+var int    stLosses     = 0
+var int    stBe         = 0
+var int    stTimeExits  = 0
+var int    stLiqs       = 0
+var int    stSkipped    = 0
+var bool   stBlown      = false
+
+// Alert pulse flags
+bool sigBuy     = false
+bool sigSell    = false
+bool evWin      = false
+bool evLoss     = false
+bool evTimeStop = false
+
+// ── 1. Update Active / Pending Trade (Confirmed Bars Only) ───────────────────
+if barstate.isconfirmed and inTrade
+    isBuy = trDir == 1
+
+    // Step A: Pending LIMIT_MAKER fill or expiry check (never fills on signal bar)
+    if not trFilled
+        if bar_index > trOpenBar
+            touchedLimit = isBuy ? low <= trEntry : high >= trEntry
+            if touchedLimit
+                trFilled    := true
+                trFillBar   := bar_index
+                trFillTime  := time
+                trReachPx   := trEntry
+                trMaxAdvPct := 0.0
+                if not na(curEntLine)
+                    line.set_style(curEntLine, line.style_solid)
+                    line.set_color(curEntLine, color.new(color.white, 20))
+            else if bar_index - trOpenBar >= i_limitExp
+                // Unfilled expired limit: cleanly remove temporary drawings
+                if not na(curTpBox)
+                    box.delete(curTpBox)
+                if not na(curSlBox)
+                    box.delete(curSlBox)
+                if not na(curFillBox)
+                    box.delete(curFillBox)
+                if not na(curEntLine)
+                    line.delete(curEntLine)
+                if not na(curTgtLine)
+                    line.delete(curTgtLine)
+                if not na(curTagLbl)
+                    label.delete(curTagLbl)
+                curTpBox   := na
+                curSlBox   := na
+                curFillBox := na
+                curEntLine := na
+                curTgtLine := na
+                curTagLbl  := na
+                inTrade    := false
+
+    // Step B: Filled position monitoring (conservative SL-first + max adverse liq check)
+    if inTrade and trFilled
+        // Track deepest adverse excursion & favorable reach
+        advPx = isBuy ? low : high
+        favPx = isBuy ? high : low
+        advPctBar = isBuy ? math.max(0.0, ((trEntry - advPx) / trEntry) * 100.0) : math.max(0.0, ((advPx - trEntry) / trEntry) * 100.0)
+        if advPctBar > trMaxAdvPct
+            trMaxAdvPct := advPctBar
+        if na(trReachPx)
+            trReachPx := favPx
+        else
+            trReachPx := isBuy ? math.max(trReachPx, favPx) : math.min(trReachPx, favPx)
+
+        // Check exit conditions (only evaluate exits starting on bar after fill bar for strict realism)
+        canCheckExit = bar_index > trFillBar
+        bool closedNow   = false
+        int  closeKind   = 0 // 1=WIN, -1=LOSS, 0=BE, 2=TIME_EXIT, -2=LIQ
+        float exitPrice  = close
+        float grossR     = 0.0
+
+        if canCheckExit
+            hitSl   = isBuy ? low <= trSl : high >= trSl
+            hitTp   = isBuy ? high >= trTp : low <= trTp
+            holdMs  = time - trFillTime
+            hitTime = maxHoldMs > 0 and holdMs >= maxHoldMs
+            hitLiq  = trMaxAdvPct >= liqDistPct
+
+            if hitLiq
+                closedNow := true
+                closeKind := -2
+                exitPrice := isBuy ? trEntry * (1.0 - liqDistPct / 100.0) : trEntry * (1.0 + liqDistPct / 100.0)
+                grossR    := -(liqDistPct / trSlPct)
+            else if hitSl
+                closedNow := true
+                if trBeArmed
+                    closeKind := 0
+                    exitPrice := trEntry
+                    grossR    := 0.0
+                else
+                    closeKind := -1
+                    exitPrice := trSl
+                    grossR    := -1.0
+            else if hitTp
+                closedNow := true
+                closeKind := 1
+                exitPrice := trTp
+                grossR    := rrMult
+            else if hitTime
+                closedNow := true
+                closeKind := 2
+                exitPrice := close
+                grossR    := isBuy ? (close - trEntry) / trRisk : (trEntry - close) / trRisk
+            else if i_autoBe and not trBeArmed
+                hitBeTrig = isBuy ? high >= trEntry + trRisk : low <= trEntry - trRisk
+                if hitBeTrig
+                    trBeArmed := true
+                    trSl      := trEntry
+
+        // Update live drawings while open
+        rightBar = math.max(bar_index + 3, trOpenBar + 8)
+        if not closedNow
+            if not na(curTpBox)
+                box.set_right(curTpBox, rightBar)
+                liveR = trRisk > 0 ? (isBuy ? (close - trEntry) / trRisk : (trEntry - close) / trRisk) : 0.0
+                liveTxt = (trBeArmed ? "BE ARMED" : "RUNNING") + " · " + f_sign(liveR) + str.tostring(liveR, "0.00") + "R"
+                box.set_text(curTpBox, liveTxt)
+            if not na(curSlBox)
+                box.set_right(curSlBox, rightBar)
+            if not na(curEntLine)
+                line.set_x2(curEntLine, rightBar)
+            if not na(curTgtLine)
+                line.set_x2(curTgtLine, rightBar)
+            if i_showBoxes and not na(trReachPx)
+                inProfDir = isBuy ? close >= trEntry : close <= trEntry
+                fTop = math.max(trEntry, close)
+                fBot = math.min(trEntry, close)
+                fBg  = inProfDir ? color.new(i_tpColor, 58) : color.new(i_slColor, 62)
+                fBrd = inProfDir ? color.new(i_tpColor, 20) : color.new(i_slColor, 26)
+                if fTop > fBot
+                    if na(curFillBox)
+                        curFillBox := box.new(trFillBar, fTop, math.max(trFillBar + 1, bar_index), fBot, border_color=fBrd, bgcolor=fBg, border_width=1)
+                    else
+                        box.set_lefttop(curFillBox, trFillBar, fTop)
+                        box.set_rightbottom(curFillBox, math.max(trFillBar + 1, bar_index), fBot)
+                        box.set_bgcolor(curFillBox, fBg)
+                        box.set_border_color(curFillBox, fBrd)
+        else
+            // Trade closed — compute fee, net R, realistic isolated futures PnL
+            holdHrs = math.max(0.0, (time - trFillTime) / 3600000.0)
+            feeR    = trSlPct > 0.0 ? feeRtPct / trSlPct : 0.0
+            netR    = grossR - feeR
+            stNetR += netR
+            stSumHoldHrs += holdHrs
+
+            feeUsdt   = trNotional * (feeRtPct / 100.0)
+            grossUsdt = trNotional * ((grossR * trSlPct) / 100.0)
+            netUsdt = closeKind == -2 ? -trMargin : (grossUsdt - feeUsdt)
+
+            stEquity   := math.max(0.0, stEquity + netUsdt)
+            stTotalFee += feeUsdt
+            if stEquity > stPeakEq
+                stPeakEq := stEquity
+            ddUsd = stPeakEq - stEquity
+            ddPct = stPeakEq > 0.0 ? (ddUsd / stPeakEq) * 100.0 : 0.0
+            if ddUsd > stMaxDdUsd
+                stMaxDdUsd := ddUsd
+            if ddPct > stMaxDdPct
+                stMaxDdPct := ddPct
+            if i_walletMode == "COMPOUND" and stEquity < 5.0
+                stBlown := true
+
+            if closeKind == -2
+                stLiqs   += 1
+                stLosses += 1
+                lastSlBar := bar_index
+                evLoss    := true
+            else if closeKind == -1
+                stLosses += 1
+                lastSlBar := bar_index
+                evLoss    := true
+            else if closeKind == 1
+                stWins += 1
+                evWin  := true
+            else if closeKind == 0
+                stBe += 1
+            else if closeKind == 2
+                stTimeExits += 1
+                evTimeStop  := true
+                if netR > 0.0
+                    stWins += 1
+                else if netR < 0.0
+                    stLosses += 1
+                else
+                    stBe += 1
+
+            usdTag = i_showNetUsd ? " · " + f_fmtUsd(netUsdt) : ""
+            string badge = ""
+            if closeKind == -2
+                badge := "LIQ!" + usdTag
+            else if closeKind == -1
+                badge := "SL (" + str.tostring(netR, "0.00") + "R" + usdTag + ")"
+            else if closeKind == 1
+                badge := targetTag + " (" + f_sign(netR) + str.tostring(netR, "0.00") + "R" + usdTag + ")"
+            else if closeKind == 2
+                badge := "TO " + str.tostring(holdHrs, "0") + "h (" + f_sign(netR) + str.tostring(netR, "0.00") + "R" + usdTag + ")"
+            else
+                badge := "BE (" + f_sign(netR) + str.tostring(netR, "0.00") + "R" + usdTag + ")"
+
+            finalRight = math.max(trOpenBar + 3, bar_index)
+            if not na(curTpBox)
+                box.set_right(curTpBox, finalRight)
+                if closeKind == -1 or closeKind == -2
+                    box.set_text(curTpBox, "")
+                else
+                    box.set_text(curTpBox, badge)
+                    box.set_text_color(curTpBox, color.new(color.white, 5))
+            if not na(curSlBox)
+                box.set_right(curSlBox, finalRight)
+                if closeKind == -1 or closeKind == -2
+                    box.set_text(curSlBox, badge)
+                    box.set_text_color(curSlBox, closeKind == -2 ? color.rgb(254, 202, 202) : color.new(color.white, 8))
+            if not na(curEntLine)
+                line.set_x2(curEntLine, finalRight)
+            if not na(curTgtLine)
+                line.delete(curTgtLine)
+
+            // Final progress fill box matching app's visual language
+            if i_showBoxes
+                fProf = closeKind == 1 or closeKind == 0 or (closeKind == 2 and netR >= 0.0)
+                fTop  = math.max(trEntry, exitPrice)
+                fBot  = math.min(trEntry, exitPrice)
+                fBg   = closeKind == -2 ? color.new(color.rgb(225, 29, 72), 45) : (fProf ? color.new(i_tpColor, 50) : color.new(i_slColor, 54))
+                fBrd  = closeKind == -2 ? color.new(color.rgb(225, 29, 72), 10) : (fProf ? color.new(i_tpColor, 18) : color.new(i_slColor, 24))
+                if fTop > fBot
+                    if na(curFillBox)
+                        curFillBox := box.new(trFillBar, fTop, finalRight, fBot, border_color=fBrd, bgcolor=fBg, border_width=1)
+                    else
+                        box.set_lefttop(curFillBox, trFillBar, fTop)
+                        box.set_rightbottom(curFillBox, finalRight, fBot)
+                        box.set_bgcolor(curFillBox, fBg)
+                        box.set_border_color(curFillBox, fBrd)
+
+            f_pushClosed(curTpBox, curSlBox, curFillBox, curEntLine, curTagLbl)
+            curTpBox   := na
+            curSlBox   := na
+            curFillBox := na
+            curEntLine := na
+            curTgtLine := na
+            curTagLbl  := na
+            inTrade    := false
+            trFilled   := false
+    else if inTrade and not trFilled
+        // Extend pending limit box slightly while waiting for fill
+        pRight = math.max(bar_index + 4, trOpenBar + 8)
+        if not na(curTpBox)
+            box.set_right(curTpBox, pRight)
+        if not na(curSlBox)
+            box.set_right(curSlBox, pRight)
+        if not na(curEntLine)
+            line.set_x2(curEntLine, pRight)
+        if not na(curTgtLine)
+            line.set_x2(curTgtLine, pRight)
+
+// ── 2. Strict Causal Swing Impulse (bars 1..i_swingLen BEFORE trigger bar) ──
+float swHi  = -1e18
+float swLo  =  1e18
+int   hiOff = 1
+int   loOff = 1
+for k = 1 to i_swingLen
+    if high[k] > swHi
+        swHi  := high[k]
+        hiOff := k
+    if low[k] < swLo
+        swLo  := low[k]
+        loOff := k
+
+impLeg   = swHi - swLo
+volOk    = not i_reqVol or (volEma > 0.0 and volSafe >= volEma * 0.8)
+biasOk   = not i_req4H or htfBias != 0
+bullBias = (not i_req4H or htfBias == 1) and close > dailyVwap
+bearBias = (not i_req4H or htfBias == -1) and close < dailyVwap
+
+fibBuyMin  = swHi - impLeg * i_fibMin
+fibBuyMax  = swHi - impLeg * i_fibMax
+fibSellMin = swLo + impLeg * i_fibMin
+fibSellMax = swLo + impLeg * i_fibMax
+
+buySetup  = bullBias and loOff > hiOff and impLeg >= atr14 * i_minImpAtr and low[1] <= fibBuyMin and low >= fibBuyMax - atr14 * 0.3 and close > open and close > high[1]
+sellSetup = bearBias and hiOff > loOff and impLeg >= atr14 * i_minImpAtr and high[1] >= fibSellMin and high <= fibSellMax + atr14 * 0.3 and close < open and close < low[1]
+
+canEnter = barstate.isconfirmed and not inTrade and not stBlown and bar_index >= math.max(i_swingLen + 2, 60) and (bar_index - lastSlBar >= i_cooldownSl) and atr14 > 0.0 and volOk and biasOk
+
+if canEnter and (buySetup or sellSetup)
+    isBuy   = buySetup
+    entryPx = isLimitMode ? (open + close) * 0.5 : close
+    pbLow   = math.min(low[1], low)
+    pbHigh  = math.max(high[1], high)
+    rawDist = isBuy ? (entryPx - pbLow + atr14 * 0.35) : (pbHigh - entryPx + atr14 * 0.35)
+    minDist = math.max(entryPx * (i_minSlPct / 100.0), atr14 * 1.8)
+    maxDist = entryPx * (i_maxSlPct / 100.0)
+
+    if minDist <= maxDist and rawDist <= maxDist and entryPx > 0.0
+        riskDist = math.min(maxDist, math.max(minDist, rawDist))
+        slPx     = isBuy ? entryPx - riskDist : entryPx + riskDist
+        tpPx     = isBuy ? entryPx + riskDist * rrMult : entryPx - riskDist * rrMult
+        slPctVal = (riskDist / entryPx) * 100.0
+
+        // Position sizing (Binance USD-M Futures equivalent)
+        baseEq = i_walletMode == "COMPOUND" ? math.max(5.0, stEquity) : i_initCapital
+        notional = i_sizingMode == "MARGIN_LEVERAGE" ? (baseEq * (i_marginOpenPc / 100.0)) * i_levX : math.min((baseEq * (i_riskPct / 100.0)) / (slPctVal / 100.0), baseEq * i_levX)
+        marginUsdt = notional / i_levX
+
+        inTrade     := true
+        trFilled    := not isLimitMode
+        trDir       := isBuy ? 1 : -1
+        trEntry     := entryPx
+        trInitSl    := slPx
+        trSl        := slPx
+        trTp        := tpPx
+        trRisk      := riskDist
+        trSlPct     := slPctVal
+        trNotional  := notional
+        trMargin    := marginUsdt
+        trMaxAdvPct := 0.0
+        trReachPx   := isLimitMode ? na : close
+        trBeArmed   := false
+        trOpenBar   := bar_index
+        trFillBar   := isLimitMode ? na : bar_index
+        trFillTime  := isLimitMode ? na : time
+
+        sigBuy  := isBuy
+        sigSell := not isBuy
+
+        orderTag = isLimitMode ? "LMT" : "MKT"
+        dirTag   = isBuy ? "BUY" : "SELL"
+        rightBar = bar_index + 10
+
+        if i_showBoxes
+            tpTop = math.max(entryPx, tpPx)
+            tpBot = math.min(entryPx, tpPx)
+            slTop = math.max(entryPx, slPx)
+            slBot = math.min(entryPx, slPx)
+            initBadge  = isLimitMode ? (orderTag + " " + dirTag + " PENDING · SL " + str.tostring(slPctVal, "0.0") + "%") : (orderTag + " " + dirTag + " · SL " + str.tostring(slPctVal, "0.0") + "% · 1:" + str.tostring(rrMult, "0.0"))
+            curTpBox   := box.new(bar_index, tpTop, rightBar, tpBot, border_color=color.new(i_tpColor, 55), bgcolor=color.new(i_tpColor, 82), text=initBadge, text_size=size.tiny, text_color=color.new(color.white, 15), text_halign=text.align_right)
+            curSlBox   := box.new(bar_index, slTop, rightBar, slBot, border_color=color.new(i_slColor, 55), bgcolor=color.new(i_slColor, 84), text_size=size.tiny, text_color=color.new(color.white, 18), text_halign=text.align_right)
+            curEntLine := line.new(bar_index, entryPx, rightBar, entryPx, color=isLimitMode ? color.new(color.silver, 45) : color.new(color.white, 20), width=1, style=isLimitMode ? line.style_dashed : line.style_solid)
+            curTgtLine := line.new(bar_index, tpPx, rightBar, tpPx, color=color.new(i_tpColor, 30), width=1, style=line.style_dotted)
+        if i_showLabels
+            lblTxt = (isBuy ? "▲ " : "▼ ") + dirTag + " · " + orderTag
+            lblCol = isBuy ? color.rgb(14, 165, 233) : color.rgb(225, 29, 72)
+            curTagLbl := label.new(bar_index, isBuy ? low : high, lblTxt, style=isBuy ? label.style_label_up : label.style_label_down, color=lblCol, textcolor=color.white, size=size.tiny)
+else if barstate.isconfirmed and not inTrade and stBlown and (buySetup or sellSetup)
+    stSkipped += 1
+
+// ── 3. Daily UTC VWAP & Active Fib Golden Pocket Box ─────────────────────────
+plot(i_showVwap ? dailyVwap : na, "Daily UTC VWAP", color=color.new(i_vwapColor, 10), linewidth=2, style=plot.style_linebr)
+
+var box gpBox = na
+if barstate.islast and i_showFibBox and impLeg >= atr14 * i_minImpAtr
+    if not na(gpBox)
+        box.delete(gpBox)
+    if bullBias and loOff > hiOff
+        gpBox := box.new(bar_index - loOff, fibBuyMin, bar_index + 10, fibBuyMax, border_color=color.new(i_fibColor, 45), border_style=line.style_dashed, bgcolor=color.new(i_fibColor, 89), text="FIB GP BUY (" + str.tostring(i_fibMin, "0.00") + "-" + str.tostring(i_fibMax, "0.00") + ")", text_color=color.new(i_fibColor, 12), text_size=size.tiny, text_halign=text.align_right)
+    else if bearBias and hiOff > loOff
+        gpBox := box.new(bar_index - hiOff, fibSellMax, bar_index + 10, fibSellMin, border_color=color.new(i_fibColor, 45), border_style=line.style_dashed, bgcolor=color.new(i_fibColor, 89), text="FIB GP SELL (" + str.tostring(i_fibMin, "0.00") + "-" + str.tostring(i_fibMax, "0.00") + ")", text_color=color.new(i_fibColor, 12), text_size=size.tiny, text_halign=text.align_right)
+
+// ── 4. Live Binance USD-M Futures HUD Table (App Style) ──────────────────────
+hudPosition = i_hudPos == "top_right" ? position.top_right : i_hudPos == "bottom_left" ? position.bottom_left : i_hudPos == "top_left" ? position.top_left : position.bottom_right
+var table hud = table.new(hudPosition, 2, 8, bgcolor=color.new(color.rgb(12, 15, 20), 8), border_color=color.rgb(38, 44, 54), border_width=1)
+
+if barstate.islast and i_showHud
+    decisive  = stWins + stLosses
+    totalDone = decisive + stBe
+    wrTxt     = decisive > 0 ? str.tostring((stWins / decisive) * 100.0, "0.0") + "%" : "—"
+    netUsd    = stEquity - i_initCapital
+    roiPct    = i_initCapital > 0.0 ? (netUsd / i_initCapital) * 100.0 : 0.0
+    pnlCol    = netUsd > 0.0 ? color.rgb(16, 185, 129) : netUsd < 0.0 ? color.rgb(244, 63, 94) : color.silver
+    biasTxt   = htfBias == 1 ? "4H BULL" : htfBias == -1 ? "4H BEAR" : "4H FLAT"
+    biasCol   = htfBias == 1 ? color.rgb(56, 189, 248) : htfBias == -1 ? color.rgb(244, 63, 94) : color.silver
+    avgHold   = totalDone > 0 ? stSumHoldHrs / totalDone : 0.0
+    sizeTxt   = i_sizingMode == "MARGIN_LEVERAGE" ? (str.tostring(i_marginOpenPc, "0") + "% · " + str.tostring(i_levX) + "x") : ("Risk " + str.tostring(i_riskPct, "0.0") + "% · " + str.tostring(i_levX) + "x")
+    walletTag = i_walletMode == "COMPOUND" ? "Comp" : "Fix"
+    liqRisky  = i_minSlPct >= liqDistPct * 0.75 or stLiqs > 0
+    statusTxt = stBlown ? ("BLOWN (<$5) · Skip " + str.tostring(stSkipped)) : inTrade ? (trFilled ? (trDir == 1 ? "RUNNING BUY" : "RUNNING SELL") : (trDir == 1 ? "LIMIT BUY" : "LIMIT SELL")) : "SCANNING"
+    statusCol = stBlown ? color.rgb(244, 63, 94) : inTrade ? (trDir == 1 ? color.rgb(56, 189, 248) : color.rgb(244, 63, 94)) : color.silver
+
+    table.cell(hud, 0, 0, "TV Crypto VF · " + targetTag, text_color=color.white, text_size=size.tiny, bgcolor=color.rgb(22, 26, 34), text_halign=text.align_left)
+    table.cell(hud, 1, 0, biasTxt + " | " + tfLabel + " | " + walletTag, text_color=biasCol, text_size=size.tiny, bgcolor=color.rgb(22, 26, 34), text_halign=text.align_right)
+
+    table.cell(hud, 0, 1, "Win Rate", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 1, wrTxt + " (" + str.tostring(stWins) + "W / " + str.tostring(stLosses) + "L / " + str.tostring(stBe) + "BE)", text_color=color.white, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 2, "Net Profit (" + sizeTxt + ")", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 2, f_fmtUsd(netUsd) + " (" + f_sign(roiPct) + str.tostring(roiPct, "0.0") + "%)", text_color=pnlCol, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 3, "Net R / Fee RT", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 3, f_sign(stNetR) + str.tostring(stNetR, "0.00") + "R · -$" + str.tostring(stTotalFee, "#,##0.00"), text_color=pnlCol, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 4, "Equity / Max DD", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 4, "$" + str.tostring(stEquity, "#,##0.00") + " / -$" + str.tostring(stMaxDdUsd, "#,##0.00") + " (-" + str.tostring(stMaxDdPct, "0.0") + "%)", text_color=color.white, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 5, "Hold / Time-Stop", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 5, "TO: " + str.tostring(stTimeExits) + " · Avg " + str.tostring(avgHold, "0.1") + "h · Max " + (i_maxHoldHrs > 0 ? str.tostring(i_maxHoldHrs) + "h" : "Off"), text_color=color.silver, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 6, "LIQ / Liq Dist", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 6, "LIQ: " + str.tostring(stLiqs) + " · ~" + str.tostring(liqDistPct, "0.1") + "%", text_color=liqRisky ? color.rgb(244, 63, 94) : color.silver, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 7, "Status (" + (isLimitMode ? "LMT" : "MKT") + ")", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 7, statusTxt, text_color=statusCol, text_size=size.tiny, text_halign=text.align_right)
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+alertcondition(sigBuy,     "TV Crypto VF BUY",       "TradeVault Crypto VWAP-Fib BUY setup on {{ticker}} {{interval}}")
+alertcondition(sigSell,    "TV Crypto VF SELL",      "TradeVault Crypto VWAP-Fib SELL setup on {{ticker}} {{interval}}")
+alertcondition(evWin,      "TV Crypto VF TP HIT",    "TradeVault Crypto VWAP-Fib TP hit on {{ticker}} {{interval}}")
+alertcondition(evLoss,     "TV Crypto VF SL/LIQ",    "TradeVault Crypto VWAP-Fib SL/LIQ hit on {{ticker}} {{interval}}")
+alertcondition(evTimeStop, "TV Crypto VF TIME-STOP", "TradeVault Crypto VWAP-Fib Time-Stop exit on {{ticker}} {{interval}}")
