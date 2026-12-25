@@ -582,10 +582,16 @@ export class Mt5BridgeBackgroundWorker {
       });
       if (cursorTo !== undefined) qs.set('endTime', String(cursorTo));
 
-      const urls = [
-        `https://data-api.binance.vision/api/v3/klines?${qs.toString()}`,
-        `https://api.binance.com/api/v3/klines?${qs.toString()}`,
-      ];
+      const urls = meta.is24x7
+        ? [
+            `https://fapi.binance.com/fapi/v1/klines?${qs.toString()}`,
+            `https://data-api.binance.vision/api/v3/klines?${qs.toString()}`,
+            `https://api.binance.com/api/v3/klines?${qs.toString()}`,
+          ]
+        : [
+            `https://data-api.binance.vision/api/v3/klines?${qs.toString()}`,
+            `https://api.binance.com/api/v3/klines?${qs.toString()}`,
+          ];
       let raw: any[] | null = null;
       for (const u of urls) {
         const res = await this.fetchJsonWithTimeout<any[]>(u, 9000);

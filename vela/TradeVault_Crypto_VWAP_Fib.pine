@@ -22,7 +22,7 @@ i_autoBe     = input.bool(false, "Auto-BE at +1.0R", group=grpExec)
 grpFut = "Binance Futures Wallet & Sizing"
 i_sizingMode   = input.string("MARGIN_LEVERAGE", "Sizing Mode", options=["MARGIN_LEVERAGE", "RISK_PERCENT"], group=grpFut)
 i_walletMode   = input.string("COMPOUND", "Wallet Mode", options=["COMPOUND", "FIXED"], group=grpFut)
-i_initCapital  = input.float(100.0, "Initial Capital (USDT)", minval=10.0, step=50.0, group=grpFut)
+i_initCapital  = input.float(1000.0, "Initial Capital (USDT)", minval=10.0, step=50.0, group=grpFut)
 i_marginOpenPc = input.float(10.0, "Margin Open % (Margin×Lev)", minval=1.0, maxval=100.0, step=1.0, group=grpFut)
 i_riskPct      = input.float(1.0, "Risk % per SL (Risk% mode)", minval=0.25, maxval=10.0, step=0.25, group=grpFut)
 i_levX         = input.int(10, "Isolated Leverage (x)", minval=1, maxval=50, group=grpFut)
@@ -60,7 +60,8 @@ targetTag   = i_target == "TP1 (1.5R)" ? "TP1" : i_target == "TP3 (2.5R)" ? "TP3
 liqDistPct  = math.max(0.1, (1.0 / i_levX - 0.005) * 100.0)
 tfMult      = math.max(1, timeframe.multiplier)
 tfLabel     = timeframe.isminutes ? "M" + str.tostring(tfMult) : timeframe.isdaily ? "D" + str.tostring(tfMult) : timeframe.period
-maxHoldMs   = i_maxHoldHrs > 0 ? i_maxHoldHrs * 3600000 : 0
+barMs       = timeframe.isseconds ? tfMult * 1000 : timeframe.isminutes ? tfMult * 60000 : timeframe.isdaily ? tfMult * 86400000 : timeframe.isweekly ? tfMult * 604800000 : 1800000
+maxHoldBars = i_maxHoldHrs > 0 ? math.max(1, math.round((i_maxHoldHrs * 3600000.0) / barMs)) : 999999
 
 // ── Causal Core Series (Zero Lookahead) ──────────────────────────────────────
 // 1. Daily UTC VWAP
@@ -81,12 +82,22 @@ dailyVwap = vSum > 0.0 ? pvSum / vSum : tpSrc
 atr14  = ta.atr(14)
 volEma = ta.ema(volSafe, 20)
 
-// 3. Strictly CLOSED 4H EMA20 & EMA50
+// 3. Strictly CLOSED 4H EMA20 & EMA50 (exact App parity: seed close[0], active from closed 4H bar index >= 35)
 f_h4_emas() =>
-    [ta.ema(close, 20)[1], ta.ema(close, 50)[1]]
+    var float e20  = na
+    var float e50  = na
+    var int   hCnt = 0
+    if na(e20)
+        e20 := close
+        e50 := close
+    else
+        e20 := close * (2.0 / 21.0) + e20 * (1.0 - 2.0 / 21.0)
+        e50 := close * (2.0 / 51.0) + e50 * (1.0 - 2.0 / 51.0)
+    hCnt += 1
+    [e20[1], e50[1], hCnt[1]]
 
-[h4Ema20, h4Ema50] = request.security(syminfo.tickerid, "240", f_h4_emas(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
-htfBias = na(h4Ema20) or na(h4Ema50) ? 0 : h4Ema20 > h4Ema50 ? 1 : h4Ema20 < h4Ema50 ? -1 : 0
+[h4Ema20, h4Ema50, h4Cnt] = request.security(syminfo.tickerid, "240", f_h4_emas(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+htfBias = na(h4Ema20) or na(h4Ema50) or nz(h4Cnt, 0) < 36 ? 0 : h4Ema20 > h4Ema50 ? 1 : h4Ema20 < h4Ema50 ? -1 : 0
 
 // ── Helper Functions ─────────────────────────────────────────────────────────
 f_sign(float v) =>
@@ -128,7 +139,11 @@ f_pushClosed(box tpB, box slB, box fillB, line entL, label tagL) =>
 // ── Active Trade & Wallet State ──────────────────────────────────────────────
 var bool   inTrade       = false
 var bool   trFilled      = false
+var bool   trMktPending  = false
 var int    trDir         = 0       // 1 = BUY, -1 = SELL
+var float  trPbLow       = na
+var float  trPbHigh      = na
+var float  trAtrSig      = na
 var float  trEntry       = na
 var float  trInitSl      = na
 var float  trSl          = na
@@ -180,40 +195,104 @@ bool evTimeStop = false
 if barstate.isconfirmed and inTrade
     isBuy = trDir == 1
 
-    // Step A: Pending LIMIT_MAKER fill or expiry check (never fills on signal bar)
+    // Step A: Pending fill (LIMIT_MAKER midpoint retest or MARKET_TAKER next-bar open) or expiry
     if not trFilled
         if bar_index > trOpenBar
-            touchedLimit = isBuy ? low <= trEntry : high >= trEntry
-            if touchedLimit
-                trFilled    := true
-                trFillBar   := bar_index
-                trFillTime  := time
-                trReachPx   := trEntry
-                trMaxAdvPct := 0.0
-                if not na(curEntLine)
-                    line.set_style(curEntLine, line.style_solid)
-                    line.set_color(curEntLine, color.new(color.white, 20))
-            else if bar_index - trOpenBar >= i_limitExp
-                // Unfilled expired limit: cleanly remove temporary drawings
-                if not na(curTpBox)
-                    box.delete(curTpBox)
-                if not na(curSlBox)
-                    box.delete(curSlBox)
-                if not na(curFillBox)
-                    box.delete(curFillBox)
-                if not na(curEntLine)
-                    line.delete(curEntLine)
-                if not na(curTgtLine)
-                    line.delete(curTgtLine)
-                if not na(curTagLbl)
-                    label.delete(curTagLbl)
-                curTpBox   := na
-                curSlBox   := na
-                curFillBox := na
-                curEntLine := na
-                curTgtLine := na
-                curTagLbl  := na
-                inTrade    := false
+            if trMktPending
+                // Fill MARKET_TAKER at exact next-bar open (matching App: winBars[i + 1].open)
+                mktEntry  = open
+                rawDistM  = isBuy ? (mktEntry - trPbLow + trAtrSig * 0.35) : (trPbHigh - mktEntry + trAtrSig * 0.35)
+                minDistM  = math.max(mktEntry * (i_minSlPct / 100.0), trAtrSig * 1.8)
+                maxDistM  = mktEntry * (i_maxSlPct / 100.0)
+                if minDistM <= maxDistM and rawDistM <= maxDistM and mktEntry > 0.0
+                    riskM     = math.min(maxDistM, math.max(minDistM, rawDistM))
+                    slM       = isBuy ? mktEntry - riskM : mktEntry + riskM
+                    tpM       = isBuy ? mktEntry + riskM * rrMult : mktEntry - riskM * rrMult
+                    slPctM    = math.round(((riskM / mktEntry) * 100.0) * 100.0) / 100.0
+                    baseEqM   = i_walletMode == "COMPOUND" ? math.max(5.0, stEquity) : i_initCapital
+                    notionalM = i_sizingMode == "MARGIN_LEVERAGE" ? (baseEqM * (i_marginOpenPc / 100.0)) * i_levX : math.min((baseEqM * (i_riskPct / 100.0)) / (slPctM / 100.0), baseEqM * i_levX)
+                    trEntry      := mktEntry
+                    trInitSl     := slM
+                    trSl         := slM
+                    trTp         := tpM
+                    trRisk       := riskM
+                    trSlPct      := slPctM
+                    trNotional   := notionalM
+                    trMargin     := notionalM / i_levX
+                    trFilled     := true
+                    trMktPending := false
+                    trFillBar    := bar_index
+                    trFillTime   := time
+                    trReachPx    := mktEntry
+                    trMaxAdvPct  := 0.0
+                    if not na(curEntLine)
+                        line.set_y1(curEntLine, mktEntry)
+                        line.set_y2(curEntLine, mktEntry)
+                        line.set_style(curEntLine, line.style_solid)
+                        line.set_color(curEntLine, color.new(color.white, 20))
+                    if not na(curTpBox)
+                        box.set_top(curTpBox, math.max(mktEntry, tpM))
+                        box.set_bottom(curTpBox, math.min(mktEntry, tpM))
+                    if not na(curSlBox)
+                        box.set_top(curSlBox, math.max(mktEntry, slM))
+                        box.set_bottom(curSlBox, math.min(mktEntry, slM))
+                    if not na(curTgtLine)
+                        line.set_y1(curTgtLine, tpM)
+                        line.set_y2(curTgtLine, tpM)
+                else
+                    // Skip invalid setup whose gap exceeded max SL%
+                    if not na(curTpBox)
+                        box.delete(curTpBox)
+                    if not na(curSlBox)
+                        box.delete(curSlBox)
+                    if not na(curFillBox)
+                        box.delete(curFillBox)
+                    if not na(curEntLine)
+                        line.delete(curEntLine)
+                    if not na(curTgtLine)
+                        line.delete(curTgtLine)
+                    if not na(curTagLbl)
+                        label.delete(curTagLbl)
+                    curTpBox     := na
+                    curSlBox     := na
+                    curFillBox   := na
+                    curEntLine   := na
+                    curTgtLine   := na
+                    curTagLbl    := na
+                    inTrade      := false
+                    trMktPending := false
+            else
+                touchedLimit = isBuy ? low <= trEntry : high >= trEntry
+                if touchedLimit
+                    trFilled    := true
+                    trFillBar   := bar_index
+                    trFillTime  := time
+                    trReachPx   := trEntry
+                    trMaxAdvPct := 0.0
+                    if not na(curEntLine)
+                        line.set_style(curEntLine, line.style_solid)
+                        line.set_color(curEntLine, color.new(color.white, 20))
+                else if bar_index - trOpenBar >= i_limitExp
+                    // Unfilled expired limit: cleanly remove temporary drawings
+                    if not na(curTpBox)
+                        box.delete(curTpBox)
+                    if not na(curSlBox)
+                        box.delete(curSlBox)
+                    if not na(curFillBox)
+                        box.delete(curFillBox)
+                    if not na(curEntLine)
+                        line.delete(curEntLine)
+                    if not na(curTgtLine)
+                        line.delete(curTgtLine)
+                    if not na(curTagLbl)
+                        label.delete(curTagLbl)
+                    curTpBox   := na
+                    curSlBox   := na
+                    curFillBox := na
+                    curEntLine := na
+                    curTgtLine := na
+                    curTagLbl  := na
+                    inTrade    := false
 
     // Step B: Filled position monitoring (conservative SL-first + max adverse liq check)
     if inTrade and trFilled
@@ -228,8 +307,8 @@ if barstate.isconfirmed and inTrade
         else
             trReachPx := isBuy ? math.max(trReachPx, favPx) : math.min(trReachPx, favPx)
 
-        // Check exit conditions (only evaluate exits starting on bar after fill bar for strict realism)
-        canCheckExit = bar_index > trFillBar
+        // Check exit conditions starting ON fill bar (exact App parity: for j = fillBar; j < n)
+        canCheckExit = bar_index >= trFillBar
         bool closedNow   = false
         int  closeKind   = 0 // 1=WIN, -1=LOSS, 0=BE, 2=TIME_EXIT, -2=LIQ
         float exitPrice  = close
@@ -238,8 +317,7 @@ if barstate.isconfirmed and inTrade
         if canCheckExit
             hitSl   = isBuy ? low <= trSl : high >= trSl
             hitTp   = isBuy ? high >= trTp : low <= trTp
-            holdMs  = time - trFillTime
-            hitTime = maxHoldMs > 0 and holdMs >= maxHoldMs
+            hitTime = i_maxHoldHrs > 0 and (bar_index - trFillBar >= maxHoldBars)
             hitLiq  = trMaxAdvPct >= liqDistPct
 
             if hitLiq
@@ -304,8 +382,8 @@ if barstate.isconfirmed and inTrade
         else
             // Trade closed — compute fee, net R, realistic isolated futures PnL
             holdHrs = math.max(0.0, (time - trFillTime) / 3600000.0)
-            feeR    = trSlPct > 0.0 ? feeRtPct / trSlPct : 0.0
-            netR    = grossR - feeR
+            feeR    = trSlPct > 0.0 ? math.round((feeRtPct / trSlPct) * 1000.0) / 1000.0 : 0.0
+            netR    = math.round((grossR - feeR) * 1000.0) / 1000.0
             stNetR += netR
             stSumHoldHrs += holdHrs
 
@@ -445,7 +523,7 @@ fibSellMax = swLo + impLeg * i_fibMax
 buySetup  = bullBias and loOff > hiOff and impLeg >= atr14 * i_minImpAtr and low[1] <= fibBuyMin and low >= fibBuyMax - atr14 * 0.3 and close > open and close > high[1]
 sellSetup = bearBias and hiOff > loOff and impLeg >= atr14 * i_minImpAtr and high[1] >= fibSellMin and high <= fibSellMax + atr14 * 0.3 and close < open and close < low[1]
 
-canEnter = barstate.isconfirmed and not inTrade and not stBlown and bar_index >= math.max(i_swingLen + 2, 60) and (bar_index - lastSlBar >= i_cooldownSl) and atr14 > 0.0 and volOk and biasOk
+canEnter = barstate.isconfirmed and not inTrade and not stBlown and bar_index >= math.max(i_swingLen + 2, 200) and (bar_index - lastSlBar >= i_cooldownSl) and atr14 > 0.0 and volOk and biasOk
 
 if canEnter and (buySetup or sellSetup)
     isBuy   = buySetup
@@ -460,30 +538,34 @@ if canEnter and (buySetup or sellSetup)
         riskDist = math.min(maxDist, math.max(minDist, rawDist))
         slPx     = isBuy ? entryPx - riskDist : entryPx + riskDist
         tpPx     = isBuy ? entryPx + riskDist * rrMult : entryPx - riskDist * rrMult
-        slPctVal = (riskDist / entryPx) * 100.0
+        slPctVal = math.round(((riskDist / entryPx) * 100.0) * 100.0) / 100.0
 
         // Position sizing (Binance USD-M Futures equivalent)
         baseEq = i_walletMode == "COMPOUND" ? math.max(5.0, stEquity) : i_initCapital
         notional = i_sizingMode == "MARGIN_LEVERAGE" ? (baseEq * (i_marginOpenPc / 100.0)) * i_levX : math.min((baseEq * (i_riskPct / 100.0)) / (slPctVal / 100.0), baseEq * i_levX)
         marginUsdt = notional / i_levX
 
-        inTrade     := true
-        trFilled    := not isLimitMode
-        trDir       := isBuy ? 1 : -1
-        trEntry     := entryPx
-        trInitSl    := slPx
-        trSl        := slPx
-        trTp        := tpPx
-        trRisk      := riskDist
-        trSlPct     := slPctVal
-        trNotional  := notional
-        trMargin    := marginUsdt
-        trMaxAdvPct := 0.0
-        trReachPx   := isLimitMode ? na : close
-        trBeArmed   := false
-        trOpenBar   := bar_index
-        trFillBar   := isLimitMode ? na : bar_index
-        trFillTime  := isLimitMode ? na : time
+        inTrade      := true
+        trFilled     := false
+        trMktPending := not isLimitMode
+        trDir        := isBuy ? 1 : -1
+        trPbLow      := pbLow
+        trPbHigh     := pbHigh
+        trAtrSig     := atr14
+        trEntry      := entryPx
+        trInitSl     := slPx
+        trSl         := slPx
+        trTp         := tpPx
+        trRisk       := riskDist
+        trSlPct      := slPctVal
+        trNotional   := notional
+        trMargin     := marginUsdt
+        trMaxAdvPct  := 0.0
+        trReachPx    := na
+        trBeArmed    := false
+        trOpenBar    := bar_index
+        trFillBar    := na
+        trFillTime   := na
 
         sigBuy  := isBuy
         sigSell := not isBuy

@@ -12,10 +12,10 @@
 
 //@version=5
 strategy(
-     title               = "TradeVault Crypto VWAP-Fib (Binance M30)",
+     title               = "TradeVault Crypto VWAP-Fib (Binance Futures M30)",
      shorttitle          = "TV-Crypto-VF",
      overlay             = true,
-     initial_capital     = 100,
+     initial_capital     = 1000,
      default_qty_type    = strategy.cash,
      currency            = currency.USD,
      commission_type     = strategy.commission.percent,
@@ -78,10 +78,22 @@ dailyVwap = vSum > 0 ? pvSum / vSum : tp
 atr14  = ta.atr(14)
 volEma = ta.ema(volSafe, 20)
 
-// 3. Strictly CLOSED 4H EMA20 & EMA50 (no lookahead, never forming 4H bar)
-h4Ema20 = request.security(syminfo.tickerid, "240", ta.ema(close, 20)[1], barmerge.gaps_off, barmerge.lookahead_off)
-h4Ema50 = request.security(syminfo.tickerid, "240", ta.ema(close, 50)[1], barmerge.gaps_off, barmerge.lookahead_off)
-htfBias = na(h4Ema20) or na(h4Ema50) ? 0 : h4Ema20 > h4Ema50 ? 1 : h4Ema20 < h4Ema50 ? -1 : 0
+// 3. Strictly CLOSED 4H EMA20 & EMA50 (exact App parity: seed close[0], active from closed 4H bar index >= 35)
+f_h4_emas() =>
+    var float e20  = na
+    var float e50  = na
+    var int   hCnt = 0
+    if na(e20)
+        e20 := close
+        e50 := close
+    else
+        e20 := close * (2.0 / 21.0) + e20 * (1.0 - 2.0 / 21.0)
+        e50 := close * (2.0 / 51.0) + e50 * (1.0 - 2.0 / 51.0)
+    hCnt += 1
+    [e20[1], e50[1], hCnt[1]]
+
+[h4Ema20, h4Ema50, h4Cnt] = request.security(syminfo.tickerid, "240", f_h4_emas(), barmerge.gaps_off, barmerge.lookahead_off)
+htfBias = na(h4Ema20) or na(h4Ema50) or nz(h4Cnt, 0) < 36 ? 0 : h4Ema20 > h4Ema50 ? 1 : h4Ema20 < h4Ema50 ? -1 : 0
 
 // === TARGET MULTIPLIER ===
 rrMult = targetMode == "TP1 (1.5R)" ? 1.5 : targetMode == "TP3 (2.5R)" ? 2.5 : 2.0
@@ -110,11 +122,27 @@ if strategy.closedtrades > prevClosedCount
     prevClosedCount := strategy.closedtrades
 
 // Track position fill & cancel expired pending limits
+var float pendingPbLow  = na
+var float pendingPbHigh = na
+var float pendingAtr    = na
+
 justEntered = strategy.position_size != 0 and strategy.position_size[1] == 0
 if justEntered
     fillBarIdx      := bar_index
     hasPendingLimit := false
     movedToBE       := false
+    if execMode == "MARKET_TAKER" and not na(pendingAtr)
+        // Re-anchor SL/TP to exact next-bar open fill price (matching App: winBars[i + 1].open)
+        isLongPos = strategy.position_size > 0
+        avgEntry  = strategy.position_avg_price
+        rawD      = isLongPos ? (avgEntry - pendingPbLow + pendingAtr * 0.35) : (pendingPbHigh - avgEntry + pendingAtr * 0.35)
+        minD      = math.max(avgEntry * (minSlPct / 100.0), pendingAtr * 1.8)
+        maxD      = avgEntry * (maxSlPct / 100.0)
+        riskD     = math.min(maxD, math.max(minD, rawD))
+        activeEntry := avgEntry
+        activeRisk  := riskD
+        activeSL    := isLongPos ? avgEntry - riskD : avgEntry + riskD
+        activeTP    := isLongPos ? avgEntry + riskD * rrMult : avgEntry - riskD * rrMult
 
 if strategy.position_size == 0 and hasPendingLimit and not na(pendingBar)
     if bar_index - pendingBar >= limitExp
@@ -138,9 +166,9 @@ if strategy.position_size > 0 and not na(activeSL) and not na(activeTP)
 if strategy.position_size < 0 and not na(activeSL) and not na(activeTP)
     strategy.exit("EXIT_S", from_entry="TV_SHORT", stop=activeSL, limit=activeTP)
 
-// Hard Time-Stop exit at bar close
+// Hard Time-Stop exit (triggered 1 bar early so broker fills at next open, matching App's fillBar + maxHoldBars close)
 if strategy.position_size != 0 and not na(fillBarIdx) and maxHoldHrs > 0
-    if bar_index - fillBarIdx >= maxHoldBars
+    if bar_index - fillBarIdx >= math.max(0, maxHoldBars - 1)
         strategy.close_all(comment="TIME_STOP")
         hasPendingLimit := false
         fillBarIdx      := na
@@ -205,11 +233,14 @@ if canEnter and (buySetup or sellSetup)
              : math.min((baseEq * (riskPct / 100.0)) / (slPctVal / 100.0), baseEq * levX)
         qtyCoins = notional / entryPx
 
-        activeEntry := entryPx
-        activeSL    := slPx
-        activeTP    := tpPx
-        activeRisk  := riskDist
-        movedToBE   := false
+        activeEntry   := entryPx
+        activeSL      := slPx
+        activeTP      := tpPx
+        activeRisk    := riskDist
+        pendingPbLow  := pbLow
+        pendingPbHigh := pbHigh
+        pendingAtr    := atr14
+        movedToBE     := false
 
         if isBuy
             if execMode == "LIMIT_MAKER"

@@ -23,6 +23,7 @@ import {
   getTimeframeDurationMs,
   mergeVelaHistoryBars,
   readVelaHistoryBars,
+  replaceVelaHistoryBars,
 } from './velaCandleHistoryDb';
 import { hydrateFromSharedArchiveIfNewer } from './velaSharedMarketArchive';
 
@@ -879,13 +880,47 @@ export class TradeVaultVelaProvider implements DataProvider {
     return { bars: combinedClean };
   }
 
+  private static readonly CRYPTO_FUTURES_MIGRATED_KEY =
+    'tradevault_vela_crypto_futures_migrated_v1';
+
+  private isCryptoFuturesMigrated(ticker: string, velaTf: string): boolean {
+    if (typeof window === 'undefined') return true;
+    try {
+      const raw = window.localStorage.getItem(
+        TradeVaultVelaProvider.CRYPTO_FUTURES_MIGRATED_KEY
+      );
+      if (!raw) return false;
+      const map = JSON.parse(raw) as Record<string, boolean>;
+      return Boolean(map[`${ticker.toUpperCase()}|${velaTf.toUpperCase()}`]);
+    } catch {
+      return false;
+    }
+  }
+
+  private markCryptoFuturesMigrated(ticker: string, velaTf: string): void {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem(
+        TradeVaultVelaProvider.CRYPTO_FUTURES_MIGRATED_KEY
+      );
+      const map = raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+      map[`${ticker.toUpperCase()}|${velaTf.toUpperCase()}`] = true;
+      window.localStorage.setItem(
+        TradeVaultVelaProvider.CRYPTO_FUTURES_MIGRATED_KEY,
+        JSON.stringify(map)
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   private async fetchFromBinance(
     meta: TradeVaultVelaSymbolMeta,
     tf: ReturnType<typeof normalizeVelaTimeframe>,
     limit: number,
     range: BarRange
-  ): Promise<OHLCV[]> {
-    if (!meta.binanceSymbol) return [];
+  ): Promise<{ bars: OHLCV[]; usedFutures: boolean }> {
+    if (!meta.binanceSymbol) return { bars: [], usedFutures: false };
     const targetCleanBars = Math.min(Math.max(limit, 50), 5000);
     const maxPages = Math.min(
       9,
@@ -893,6 +928,7 @@ export class TradeVaultVelaProvider implements DataProvider {
     );
 
     const collected: OHLCV[] = [];
+    let usedFutures = false;
     let cursorTo: number | undefined =
       range?.to !== undefined && Number.isFinite(range.to) ? Math.floor(range.to) : undefined;
     // Only honor range.from as an early-stop boundary on smaller range queries;
@@ -920,16 +956,25 @@ export class TradeVaultVelaProvider implements DataProvider {
         qs.set('startTime', String(minFrom));
       }
 
-      const endpoints = [
-        `https://data-api.binance.vision/api/v3/klines?${qs.toString()}`,
-        `https://api.binance.com/api/v3/klines?${qs.toString()}`,
-      ];
+      const endpoints = meta.is24x7
+        ? [
+            `https://fapi.binance.com/fapi/v1/klines?${qs.toString()}`,
+            `https://data-api.binance.vision/api/v3/klines?${qs.toString()}`,
+            `https://api.binance.com/api/v3/klines?${qs.toString()}`,
+          ]
+        : [
+            `https://data-api.binance.vision/api/v3/klines?${qs.toString()}`,
+            `https://api.binance.com/api/v3/klines?${qs.toString()}`,
+          ];
 
       let raw: any[] | null = null;
       for (const url of endpoints) {
         const res = await fetchJsonNativeSafe<any[]>(url, 8000);
         if (Array.isArray(res) && res.length > 0) {
           raw = res;
+          if (meta.is24x7 && url.includes('fapi.binance.com')) {
+            usedFutures = true;
+          }
           break;
         }
       }
@@ -958,10 +1003,13 @@ export class TradeVaultVelaProvider implements DataProvider {
       cursorTo = earliestRawMs - 1;
     }
 
-    return sanitizeVelaBars(collected, meta.is24x7, {
-      ...pageRange,
-      limit: targetCleanBars,
-    });
+    return {
+      bars: sanitizeVelaBars(collected, meta.is24x7, {
+        ...pageRange,
+        limit: targetCleanBars,
+      }),
+      usedFutures,
+    };
   }
 
   async getBars(ticker: string, timeframe: string, range: BarRange): Promise<OHLCV[]> {
@@ -1137,10 +1185,15 @@ export class TradeVaultVelaProvider implements DataProvider {
     const nowMs = Date.now();
     let archiveCoversTwoWeeks = hasAdequateTwoWeekArchive(localArchive, tf.velaTf, meta.is24x7);
 
+    const needsCryptoFuturesMigration =
+      meta.is24x7 &&
+      this.preferredFeed === 'binance' &&
+      !this.isCryptoFuturesMigrated(meta.ticker, tf.velaTf);
+
     // Cross-device shared cloud archive bootstrap: when this device's local archive is empty or
     // sparse (e.g., new device, fresh APK install, or different account), download the compressed
     // public market archive bundle from Supabase Storage BEFORE spending TwelveData/Binance quota.
-    if (isInitLoad && !this.replayActive && !archiveCoversTwoWeeks) {
+    if (isInitLoad && !this.replayActive && !archiveCoversTwoWeeks && !needsCryptoFuturesMigration) {
       try {
         const cloudHydrate = await hydrateFromSharedArchiveIfNewer({
           feed: this.preferredFeed,
@@ -1176,6 +1229,7 @@ export class TradeVaultVelaProvider implements DataProvider {
     if (
       !isLivePoll &&
       !isHistoricalBackfill &&
+      !needsCryptoFuturesMigration &&
       idbStoredAll.length > 0 &&
       archiveCoversTwoWeeks &&
       (this.replayActive || isArchiveTailFresh(idbStoredAll, tf.velaTf, meta.is24x7, nowMs))
@@ -1311,8 +1365,13 @@ export class TradeVaultVelaProvider implements DataProvider {
             : false;
 
         const binDeltaLimit = computeDeltaFetchLimit(localArchive, tf.velaTf, nowMs, 50, 1000);
-        const smartBinanceLimit =
-          isLivePoll && binanceCanDelta
+        const needsFuturesMigration =
+          meta.is24x7 &&
+          this.preferredFeed === 'binance' &&
+          !this.isCryptoFuturesMigrated(meta.ticker, tf.velaTf);
+        const smartBinanceLimit = needsFuturesMigration
+          ? desiredInitialBars
+          : isLivePoll && binanceCanDelta
             ? 30
             : !isHistoricalBackfill && !isRangeFromOnly && binanceCanDelta
               ? binDeltaLimit
@@ -1321,19 +1380,21 @@ export class TradeVaultVelaProvider implements DataProvider {
                 : !isHistoricalBackfill
                   ? desiredInitialBars
                   : Math.min(Math.max(requestedLimit, 1500), 5000);
-        const binBars = await this.fetchFromBinance(
+        const binRes = await this.fetchFromBinance(
           meta,
           tf,
           smartBinanceLimit,
-          isLivePoll ? {} : range
+          isLivePoll || needsFuturesMigration ? {} : range
         );
+        const binBars = binRes.bars;
         if (binBars.length > 0) {
-          const mergedFull = await mergeVelaHistoryBars(
-            meta.ticker,
-            tf.velaTf,
-            binBars,
-            'binance'
-          );
+          const mergedFull =
+            needsFuturesMigration && binRes.usedFutures
+              ? await replaceVelaHistoryBars(meta.ticker, tf.velaTf, binBars, 'binance')
+              : await mergeVelaHistoryBars(meta.ticker, tf.velaTf, binBars, 'binance');
+          if (needsFuturesMigration && binRes.usedFutures) {
+            this.markCryptoFuturesMigrated(meta.ticker, tf.velaTf);
+          }
           const fullOrTail = mergedFull.length > 0 ? mergedFull : binBars;
           if (!isHistoricalBackfill) {
             writeTradeVaultCandleCache(meta, tf.cacheInterval, fullOrTail, 'binance');
@@ -1479,15 +1540,22 @@ export class TradeVaultVelaProvider implements DataProvider {
           return clean;
         }
       } else {
-        const bars = await this.fetchFromBinance(meta, tf, kindFetchLimit, {});
+        const needsFutMig = meta.is24x7 && !this.isCryptoFuturesMigrated(meta.ticker, tf.velaTf);
+        const binRes = await this.fetchFromBinance(
+          meta,
+          tf,
+          needsFutMig ? Math.max(kindFetchLimit, 5000) : kindFetchLimit,
+          {}
+        );
+        const bars = binRes.bars;
         if (bars.length > 0) {
-          const merged = await mergeVelaHistoryBars(
-            meta.ticker,
-            tf.velaTf,
-            bars,
-            'binance',
-            nowMs
-          );
+          const merged =
+            needsFutMig && binRes.usedFutures
+              ? await replaceVelaHistoryBars(meta.ticker, tf.velaTf, bars, 'binance', nowMs)
+              : await mergeVelaHistoryBars(meta.ticker, tf.velaTf, bars, 'binance', nowMs);
+          if (needsFutMig && binRes.usedFutures) {
+            this.markCryptoFuturesMigrated(meta.ticker, tf.velaTf);
+          }
           const clean = sanitizeVelaBars(merged.length > 0 ? merged : bars, meta.is24x7);
           writeTradeVaultCandleCache(meta, tf.cacheInterval, clean, 'binance');
           return clean;
@@ -1533,9 +1601,9 @@ export class TradeVaultVelaProvider implements DataProvider {
         }
         if (res.errorNote) lastError = res.errorNote;
       } else {
-        const bars = await this.fetchFromBinance(meta, tf, 1000, range);
-        if (bars.length > 0) {
-          return { bars, source: 'binance' };
+        const binRes = await this.fetchFromBinance(meta, tf, 1000, range);
+        if (binRes.bars.length > 0) {
+          return { bars: binRes.bars, source: 'binance' };
         }
       }
     }
