@@ -17,6 +17,7 @@ import {
   type VelaTrackedSignal,
 } from './velaSmcSnrIndicator';
 import type { VelaSnrSignal, VelaSnrSndSnapshot } from './velaSnrSndIndicator';
+import type { VelaCryptoSignal, VelaCryptoVwapFibSnapshot } from './velaCryptoVwapFibIndicator';
 
 export type VelaLotSizingMode = 'FIXED_LOT' | 'RISK_PERCENT';
 
@@ -101,7 +102,7 @@ export function saveVelaCapitalConfig(cfg: VelaCapitalConfig): void {
 
 export interface CapitalSimTradeInput {
   id: string;
-  source: 'SMC' | 'SNR';
+  source: 'SMC' | 'SNR' | 'CRYPTO';
   status: VelaSignalLifecycleStatus;
   createdTimeMs: number;
   filledTimeMs: number | null;
@@ -111,6 +112,8 @@ export interface CapitalSimTradeInput {
   profitUsdPerLot: number | null;
   pipValuePerStdLotUsd: number;
   fixedLotSize: number;
+  /** True for exchange-native trades (Binance Futures Crypto) whose profitUsdPerLot already represents net USDT P&L after fees. */
+  isExchangeNativeNetPnl?: boolean;
 }
 
 export interface CapitalSimBreakdown {
@@ -140,6 +143,7 @@ export interface VelaCapitalSimulationResult {
   bySource: {
     SMC: CapitalSimBreakdown;
     SNR: CapitalSimBreakdown;
+    CRYPTO: CapitalSimBreakdown;
   };
 }
 
@@ -272,6 +276,45 @@ export function extractSnrTradeInputs(params: {
   return out;
 }
 
+export function extractCryptoTradeInputs(params: {
+  snapshot: VelaCryptoVwapFibSnapshot;
+  replayWrMode?: VelaReplayWrMode;
+  fixedLotSize?: number;
+}): CapitalSimTradeInput[] {
+  const { snapshot, replayWrMode = snapshot.replayWrMode } = params;
+  const anchor = snapshot.replayAnchorTimeMs;
+  const applySessionReset =
+    snapshot.isReplay && replayWrMode === 'SESSION_RESET' && anchor !== null;
+
+  const out: CapitalSimTradeInput[] = [];
+  for (const s of snapshot.signals as VelaCryptoSignal[]) {
+    if (snapshot.dismissedCount > 0 && s.isDismissed) continue;
+    if (applySessionReset && anchor !== null) {
+      const inSession =
+        s.createdTimeMs >= anchor || (s.closedTimeMs !== null && s.closedTimeMs >= anchor);
+      if (!inSession) continue;
+    }
+    if (s.status !== 'WIN' && s.status !== 'LOSS' && s.status !== 'BREAKEVEN') continue;
+    if (s.profitUsdPerLot === null || !Number.isFinite(s.profitUsdPerLot)) continue;
+
+    out.push({
+      id: s.id,
+      source: 'CRYPTO',
+      status: s.status,
+      createdTimeMs: s.createdTimeMs,
+      filledTimeMs: s.filledTimeMs,
+      closedTimeMs: s.closedTimeMs,
+      slPips: s.slPips,
+      rMultiple: s.rMultiple,
+      profitUsdPerLot: s.profitUsdPerLot,
+      pipValuePerStdLotUsd: 1,
+      fixedLotSize: 1,
+      isExchangeNativeNetPnl: true,
+    });
+  }
+  return out;
+}
+
 export function simulateVelaCapital(params: {
   trades: readonly CapitalSimTradeInput[];
   config: VelaCapitalConfig;
@@ -311,18 +354,24 @@ export function simulateVelaCapital(params: {
   let lastLotUsed: number | null = null;
   let slPipsSum = 0;
   let slPipsCount = 0;
+  let lastMt5RefPipVal: number | null = null;
+  let lastMt5FixedLot: number | null = null;
 
-  const bySource: Record<'SMC' | 'SNR', CapitalSimBreakdown> = {
+  const bySource: Record<'SMC' | 'SNR' | 'CRYPTO', CapitalSimBreakdown> = {
     SMC: { tradesExecuted: 0, wins: 0, losses: 0, breakevens: 0, netProfitUsd: 0, lastLotUsed: null },
     SNR: { tradesExecuted: 0, wins: 0, losses: 0, breakevens: 0, netProfitUsd: 0, lastLotUsed: null },
+    CRYPTO: { tradesExecuted: 0, wins: 0, losses: 0, breakevens: 0, netProfitUsd: 0, lastLotUsed: null },
   };
 
   for (const t of chronological) {
+    const isCryptoNative = Boolean(t.isExchangeNativeNetPnl);
     const profitPerLot = t.profitUsdPerLot ?? 0;
-    const fixedLot = clampLotSize(t.fixedLotSize, 0.1);
+    const fixedLot = isCryptoNative ? 1 : clampLotSize(t.fixedLotSize, 0.1);
 
-    // Track theoretical fixed-lot drawdown even if blown, so we can recommend minSafeCapitalUsd
-    const fixedPnl = calcUsdProfitForLot(profitPerLot, fixedLot);
+    // Track theoretical fixed-lot/fixed-risk drawdown even if blown, so we can recommend minSafeCapitalUsd
+    const fixedPnl = isCryptoNative
+      ? Number(profitPerLot.toFixed(2))
+      : calcUsdProfitForLot(profitPerLot, fixedLot);
     uncappedEquity = Number((uncappedEquity + fixedPnl).toFixed(2));
     if (uncappedEquity > uncappedPeak) uncappedPeak = uncappedEquity;
     const uncappedDd = Number((uncappedPeak - uncappedEquity).toFixed(2));
@@ -336,7 +385,16 @@ export function simulateVelaCapital(params: {
     }
 
     let tradeLot: number;
-    if (cfg.lotSizingMode === 'RISK_PERCENT') {
+    let pnlUsd: number;
+    if (isCryptoNative) {
+      tradeLot = 1;
+      if (cfg.lotSizingMode === 'RISK_PERCENT' && t.rMultiple !== null && Number.isFinite(t.rMultiple)) {
+        const riskBudget = equity * (cfg.riskPercentPerTrade / 100);
+        pnlUsd = Number((riskBudget * t.rMultiple).toFixed(2));
+      } else {
+        pnlUsd = Number(profitPerLot.toFixed(2));
+      }
+    } else if (cfg.lotSizingMode === 'RISK_PERCENT') {
       const effectiveSlPips = t.slPips > 0 ? t.slPips : params.fallbackSlPips ?? 50;
       const pipVal = t.pipValuePerStdLotUsd > 0 ? t.pipValuePerStdLotUsd : 10;
       // If a LOSS recorded exact profitUsdPerLot, prefer its exact 1-lot risk
@@ -351,26 +409,31 @@ export function simulateVelaCapital(params: {
         slPips: impliedSlPips,
         pipValuePerStdLotUsd: pipVal,
       });
+      pnlUsd = calcUsdProfitForLot(profitPerLot, tradeLot);
     } else {
       tradeLot = fixedLot;
+      pnlUsd = calcUsdProfitForLot(profitPerLot, tradeLot);
     }
 
-    const pnlUsd = calcUsdProfitForLot(profitPerLot, tradeLot);
     const nextEquityRaw = Number((equity + pnlUsd).toFixed(2));
     const clampedLossToZero = nextEquityRaw <= 0 ? -equity : pnlUsd;
     const effectivePnl = nextEquityRaw <= 0 ? Number(clampedLossToZero.toFixed(2)) : pnlUsd;
 
     equity = nextEquityRaw <= 0 ? 0 : nextEquityRaw;
     tradesExecuted += 1;
-    lastLotUsed = tradeLot;
-    if (t.slPips > 0) {
-      slPipsSum += t.slPips;
-      slPipsCount += 1;
+    if (!isCryptoNative) {
+      lastLotUsed = tradeLot;
+      lastMt5FixedLot = fixedLot;
+      if (t.pipValuePerStdLotUsd > 0) lastMt5RefPipVal = t.pipValuePerStdLotUsd;
+      if (t.slPips > 0) {
+        slPipsSum += t.slPips;
+        slPipsCount += 1;
+      }
     }
 
     const srcStats = bySource[t.source];
     srcStats.tradesExecuted += 1;
-    srcStats.lastLotUsed = tradeLot;
+    srcStats.lastLotUsed = isCryptoNative ? null : tradeLot;
     srcStats.netProfitUsd = Number((srcStats.netProfitUsd + effectivePnl).toFixed(2));
     if (t.status === 'WIN') srcStats.wins += 1;
     else if (t.status === 'LOSS') srcStats.losses += 1;
@@ -399,9 +462,7 @@ export function simulateVelaCapital(params: {
   const refPipVal =
     params.referencePipValuePerStdLotUsd && params.referencePipValuePerStdLotUsd > 0
       ? params.referencePipValuePerStdLotUsd
-      : chronological.length > 0
-        ? chronological[chronological.length - 1].pipValuePerStdLotUsd
-        : 10;
+      : lastMt5RefPipVal ?? 10;
 
   const nextRiskBudgetUsd = Number(((equity * cfg.riskPercentPerTrade) / 100).toFixed(2));
   const nextEstimatedLot =
@@ -412,9 +473,7 @@ export function simulateVelaCapital(params: {
           slPips: avgSlPips,
           pipValuePerStdLotUsd: refPipVal,
         })
-      : chronological.length > 0
-        ? chronological[chronological.length - 1].fixedLotSize
-        : 0.1;
+      : lastMt5FixedLot ?? 0.1;
 
   // Safe minimum capital with 25% margin buffer over worst drawdown
   const baseDd = cfg.lotSizingMode === 'FIXED_LOT' ? uncappedWorstDrawdownFromPeak : maxDrawdownUsd;

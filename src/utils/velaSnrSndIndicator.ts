@@ -338,20 +338,7 @@ function clampInt(val: unknown, fallback: number, min: number, max: number): num
 }
 
 function getLocalPipUnit(ticker: string, price: number): number {
-  const upper = normalizeVelaTickerKey(ticker);
-  if (upper.includes('XAU') || upper.includes('GOLD')) return 0.1;
-  if (upper.includes('XAG') || upper.includes('SILVER')) return 0.01;
-  if (upper.includes('JPY')) return 0.01;
-  if (
-    upper.includes('BTC') ||
-    upper.includes('ETH') ||
-    upper.includes('US30') ||
-    upper.includes('NAS') ||
-    upper.includes('SPX')
-  ) {
-    return price >= 1000 ? 1.0 : 0.1;
-  }
-  return 0.0001;
+  return getPairScalpingProfile(ticker, price).pipUnit;
 }
 
 export function normalizeVelaSnrSndSettings(
@@ -650,16 +637,7 @@ function pickSnrTarget(
 }
 
 function isCrypto24x7Symbol(ticker: string): boolean {
-  const upper = normalizeVelaTickerKey(ticker);
-  return (
-    upper.includes('BTC') ||
-    upper.includes('ETH') ||
-    upper.includes('SOL') ||
-    upper.includes('BNB') ||
-    upper.includes('XRP') ||
-    upper.includes('PAXG') ||
-    upper.includes('USDT')
-  );
+  return getPairScalpingProfile(ticker).is24x7;
 }
 
 function isBarBlockedBySession(
@@ -1591,8 +1569,7 @@ export function evaluateVelaSnrSndWalkForward(params: {
 
       // Disciplined SL envelope: skip setups whose structural SL is too tiny or exceeds pair cap
       const minSlPips = Math.max(12, Math.min(slLimits.minSlPips, slLimits.requestedMaxSlPips * 0.45));
-      const maxSlPips = slLimits.requestedMaxSlPips;
-      if (rawSlPips <= maxSlPips) {
+      if (rawSlPips <= slLimits.requestedMaxSlPips) {
         const clampedRisk = rawSlPips < minSlPips ? minSlPips * pipUnit : rawRisk;
         const stopLoss = roundToTicker(cleanTicker, isBuy ? entry - clampedRisk : entry + clampedRisk);
 
@@ -1613,7 +1590,10 @@ export function evaluateVelaSnrSndWalkForward(params: {
           }
         }
         const tp2 = roundToTicker(cleanTicker, isBuy ? entry + tp2Dist : entry - tp2Dist);
-        const tpMax = roundToTicker(cleanTicker, isBuy ? entry + clampedRisk * 3.0 : entry - clampedRisk * 3.0);
+        const tpMax = roundToTicker(
+          cleanTicker,
+          isBuy ? entry + clampedRisk * 3.0 : entry - clampedRisk * 3.0
+        );
 
         const zoneRole: 'SUP' | 'RES' | 'RBS' | 'SBR' = zone.isFlipped
           ? isBuy

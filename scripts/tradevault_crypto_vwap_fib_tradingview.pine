@@ -1,0 +1,249 @@
+// This Pine Script™ v5 source code is subject to the terms of the Mozilla Public License 2.0
+// © TradeVault — Standalone Crypto VWAP-Fib (Binance USD-M Futures) Strategy
+//
+// EXACT 1:1 PORT of TradeVault's `velaCryptoVwapFibIndicator.ts` for independent
+// verification inside TradingView Strategy Tester (recommended: BTCUSDT.P / ETHUSDT.P / SOLUSDT.P on 30m).
+//
+// Anti-repaint guarantees:
+// - Strictly uses closed 4H EMA20/EMA50 (`[1]` with `barmerge.lookahead_off`)
+// - Scans swing impulse strictly on past bars `1..swingLookback` (never includes current bar)
+// - Evaluates triggers only on confirmed closed bars (`barstate.isconfirmed`)
+// - Includes hard Time-Stop (default 36 hours) and realistic exchange fee input
+
+//@version=5
+strategy(
+     title               = "TradeVault Crypto VWAP-Fib (Binance M30)",
+     shorttitle          = "TV-Crypto-VF",
+     overlay             = true,
+     initial_capital     = 100,
+     default_qty_type    = strategy.cash,
+     currency            = currency.USD,
+     commission_type     = strategy.commission.percent,
+     commission_value    = 0.02, // 0.02% per side = 0.04% RT Limit Maker (change to 0.05 for Market Taker)
+     slippage            = 0,
+     pyramiding          = 0,
+     calc_on_every_tick  = false,
+     process_orders_on_close = false,
+     max_boxes_count     = 100,
+     max_lines_count     = 200,
+     max_labels_count    = 200
+ )
+
+// === INPUTS ===
+grpExec    = "Execution & Time-Stop"
+execMode   = input.string("LIMIT_MAKER", "Order Mode", options=["LIMIT_MAKER", "MARKET_TAKER"], group=grpExec)
+limitExp   = input.int(6, "Limit Expiry (bars)", minval=2, maxval=12, group=grpExec)
+maxHoldHrs = input.int(36, "Max Hold Time-Stop (hours, 0=Off)", minval=0, maxval=48, step=6, group=grpExec)
+targetMode = input.string("TP2 (2.0R)", "Target R:R", options=["TP1 (1.5R)", "TP2 (2.0R)", "TP3 (2.5R)"], group=grpExec)
+autoBE     = input.bool(false, "Auto Breakeven at +1.0R", group=grpExec)
+
+grpSize      = "Futures Position Sizing"
+sizingMode   = input.string("MARGIN_LEVERAGE", "Sizing Mode", options=["MARGIN_LEVERAGE", "RISK_PERCENT"], group=grpSize)
+marginOpenPc = input.float(10.0, "Margin Open % (Margin×Lev mode)", minval=1.0, maxval=100.0, step=1.0, group=grpSize)
+levX         = input.int(10, "Isolated Leverage (x)", minval=1, maxval=50, group=grpSize)
+riskPct      = input.float(1.0, "Fixed Risk % per SL (Risk% mode)", minval=0.25, maxval=10.0, step=0.25, group=grpSize)
+walletMode   = input.string("COMPOUND", "Wallet Mode", options=["COMPOUND", "FIXED"], group=grpSize)
+
+grpStrat   = "VWAP-Fib & Structural SL"
+fibMin     = input.float(0.50, "Fib Retrace Min", minval=0.35, maxval=0.65, step=0.05, group=grpStrat)
+fibMax     = input.float(0.786, "Fib Retrace Max", minval=0.60, maxval=0.82, step=0.02, group=grpStrat)
+swingLen   = input.int(24, "Swing Impulse Lookback", minval=16, maxval=36, group=grpStrat)
+minImpAtr  = input.float(3.0, "Min Impulse Leg (× ATR)", minval=1.5, maxval=6.0, step=0.5, group=grpStrat)
+minSlPct   = input.float(0.6, "Min Structural SL (%)", minval=0.3, maxval=1.5, step=0.1, group=grpStrat)
+maxSlPct   = input.float(4.5, "Max Structural SL (%)", minval=1.5, maxval=8.0, step=0.5, group=grpStrat)
+reqVol     = input.bool(true, "Require Volume >= 0.8× EMA20", group=grpStrat)
+req4HTrend = input.bool(true, "Require Closed 4H EMA20/50 Trend", group=grpStrat)
+cooldownSL = input.int(4, "Post-SL Cooldown (bars)", minval=0, maxval=16, group=grpStrat)
+
+grpVis     = "Visuals"
+showVwap   = input.bool(true, "Show Daily UTC VWAP", group=grpVis)
+showFibBox = input.bool(true, "Show Active Fib Golden Pocket", group=grpVis)
+
+// === CAUSAL SERIES ===
+// 1. Daily UTC VWAP
+var float pvSum = 0.0
+var float vSum  = 0.0
+utcDay = math.floor(time / 86400000)
+isNewDay = ta.change(utcDay) != 0
+if isNewDay
+    pvSum := 0.0
+    vSum  := 0.0
+tp = hlc3
+volSafe = math.max(0.0, nz(volume))
+pvSum += tp * volSafe
+vSum  += volSafe
+dailyVwap = vSum > 0 ? pvSum / vSum : tp
+
+// 2. ATR(14) & Volume EMA(20)
+atr14  = ta.atr(14)
+volEma = ta.ema(volSafe, 20)
+
+// 3. Strictly CLOSED 4H EMA20 & EMA50 (no lookahead, never forming 4H bar)
+h4Ema20 = request.security(syminfo.tickerid, "240", ta.ema(close, 20)[1], barmerge.gaps_off, barmerge.lookahead_off)
+h4Ema50 = request.security(syminfo.tickerid, "240", ta.ema(close, 50)[1], barmerge.gaps_off, barmerge.lookahead_off)
+htfBias = na(h4Ema20) or na(h4Ema50) ? 0 : h4Ema20 > h4Ema50 ? 1 : h4Ema20 < h4Ema50 ? -1 : 0
+
+// === TARGET MULTIPLIER ===
+rrMult = targetMode == "TP1 (1.5R)" ? 1.5 : targetMode == "TP3 (2.5R)" ? 2.5 : 2.0
+
+// === TIME-STOP BARS ===
+barMs = math.max(60000, timeframe.in_seconds(timeframe.period) * 1000)
+maxHoldBars = maxHoldHrs > 0 ? math.max(1, math.round((maxHoldHrs * 3600000) / barMs)) : 999999
+
+// === STATE TRACKING ===
+var int   lastSlBar       = -9999
+var int   pendingBar      = na
+var bool  hasPendingLimit = false
+var float activeEntry     = na
+var float activeSL        = na
+var float activeTP        = na
+var float activeRisk      = na
+var bool  movedToBE       = false
+var int   fillBarIdx      = na
+var int   prevClosedCount = 0
+
+// Track SL cooldown & reset on close
+if strategy.closedtrades > prevClosedCount
+    lastIdx = strategy.closedtrades - 1
+    if strategy.closedtrades.profit(lastIdx) < 0
+        lastSlBar := bar_index
+    prevClosedCount := strategy.closedtrades
+
+// Track position fill & cancel expired pending limits
+justEntered = strategy.position_size != 0 and strategy.position_size[1] == 0
+if justEntered
+    fillBarIdx      := bar_index
+    hasPendingLimit := false
+    movedToBE       := false
+
+if strategy.position_size == 0 and hasPendingLimit and not na(pendingBar)
+    if bar_index - pendingBar >= limitExp
+        strategy.cancel("TV_LONG")
+        strategy.cancel("TV_SHORT")
+        hasPendingLimit := false
+        pendingBar      := na
+
+// Optional Auto Breakeven at +1.0R
+if strategy.position_size != 0 and autoBE and not movedToBE and not na(activeEntry) and not na(activeRisk)
+    if strategy.position_size > 0 and high >= activeEntry + activeRisk
+        movedToBE := true
+        activeSL  := activeEntry
+    else if strategy.position_size < 0 and low <= activeEntry - activeRisk
+        movedToBE := true
+        activeSL  := activeEntry
+
+// Keep SL / TP exit orders synchronized while in position
+if strategy.position_size > 0 and not na(activeSL) and not na(activeTP)
+    strategy.exit("EXIT_L", from_entry="TV_LONG", stop=activeSL, limit=activeTP)
+if strategy.position_size < 0 and not na(activeSL) and not na(activeTP)
+    strategy.exit("EXIT_S", from_entry="TV_SHORT", stop=activeSL, limit=activeTP)
+
+// Hard Time-Stop exit at bar close
+if strategy.position_size != 0 and not na(fillBarIdx) and maxHoldHrs > 0
+    if bar_index - fillBarIdx >= maxHoldBars
+        strategy.close_all(comment="TIME_STOP")
+        hasPendingLimit := false
+        fillBarIdx      := na
+
+// === STRICT CAUSAL SWING IMPULSE (bars 1..swingLen strictly BEFORE trigger bar) ===
+float swHi  = -1e18
+float swLo  =  1e18
+int   hiOff = 1
+int   loOff = 1
+for k = 1 to swingLen
+    if high[k] > swHi
+        swHi  := high[k]
+        hiOff := k
+    if low[k] < swLo
+        swLo  := low[k]
+        loOff := k
+
+// Larger offset = older bar; so loOff > hiOff means Swing Low happened BEFORE Swing High (Bullish impulse)
+impLeg = swHi - swLo
+volOk  = not reqVol or (volEma > 0 and volSafe >= volEma * 0.8)
+biasOk = not req4HTrend or htfBias != 0
+
+bullBias = (not req4HTrend or htfBias == 1) and close > dailyVwap
+bearBias = (not req4HTrend or htfBias == -1) and close < dailyVwap
+
+fibBuyMin  = swHi - impLeg * fibMin
+fibBuyMax  = swHi - impLeg * fibMax
+fibSellMin = swLo + impLeg * fibMin
+fibSellMax = swLo + impLeg * fibMax
+
+buySetup = bullBias and loOff > hiOff and impLeg >= atr14 * minImpAtr and
+     low[1] <= fibBuyMin and low >= fibBuyMax - atr14 * 0.3 and
+     close > open and close > high[1]
+
+sellSetup = bearBias and hiOff > loOff and impLeg >= atr14 * minImpAtr and
+     high[1] >= fibSellMin and high <= fibSellMax + atr14 * 0.3 and
+     close < open and close < low[1]
+
+canEnter = barstate.isconfirmed and strategy.position_size == 0 and not hasPendingLimit and
+     bar_index >= math.max(swingLen + 2, 200) and (bar_index - lastSlBar >= cooldownSL) and
+     atr14 > 0 and volOk and biasOk
+
+if canEnter and (buySetup or sellSetup)
+    isBuy = buySetup
+    entryPx = execMode == "LIMIT_MAKER" ? (open + close) * 0.5 : close
+    pbLow   = math.min(low[1], low)
+    pbHigh  = math.max(high[1], high)
+    rawDist = isBuy ? (entryPx - pbLow + atr14 * 0.35) : (pbHigh - entryPx + atr14 * 0.35)
+    minDist = math.max(entryPx * (minSlPct / 100.0), atr14 * 1.8)
+    maxDist = entryPx * (maxSlPct / 100.0)
+
+    if minDist <= maxDist and rawDist <= maxDist and entryPx > 0
+        riskDist = math.min(maxDist, math.max(minDist, rawDist))
+        slPx     = isBuy ? entryPx - riskDist : entryPx + riskDist
+        tpPx     = isBuy ? entryPx + riskDist * rrMult : entryPx - riskDist * rrMult
+        slPctVal = (riskDist / entryPx) * 100.0
+
+        // Position sizing (Binance USD-M Futures equivalent)
+        baseEq = walletMode == "COMPOUND" ? math.max(10.0, strategy.equity) : strategy.initial_capital
+        notional = sizingMode == "MARGIN_LEVERAGE"
+             ? (baseEq * (marginOpenPc / 100.0)) * levX
+             : math.min((baseEq * (riskPct / 100.0)) / (slPctVal / 100.0), baseEq * levX)
+        qtyCoins = notional / entryPx
+
+        activeEntry := entryPx
+        activeSL    := slPx
+        activeTP    := tpPx
+        activeRisk  := riskDist
+        movedToBE   := false
+
+        if isBuy
+            if execMode == "LIMIT_MAKER"
+                strategy.entry("TV_LONG", strategy.long, qty=qtyCoins, limit=entryPx, comment="LMT BUY")
+                strategy.exit("EXIT_L", from_entry="TV_LONG", stop=slPx, limit=tpPx)
+                hasPendingLimit := true
+                pendingBar      := bar_index
+            else
+                strategy.entry("TV_LONG", strategy.long, qty=qtyCoins, comment="MKT BUY")
+                strategy.exit("EXIT_L", from_entry="TV_LONG", stop=slPx, limit=tpPx)
+        else
+            if execMode == "LIMIT_MAKER"
+                strategy.entry("TV_SHORT", strategy.short, qty=qtyCoins, limit=entryPx, comment="LMT SELL")
+                strategy.exit("EXIT_S", from_entry="TV_SHORT", stop=slPx, limit=tpPx)
+                hasPendingLimit := true
+                pendingBar      := bar_index
+            else
+                strategy.entry("TV_SHORT", strategy.short, qty=qtyCoins, comment="MKT SELL")
+                strategy.exit("EXIT_S", from_entry="TV_SHORT", stop=slPx, limit=tpPx)
+
+// === VISUALS ===
+plot(showVwap ? dailyVwap : na, "Daily UTC VWAP", color=color.new(#F59E0B, 10), linewidth=2, style=plot.style_linebr)
+plotshape(canEnter and buySetup, title="VWAP-Fib BUY", style=shape.triangleup, location=location.belowbar, color=color.new(#00A878, 0), size=size.small)
+plotshape(canEnter and sellSetup, title="VWAP-Fib SELL", style=shape.triangledown, location=location.abovebar, color=color.new(#E11D48, 0), size=size.small)
+
+var box gpBox = na
+if showFibBox and barstate.islast and impLeg >= atr14 * minImpAtr
+    if not na(gpBox)
+        box.delete(gpBox)
+    if bullBias and loOff > hiOff
+        gpBox := box.new(bar_index - loOff, fibBuyMin, bar_index + 8, fibBuyMax,
+             border_color=color.new(#38BDF8, 45), border_style=line.style_dashed,
+             bgcolor=color.new(#38BDF8, 88), text="FIB GP BUY", text_color=color.new(#38BDF8, 15), text_size=size.tiny)
+    else if bearBias and hiOff > loOff
+        gpBox := box.new(bar_index - hiOff, fibSellMax, bar_index + 8, fibSellMin,
+             border_color=color.new(#38BDF8, 45), border_style=line.style_dashed,
+             bgcolor=color.new(#38BDF8, 88), text="FIB GP SELL", text_color=color.new(#38BDF8, 15), text_size=size.tiny)

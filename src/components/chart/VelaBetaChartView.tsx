@@ -14,6 +14,7 @@ import {
   Clock,
   CloudDownload,
   CloudUpload,
+  Coins,
   Database,
   Download,
   GripVertical,
@@ -44,12 +45,18 @@ import {
 } from '../../utils/apiConfig';
 import {
   collectFreshBridgeSignals,
+  fetchMt5BridgeConfig,
   fetchMt5BridgeStatus,
+  loadMt5BridgeAutoSend,
+  Mt5BridgeHttpError,
   publishMt5BridgeSignals,
+  saveMt5BridgeAutoSend,
+  type Mt5BridgeConfigInfo,
   type Mt5BridgeStatusPayload,
 } from '../../utils/mt5BridgeClient';
 import { Mt5BridgePanel } from './Mt5BridgePanel';
 import {
+  loadStoredTradingConfluenceMode,
   MT5_PRICE_OFFSET_CHANGE_EVENT,
   MT5_PRICE_OFFSET_STORAGE_KEY,
   SIGNAL_STRATEGY_MODE_CHANGE_EVENT,
@@ -57,6 +64,7 @@ import {
   TRADING_CONFLUENCE_MODE_CHANGE_EVENT,
   TRADING_CONFLUENCE_MODE_STORAGE_KEY,
 } from '../../utils/confluenceEngine';
+import { loadStoredMt5PriceOffset } from '../../utils/snrRegimeEngine';
 import {
   TWELVE_DATA_API_KEY_STORAGE_KEY,
   TWELVE_DATA_KEY_CHANGE_EVENT,
@@ -139,6 +147,30 @@ import {
   type VelaSnrSndSnapshot,
 } from '../../utils/velaSnrSndIndicator';
 import {
+  convertVelaCryptoSignalToDrawing,
+  DEFAULT_CRYPTO_EXEC_TIMEFRAME,
+  DEFAULT_VELA_CRYPTO_VWAP_FIB_SETTINGS,
+  ensureVelaCryptoVwapFibIndicatorRegistered,
+  evaluateAndPublishBackgroundCryptoSnapshot,
+  getLatestBgVelaCryptoSnapshot,
+  getLatestVelaCryptoVwapFibSnapshot,
+  isCryptoExecTimeframe,
+  loadDismissedVelaCryptoSignalIds,
+  loadVelaCryptoVwapFibEnabled,
+  loadVelaCryptoVwapFibSettings,
+  normalizeVelaCryptoVwapFibSettings,
+  saveDismissedVelaCryptoSignalIds,
+  saveVelaCryptoVwapFibEnabled,
+  saveVelaCryptoVwapFibSettings,
+  cryptoVwapFibSettingsToVelaInputs,
+  subscribeBgVelaCryptoVwapFibSnapshot,
+  subscribeVelaCryptoVwapFibSnapshot,
+  VELA_CRYPTO_VWAP_FIB_INDICATOR_TYPE,
+  type VelaCryptoSignal,
+  type VelaCryptoVwapFibSettings,
+  type VelaCryptoVwapFibSnapshot,
+} from '../../utils/velaCryptoVwapFibIndicator';
+import {
   clampInitialCapitalUsd,
   clampRiskPercent,
   loadVelaCapitalConfig,
@@ -150,6 +182,8 @@ import {
   saveCombinedHudEnabled,
   VelaCombinedProfitHud,
 } from './VelaCombinedProfitHud';
+import { VelaCryptoVwapFibSettingsPopover } from './VelaCryptoVwapFibSettingsPopover';
+import { VelaCryptoWinRateHud } from './VelaCryptoWinRateHud';
 import { VelaSessionSettingsPopover } from './VelaSessionSettingsPopover';
 import { VelaSmcSnrSettingsPopover } from './VelaSmcSnrSettingsPopover';
 import { VelaSnrSndSettingsPopover } from './VelaSnrSndSettingsPopover';
@@ -449,6 +483,40 @@ function syncSnrSndIndicatorOnChart(
   }
 }
 
+function syncCryptoVwapFibIndicatorOnChart(
+  chart: Vela,
+  enabled: boolean,
+  settings: VelaCryptoVwapFibSettings,
+  dismissedIds: string[],
+  syncRevision: number
+): void {
+  try {
+    const existing = chart
+      .indicators()
+      .filter((h) => h.nativeType === VELA_CRYPTO_VWAP_FIB_INDICATOR_TYPE);
+    const inputMap = cryptoVwapFibSettingsToVelaInputs(settings, dismissedIds, syncRevision);
+
+    if (enabled) {
+      if (existing.length === 0) {
+        chart.addNativeIndicator(VELA_CRYPTO_VWAP_FIB_INDICATOR_TYPE, { inputs: inputMap });
+      } else {
+        for (const handle of existing) {
+          if (!handle.visible) {
+            handle.setVisible(true);
+          }
+          handle.setInputs(inputMap);
+        }
+      }
+    } else {
+      for (const handle of existing) {
+        handle.remove();
+      }
+    }
+  } catch (err) {
+    console.warn('[VelaReplay] syncCryptoVwapFibIndicatorOnChart error:', err);
+  }
+}
+
 function formatReplayCursorWib(epochMs: number | null, isEn: boolean): string {
   if (epochMs === null || !Number.isFinite(epochMs)) return '—';
   try {
@@ -553,17 +621,91 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   const snrDismissedIdsRef = useRef<string[]>(snrDismissedIds);
   snrDismissedIdsRef.current = snrDismissedIds;
 
+  // Standalone Crypto VWAP-Fib indicator state (100% isolated from Gold/Forex SMC & SNR)
+  const [cryptoVwapFibEnabled, setCryptoVwapFibEnabled] = useState<boolean>(() =>
+    loadVelaCryptoVwapFibEnabled()
+  );
+  const [cryptoVwapFibSettings, setCryptoVwapFibSettings] = useState<VelaCryptoVwapFibSettings>(
+    () => loadVelaCryptoVwapFibSettings()
+  );
+  const [cryptoDismissedIds, setCryptoDismissedIds] = useState<string[]>(() =>
+    loadDismissedVelaCryptoSignalIds()
+  );
+  const [cryptoVwapFibSettingsOpen, setCryptoVwapFibSettingsOpen] = useState<boolean>(false);
+  const [cryptoSnapshot, setCryptoSnapshot] = useState<VelaCryptoVwapFibSnapshot | null>(() =>
+    getLatestVelaCryptoVwapFibSnapshot(initialCleanTicker)
+  );
+  const [cryptoBgSnapshot, setCryptoBgSnapshot] = useState<VelaCryptoVwapFibSnapshot | null>(() =>
+    getLatestBgVelaCryptoSnapshot(initialCleanTicker)
+  );
+  const cryptoRevisionRef = useRef<number>(0);
+  const cryptoEnabledRef = useRef<boolean>(cryptoVwapFibEnabled);
+  cryptoEnabledRef.current = cryptoVwapFibEnabled;
+  const cryptoSettingsRef = useRef<VelaCryptoVwapFibSettings>(cryptoVwapFibSettings);
+  cryptoSettingsRef.current = cryptoVwapFibSettings;
+  const cryptoDismissedIdsRef = useRef<string[]>(cryptoDismissedIds);
+  cryptoDismissedIdsRef.current = cryptoDismissedIds;
+
   // MT5 Signal Bridge (Option 2: App Master -> Server Queue -> MT5 Executor)
-  // Token lives strictly in React state (memory only), never persisted in localStorage.
+  // Token lives strictly in React memory; browser continuity across reloads uses an HttpOnly signed cookie.
   const [mt5BridgeToken, setMt5BridgeToken] = useState<string>('');
-  const [mt5BridgeAutoSend, setMt5BridgeAutoSend] = useState<boolean>(false);
+  const [mt5BridgeConnected, setMt5BridgeConnected] = useState<boolean>(false);
+  const [mt5BridgeConfig, setMt5BridgeConfig] = useState<Mt5BridgeConfigInfo | null>(null);
+  const [mt5BridgeConfigLoading, setMt5BridgeConfigLoading] = useState<boolean>(true);
+  const [mt5BridgePanelOpen, setMt5BridgePanelOpen] = useState<boolean>(false);
+  const [mt5BridgeAutoSend, setMt5BridgeAutoSend] = useState<boolean>(() =>
+    loadMt5BridgeAutoSend()
+  );
   const [mt5BridgeStatus, setMt5BridgeStatus] = useState<Mt5BridgeStatusPayload | null>(null);
   const [mt5BridgeError, setMt5BridgeError] = useState<string | null>(null);
   const mt5BridgeSentIdsRef = useRef<Set<string>>(new Set());
 
+  const handleMt5AutoSendChange = useCallback((enabled: boolean) => {
+    const saved = saveMt5BridgeAutoSend(enabled);
+    setMt5BridgeAutoSend(saved);
+  }, []);
+
+  const refreshMt5BridgeConfig = useCallback(async () => {
+    setMt5BridgeConfigLoading(true);
+    try {
+      const cfg = await fetchMt5BridgeConfig();
+      setMt5BridgeConfig(cfg);
+      if (cfg.authenticated) {
+        try {
+          const st = await fetchMt5BridgeStatus(mt5BridgeToken.trim() || undefined);
+          setMt5BridgeStatus(st);
+          setMt5BridgeConnected(true);
+          setMt5BridgeError(null);
+        } catch {
+          setMt5BridgeConnected(false);
+          setMt5BridgeStatus(null);
+        }
+      } else if (!mt5BridgeToken.trim()) {
+        setMt5BridgeConnected(false);
+        setMt5BridgeStatus(null);
+      }
+    } catch (err) {
+      setMt5BridgeConfig({ configured: false, envManaged: false, authenticated: false });
+      if (!mt5BridgeToken.trim()) {
+        setMt5BridgeConnected(false);
+        setMt5BridgeStatus(null);
+      }
+      if (err instanceof Error && err.message) {
+        setMt5BridgeError(err.message);
+      }
+    } finally {
+      setMt5BridgeConfigLoading(false);
+    }
+  }, [mt5BridgeToken]);
+
+  useEffect(() => {
+    void refreshMt5BridgeConfig();
+  }, [refreshMt5BridgeConfig]);
+
   const runMt5BridgeSync = useCallback(async () => {
     const token = mt5BridgeToken.trim();
-    if (!token) return;
+    if (!mt5BridgeConnected && !token) return;
+    const authTok = token || undefined;
     try {
       const liveSmcSnap =
         smcSnrSnapshot &&
@@ -582,7 +724,9 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           ? snrM5Snapshot
           : snrSndSnapshot;
 
-      const isAnyReplay = Boolean(liveSmcSnap?.isReplay || liveSnrSnap?.isReplay);
+      const isAnyReplay = Boolean(
+        liveSmcSnap?.isReplay || liveSnrSnap?.isReplay
+      );
       if (mt5BridgeAutoSend && !isAnyReplay) {
         const fresh = collectFreshBridgeSignals({
           smcSnapshot: liveSmcSnap,
@@ -594,7 +738,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
         });
         const unsent = fresh.filter((s) => !mt5BridgeSentIdsRef.current.has(s.id));
         if (unsent.length > 0) {
-          const pub = await publishMt5BridgeSignals(token, unsent);
+          const pub = await publishMt5BridgeSignals(unsent, authTok);
           if (!pub.success) {
             setMt5BridgeError(pub.error || 'Gagal mengirim sinyal ke bridge MT5.');
             return;
@@ -609,13 +753,21 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           }
         }
       }
-      const nextStatus = await fetchMt5BridgeStatus(token);
+      const nextStatus = await fetchMt5BridgeStatus(authTok);
       setMt5BridgeStatus(nextStatus);
       setMt5BridgeError(null);
     } catch (err) {
+      if (err instanceof Mt5BridgeHttpError && err.status === 401) {
+        setMt5BridgeConnected(false);
+        setMt5BridgeToken('');
+        setMt5BridgeStatus(null);
+        setMt5BridgeError('Sesi bridge MT5 berakhir atau token diubah. Silakan hubungkan ulang.');
+        return;
+      }
       setMt5BridgeError(err instanceof Error ? err.message : 'Gagal sinkronisasi bridge MT5.');
     }
   }, [
+    mt5BridgeConnected,
     mt5BridgeToken,
     mt5BridgeAutoSend,
     smcSnrSnapshot,
@@ -629,7 +781,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   ]);
 
   useEffect(() => {
-    if (!mt5BridgeToken.trim()) {
+    if (!mt5BridgeConnected && !mt5BridgeToken.trim()) {
       mt5BridgeSentIdsRef.current.clear();
       return;
     }
@@ -638,7 +790,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       void runMt5BridgeSync();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [mt5BridgeToken, runMt5BridgeSync]);
+  }, [mt5BridgeConnected, mt5BridgeToken, runMt5BridgeSync]);
 
   // Standalone read-only Combined Profit HUD toggle & Capital/Dynamic Lot Simulation state
   const [combinedHudEnabled, setCombinedHudEnabled] = useState<boolean>(() =>
@@ -656,7 +808,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     saveVelaCapitalConfig(next);
     setCapitalConfig(next);
   }, []);
-  const [activeHudDetail, setActiveHudDetail] = useState<'smc' | 'snr' | 'total' | null>(null);
+  const [activeHudDetail, setActiveHudDetail] = useState<'smc' | 'snr' | 'crypto' | 'total' | null>(null);
   const [hudDockPos, setHudDockPos] = useState<HudDockPosition | null>(() => loadSavedHudDockPos());
   const [isHudDockDragging, setIsHudDockDragging] = useState<boolean>(false);
   const hudDockRef = useRef<HTMLDivElement | null>(null);
@@ -721,7 +873,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       setHudDockPos(clamped);
       saveHudDockPos(clamped);
     }
-  }, [activeHudDetail, smcSnrEnabled, snrSndEnabled, combinedHudEnabled, hudDockPos, clampHudDockPosition]);
+  }, [activeHudDetail, smcSnrEnabled, snrSndEnabled, cryptoVwapFibEnabled, combinedHudEnabled, hudDockPos, clampHudDockPosition]);
 
   useEffect(() => {
     const parentEl = hudDockRef.current?.parentElement;
@@ -1151,6 +1303,115 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     }
   };
 
+  // Standalone Crypto VWAP-Fib handlers (strictly isolated from Gold/Forex SMC & SNR)
+  const pushCryptoToAllCells = useCallback(
+    (enabled: boolean, settings: VelaCryptoVwapFibSettings, dismissed: string[]) => {
+      const ws = workspaceRef.current;
+      if (!ws) return;
+      ensureVelaCryptoVwapFibIndicatorRegistered();
+      cryptoRevisionRef.current += 1;
+      for (const cell of ws.cells()) {
+        syncCryptoVwapFibIndicatorOnChart(
+          cell.chart,
+          enabled,
+          settings,
+          dismissed,
+          cryptoRevisionRef.current
+        );
+      }
+
+      const activeChart = ws.active?.chart;
+      const activeTf = activeChart?.market?.timeframe ?? DEFAULT_CRYPTO_EXEC_TIMEFRAME;
+      if (enabled && !isCryptoExecTimeframe(activeTf) && !ws.replay.state.active) {
+        const cleanTicker = normalizeVelaTickerKey(
+          activeChart?.market?.symbol || initialVelaSymbol || 'BTCUSDT'
+        );
+        void readVelaHistoryBars(cleanTicker, DEFAULT_CRYPTO_EXEC_TIMEFRAME, Date.now(), feedPreference)
+          .then(async (bgBars) => {
+            const barsToEval =
+              bgBars.length >= 160 || !providerRef.current
+                ? bgBars
+                : await providerRef.current.ensureTimeframeHistoryHydrated(
+                    cleanTicker,
+                    DEFAULT_CRYPTO_EXEC_TIMEFRAME,
+                    false
+                  );
+            if (barsToEval.length >= 160) {
+              evaluateAndPublishBackgroundCryptoSnapshot({
+                bars: barsToEval,
+                ticker: cleanTicker,
+                timeframe: DEFAULT_CRYPTO_EXEC_TIMEFRAME,
+                settings,
+                dismissedIds: new Set(dismissed),
+              });
+            }
+          })
+          .catch(() => {
+            // background evaluation failure is non-fatal
+          });
+      }
+    },
+    [initialVelaSymbol, feedPreference]
+  );
+
+  const handleToggleCryptoVwapFib = () => {
+    const next = !cryptoVwapFibEnabled;
+    saveVelaCryptoVwapFibEnabled(next);
+    setCryptoVwapFibEnabled(next);
+    if (!next) setCryptoVwapFibSettingsOpen(false);
+    pushCryptoToAllCells(next, cryptoSettingsRef.current, cryptoDismissedIdsRef.current);
+  };
+
+  const handleCryptoSettingsChange = (next: VelaCryptoVwapFibSettings) => {
+    const normalized = normalizeVelaCryptoVwapFibSettings(next);
+    saveVelaCryptoVwapFibSettings(normalized);
+    setCryptoVwapFibSettings(normalized);
+    if (!cryptoEnabledRef.current) {
+      saveVelaCryptoVwapFibEnabled(true);
+      setCryptoVwapFibEnabled(true);
+    }
+    pushCryptoToAllCells(true, normalized, cryptoDismissedIdsRef.current);
+  };
+
+  const handleResetCryptoSettings = () => {
+    handleCryptoSettingsChange(DEFAULT_VELA_CRYPTO_VWAP_FIB_SETTINGS);
+  };
+
+  const handleDismissCryptoSignal = (signalId: string) => {
+    const next = Array.from(new Set([...cryptoDismissedIdsRef.current, signalId]));
+    saveDismissedVelaCryptoSignalIds(next);
+    setCryptoDismissedIds(next);
+    pushCryptoToAllCells(cryptoEnabledRef.current, cryptoSettingsRef.current, next);
+  };
+
+  const handleRestoreCryptoSignal = (signalId: string) => {
+    const next = cryptoDismissedIdsRef.current.filter((id) => id !== signalId);
+    saveDismissedVelaCryptoSignalIds(next);
+    setCryptoDismissedIds(next);
+    pushCryptoToAllCells(cryptoEnabledRef.current, cryptoSettingsRef.current, next);
+  };
+
+  const handleRestoreAllCryptoSignals = () => {
+    saveDismissedVelaCryptoSignalIds([]);
+    setCryptoDismissedIds([]);
+    pushCryptoToAllCells(cryptoEnabledRef.current, cryptoSettingsRef.current, []);
+  };
+
+  const handleConvertCryptoSignalToDrawing = (sig: VelaCryptoSignal) => {
+    const ws = workspaceRef.current;
+    if (!ws) return;
+    const targetCell = ws.cells()[0];
+    if (!targetCell) return;
+    const ok = convertVelaCryptoSignalToDrawing(
+      targetCell.chart,
+      sig,
+      cryptoSettingsRef.current
+    );
+    if (ok) {
+      handleDismissCryptoSignal(sig.id);
+    }
+  };
+
   const activeTicker = useMemo(
     () => normalizeVelaTickerKey(chartTicker || feedStatus?.ticker || initialVelaSymbol),
     [chartTicker, feedStatus?.ticker, initialVelaSymbol]
@@ -1365,6 +1626,15 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       setSnrSndEnabled(st.snrSndEnabled);
       setSnrSndSettings(st.snrSndSettings);
       setSnrDismissedIds(st.snrSndDismissedIds);
+      if (typeof st.cryptoVwapFibEnabled === 'boolean') {
+        setCryptoVwapFibEnabled(st.cryptoVwapFibEnabled);
+      }
+      if (st.cryptoVwapFibSettings) {
+        setCryptoVwapFibSettings(st.cryptoVwapFibSettings);
+      }
+      if (st.cryptoVwapFibDismissedIds) {
+        setCryptoDismissedIds(st.cryptoVwapFibDismissedIds);
+      }
       setCapitalConfig(st.capitalConfig);
       setSessionsEnabled(st.sessionsEnabled);
       setSessionSettings(st.sessionSettings);
@@ -1373,6 +1643,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       setM5Snapshot(null);
       setSnrSndSnapshot(null);
       setSnrM5Snapshot(null);
+      setCryptoSnapshot(null);
+      setCryptoBgSnapshot(null);
       await refreshHistorySummary();
       setReloadNonce((n) => n + 1);
       setMirrorStatus({
@@ -1649,6 +1921,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     ensureVelaSessionsIndicatorRegistered();
     ensureVelaSmcSnrIndicatorRegistered();
     ensureVelaSnrSndIndicatorRegistered();
+    ensureVelaCryptoVwapFibIndicatorRegistered();
 
     let disposed = false;
     let resizeObserver: ResizeObserver | null = null;
@@ -1703,6 +1976,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           setM5Snapshot(getLatestM5VelaSnapshot(nextSym));
           setSnrSndSnapshot(getLatestVelaSnrSndSnapshot(nextSym));
           setSnrM5Snapshot(getLatestM5VelaSnrSnapshot(nextSym));
+          setCryptoSnapshot(getLatestVelaCryptoVwapFibSnapshot(nextSym));
+          setCryptoBgSnapshot(getLatestBgVelaCryptoSnapshot(nextSym));
         }
       };
 
@@ -1733,6 +2008,24 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           .catch(() => {
             // background hydration errors are non-fatal
           });
+
+        if (cryptoEnabledRef.current) {
+          void provider
+            .ensureTimeframeHistoryHydrated(cleanTicker, DEFAULT_CRYPTO_EXEC_TIMEFRAME, forceTail)
+            .then((cryptoBars) => {
+              if (disposed || cryptoBars.length < 160) return;
+              evaluateAndPublishBackgroundCryptoSnapshot({
+                bars: cryptoBars,
+                ticker: cleanTicker,
+                timeframe: DEFAULT_CRYPTO_EXEC_TIMEFRAME,
+                settings: cryptoSettingsRef.current,
+                dismissedIds: new Set(cryptoDismissedIdsRef.current),
+              });
+            })
+            .catch(() => {
+              // background crypto M30 hydration errors are non-fatal
+            });
+        }
       };
 
       const wireCellLifecycle = (cellChart: Vela) => {
@@ -1767,6 +2060,13 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           snrDismissedIdsRef.current,
           snrSndRevisionRef.current
         );
+        syncCryptoVwapFibIndicatorOnChart(
+          cellChart,
+          cryptoEnabledRef.current,
+          cryptoSettingsRef.current,
+          cryptoDismissedIdsRef.current,
+          cryptoRevisionRef.current
+        );
 
         const syncToolbarStatesFromChart = () => {
           if (disposed) return;
@@ -1783,6 +2083,12 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               saveVelaSnrSndEnabled(hasSnr);
               setSnrSndEnabled(hasSnr);
               if (!hasSnr) setSnrSndSettingsOpen(false);
+            }
+            const hasCrypto = types.has(VELA_CRYPTO_VWAP_FIB_INDICATOR_TYPE);
+            if (hasCrypto !== cryptoEnabledRef.current) {
+              saveVelaCryptoVwapFibEnabled(hasCrypto);
+              setCryptoVwapFibEnabled(hasCrypto);
+              if (!hasCrypto) setCryptoVwapFibSettingsOpen(false);
             }
             const hasSess = types.has(VELA_SESSIONS_INDICATOR_TYPE);
             if (hasSess !== sessionsEnabledRef.current) {
@@ -1952,11 +2258,21 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
       setSnrM5Snapshot(snap);
     });
+    const unsubCryptoMain = subscribeVelaCryptoVwapFibSnapshot((snap) => {
+      if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
+      setCryptoSnapshot(snap);
+    });
+    const unsubCryptoBg = subscribeBgVelaCryptoVwapFibSnapshot((snap) => {
+      if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
+      setCryptoBgSnapshot(snap);
+    });
     return () => {
       unsubMain();
       unsubM5();
       unsubSnrMain();
       unsubSnrM5();
+      unsubCryptoMain();
+      unsubCryptoBg();
     };
   }, []);
 
@@ -1976,6 +2292,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       setM5Snapshot(getLatestM5VelaSnapshot(nextSym));
       setSnrSndSnapshot(getLatestVelaSnrSndSnapshot(nextSym));
       setSnrM5Snapshot(getLatestM5VelaSnrSnapshot(nextSym));
+      setCryptoSnapshot(getLatestVelaCryptoVwapFibSnapshot(nextSym));
+      setCryptoBgSnapshot(getLatestBgVelaCryptoSnapshot(nextSym));
     }
 
     const activeChart = workspaceRef.current?.active?.chart;
@@ -2504,6 +2822,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   setWorkspaceOptionsOpen(false);
                   setSessionSettingsOpen(false);
                   setSnrSndSettingsOpen(false);
+                  setCryptoVwapFibSettingsOpen(false);
+                  setMt5BridgePanelOpen(false);
                   setSmcSnrSettingsOpen((prev) => !prev);
                 }}
                 aria-label={tr('Pengaturan SMC & kelola sinyal', 'SMC settings & signal manager')}
@@ -2547,6 +2867,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   setWorkspaceOptionsOpen(false);
                   setSessionSettingsOpen(false);
                   setSmcSnrSettingsOpen(false);
+                  setCryptoVwapFibSettingsOpen(false);
+                  setMt5BridgePanelOpen(false);
                   setSnrSndSettingsOpen((prev) => !prev);
                 }}
                 aria-label={tr('Pengaturan SNR/SND & kelola sinyal', 'SNR/SND settings & signal manager')}
@@ -2556,6 +2878,51 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 )}
                 className={`inline-flex items-center justify-center h-full w-5 sm:w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
                   snrSndSettingsOpen
+                    ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
+                }`}
+              >
+                <Settings2 className="h-3 w-3 stroke-[1.75]" />
+              </button>
+            </div>
+
+            {/* Standalone Crypto VWAP + Fibonacci Golden Pocket Split Toggle + Settings */}
+            <div className="inline-flex items-center h-6 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden shrink-0">
+              <button
+                type="button"
+                data-testid="vela-crypto-vwap-fib-toggle"
+                onClick={handleToggleCryptoVwapFib}
+                title={tr(
+                  'Indikator khusus Crypto Binance Futures (M30 + HTF 4H, Daily VWAP + Fib Golden Pocket & Fee RT)',
+                  'Standalone Binance Futures Crypto indicator (M30 + 4H HTF, Daily VWAP + Fib Golden Pocket & RT Fee)'
+                )}
+                className={`inline-flex items-center gap-1 h-full px-1.5 sm:px-2 text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
+                  cryptoVwapFibEnabled
+                    ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                }`}
+              >
+                <Coins className="h-3 w-3 stroke-[1.75] shrink-0" />
+                <span>Crypto</span>
+              </button>
+              <button
+                type="button"
+                data-testid="vela-crypto-vwap-fib-settings-button"
+                onClick={() => {
+                  setWorkspaceOptionsOpen(false);
+                  setSessionSettingsOpen(false);
+                  setSmcSnrSettingsOpen(false);
+                  setSnrSndSettingsOpen(false);
+                  setMt5BridgePanelOpen(false);
+                  setCryptoVwapFibSettingsOpen((prev) => !prev);
+                }}
+                aria-label={tr('Pengaturan Crypto Binance VWAP-Fib & kelola sinyal', 'Crypto Binance VWAP-Fib settings & signal manager')}
+                title={tr(
+                  'Atur mode Limit/Market, Fee RT %, Modal USDT, Risk %, Leverage, Filter 4H & WR Crypto',
+                  'Configure Limit/Market mode, RT Fee %, Capital USDT, Risk %, Leverage, 4H filter & Crypto WR'
+                )}
+                className={`inline-flex items-center justify-center h-full w-5 sm:w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
+                  cryptoVwapFibSettingsOpen
                     ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
                     : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
                 }`}
@@ -2590,6 +2957,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   setWorkspaceOptionsOpen(false);
                   setSmcSnrSettingsOpen(false);
                   setSnrSndSettingsOpen(false);
+                  setCryptoVwapFibSettingsOpen(false);
+                  setMt5BridgePanelOpen(false);
                   setSessionSettingsOpen((prev) => !prev);
                 }}
                 aria-label={tr('Pengaturan kotak sesi', 'Session box settings')}
@@ -2613,8 +2982,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               data-testid="vela-combined-hud-toggle"
               onClick={handleToggleCombinedHud}
               title={tr(
-                'Tampilkan atau sembunyikan HUD Profit Gabungan (SMC + SNR)',
-                'Toggle standalone Combined Profit HUD (SMC + SNR)'
+                'Tampilkan atau sembunyikan HUD Profit Gabungan (SMC + SNR + Crypto)',
+                'Toggle standalone Combined Profit HUD (SMC + SNR + Crypto)'
               )}
               className={`inline-flex items-center gap-1 h-6 px-1.5 sm:px-2 rounded-lg border text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
                 combinedHudEnabled
@@ -2624,6 +2993,74 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
             >
               <Sigma className="h-3 w-3 stroke-[1.75] shrink-0" />
               <span>Total</span>
+            </button>
+
+            {/* MT5 Signal Bridge Live Status Indicator + Popover Trigger */}
+            <button
+              type="button"
+              data-testid="vela-mt5-bridge-button"
+              onClick={() => {
+                setWorkspaceOptionsOpen(false);
+                setSessionSettingsOpen(false);
+                setSmcSnrSettingsOpen(false);
+                setSnrSndSettingsOpen(false);
+                setCryptoVwapFibSettingsOpen(false);
+                setMt5BridgePanelOpen((prev) => !prev);
+              }}
+              aria-expanded={mt5BridgePanelOpen}
+              title={
+                mt5BridgeError
+                  ? `MT5 Bridge: ${mt5BridgeError}`
+                  : mt5BridgeConnected
+                    ? mt5BridgeStatus?.paused
+                      ? tr('MT5 Bridge: Dijeda', 'MT5 Bridge: Paused')
+                      : mt5BridgeStatus?.mt5Online
+                        ? tr(
+                            `MT5 Online (${mt5BridgeStatus.lastMt5Account ? `#${mt5BridgeStatus.lastMt5Account}` : 'Terhubung'})`,
+                            `MT5 Online (${mt5BridgeStatus.lastMt5Account ? `#${mt5BridgeStatus.lastMt5Account}` : 'Connected'})`
+                          )
+                        : tr('MT5 Bridge: App Siap · Menunggu EA MT5', 'MT5 Bridge: App Ready · Waiting MT5 EA')
+                    : tr('Hubungkan Signal Bridge ke MT5', 'Connect Signal Bridge to MT5')
+              }
+              className={`inline-flex items-center gap-1 h-6 px-1.5 sm:px-2 rounded-lg border text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
+                mt5BridgePanelOpen
+                  ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+                  : mt5BridgeError
+                    ? 'bg-white dark:bg-[#101318] border-[#E11D48]/50 text-[#E11D48] dark:text-[#E05260]'
+                    : mt5BridgeConnected && mt5BridgeStatus?.mt5Online && !mt5BridgeStatus?.paused
+                      ? 'bg-white dark:bg-[#101318] border-[#059669]/50 text-[#059669] dark:text-[#34D399]'
+                      : mt5BridgeConnected
+                        ? 'bg-white dark:bg-[#101318] border-[#1769E8]/50 text-[#1769E8] dark:text-[#60A5FA]'
+                        : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+              }`}
+            >
+              <span
+                className={`inline-block w-1.5 h-1.5 rounded-[2px] shrink-0 ${
+                  mt5BridgeError
+                    ? 'bg-[#E11D48]'
+                    : mt5BridgeConnected
+                      ? mt5BridgeStatus?.paused
+                        ? 'bg-[#D97706]'
+                        : mt5BridgeStatus?.mt5Online
+                          ? 'bg-[#059669]'
+                          : 'bg-[#1769E8]'
+                      : 'bg-[#94A3B8]'
+                }`}
+              />
+              <span>MT5</span>
+              {mt5BridgeConnected && (
+                <span className="hidden md:inline text-[9.5px] opacity-85">
+                  {mt5BridgeStatus?.paused
+                    ? tr('Jeda', 'Pause')
+                    : mt5BridgeStatus?.mt5Online
+                      ? 'Live'
+                      : mt5BridgeStatus?.workerConfig?.enabled
+                        ? '24/7'
+                        : mt5BridgeAutoSend
+                          ? tr('Siap', 'Ready')
+                          : 'Idle'}
+                </span>
+              )}
             </button>
 
             {/* Bar Replay Toggle (idle) or Pick Candle (during active Replay tools drawer) */}
@@ -2668,6 +3105,9 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               onClick={() => {
                 setSessionSettingsOpen(false);
                 setSmcSnrSettingsOpen(false);
+                setSnrSndSettingsOpen(false);
+                setCryptoVwapFibSettingsOpen(false);
+                setMt5BridgePanelOpen(false);
                 setWorkspaceOptionsOpen((prev) => !prev);
               }}
               aria-label={tr('Opsi Workspace Vela', 'Vela Workspace Options')}
@@ -2886,6 +3326,79 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
             isPickingCutPoint ? 'cursor-crosshair' : ''
           }`}
         />
+
+        {/* Dedicated MT5 Signal Bridge Popover */}
+        {mt5BridgePanelOpen && (
+          <div
+            data-testid="vela-mt5-bridge-popover"
+            role="dialog"
+            aria-label={tr('MT5 Signal Bridge', 'MT5 Signal Bridge')}
+            className="absolute top-2 right-2 z-30 w-[calc(100%-1rem)] max-w-[310px] rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_12px_32px_-8px_rgba(15,23,42,0.14)] dark:shadow-[0_16px_40px_-8px_rgba(0,0,0,0.7)] text-[#0F172A] dark:text-[#F2F4F7] text-xs select-none animate-in fade-in duration-150"
+          >
+            <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#E4E4E7] dark:border-[#20252D]">
+              <h4 className="text-[12.5px] font-semibold tracking-tight">
+                {tr('MT5 Signal Bridge', 'MT5 Signal Bridge')}
+              </h4>
+              <button
+                type="button"
+                onClick={() => setMt5BridgePanelOpen(false)}
+                aria-label={tr('Tutup panel MT5', 'Close MT5 panel')}
+                className="inline-flex items-center justify-center h-6 w-6 rounded-lg text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="p-3.5 max-h-[75vh] overflow-y-auto">
+              <Mt5BridgePanel
+                tr={tr}
+                config={mt5BridgeConfig}
+                configLoading={mt5BridgeConfigLoading}
+                onRefreshConfig={refreshMt5BridgeConfig}
+                connected={mt5BridgeConnected}
+                bridgeToken={mt5BridgeToken}
+                onConnected={(nextStatus, tok) => {
+                  if (tok) setMt5BridgeToken(tok);
+                  setMt5BridgeStatus(nextStatus);
+                  setMt5BridgeConnected(true);
+                  setMt5BridgeError(null);
+                  setMt5BridgeConfig((prev) => ({
+                    configured: true,
+                    envManaged: prev?.envManaged ?? nextStatus.envManaged,
+                    authenticated: true,
+                  }));
+                }}
+                onDisconnected={() => {
+                  handleMt5AutoSendChange(false);
+                  setMt5BridgeToken('');
+                  setMt5BridgeConnected(false);
+                  setMt5BridgeStatus(null);
+                  setMt5BridgeError(null);
+                }}
+                autoSend={mt5BridgeAutoSend}
+                onAutoSendChange={handleMt5AutoSendChange}
+                status={mt5BridgeStatus}
+                onStatusChange={setMt5BridgeStatus}
+                lastError={mt5BridgeError}
+                onErrorChange={setMt5BridgeError}
+                isReplayActive={Boolean(
+                  smcSnrSnapshot?.isReplay || snrSndSnapshot?.isReplay
+                )}
+                onManualSync={() => void runMt5BridgeSync()}
+                chartWorkerSnapshot={{
+                  ticker: chartTicker || 'XAUUSD',
+                  feedPreference,
+                  smcEnabled: smcSnrEnabled,
+                  snrEnabled: snrSndEnabled,
+                  smcSettings: smcSnrSettings,
+                  snrSettings: snrSndSettings,
+                  lotSize: smcSnrSettings.lotSize,
+                  tradingConfluenceMode: loadStoredTradingConfluenceMode(),
+                  mt5PriceOffset: loadStoredMt5PriceOffset(),
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         {/* Workspace Options Popover (Feed, Multi-Chart Layout, Renderer, Reload) */}
         {workspaceOptionsOpen && (
@@ -3339,19 +3852,30 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   )}
                 </div>
 
-                <Mt5BridgePanel
-                  tr={tr}
-                  bridgeToken={mt5BridgeToken}
-                  onTokenChange={setMt5BridgeToken}
-                  autoSend={mt5BridgeAutoSend}
-                  onAutoSendChange={setMt5BridgeAutoSend}
-                  status={mt5BridgeStatus}
-                  onStatusChange={setMt5BridgeStatus}
-                  lastError={mt5BridgeError}
-                  onErrorChange={setMt5BridgeError}
-                  isReplayActive={Boolean(smcSnrSnapshot?.isReplay || snrSndSnapshot?.isReplay)}
-                  onManualSync={() => void runMt5BridgeSync()}
-                />
+                <div className="pt-2 border-t border-[#E4E4E7]/70 dark:border-[#20252D]/80 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[10.5px] font-medium text-[#0F172A] dark:text-[#F2F4F7]">
+                      {tr('MT5 Signal Bridge', 'MT5 Signal Bridge')}
+                    </div>
+                    <div className="text-[9.5px] text-[#526071] dark:text-[#929BA9] truncate">
+                      {mt5BridgeConnected
+                        ? mt5BridgeStatus?.mt5Online
+                          ? tr('MT5 Online (Live)', 'MT5 Online (Live)')
+                          : tr('App Siap · Menunggu MT5', 'App Ready · Waiting MT5')
+                        : tr('Belum terhubung', 'Disconnected')}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkspaceOptionsOpen(false);
+                      setMt5BridgePanelOpen(true);
+                    }}
+                    className="h-7 px-2.5 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#161A22] hover:bg-[#F4F4F5] dark:hover:bg-[#1D222C] text-[10.5px] font-medium text-[#0F172A] dark:text-[#F2F4F7] cursor-pointer shrink-0"
+                  >
+                    {tr('Kelola MT5', 'Manage MT5')}
+                  </button>
+                </div>
               </div>
 
               {/* Reload Action */}
@@ -3392,6 +3916,16 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               ? snrM5Snapshot
               : snrSndSnapshot;
 
+          const cryptoHudSnapshot =
+            cryptoSnapshot &&
+            !cryptoSnapshot.isCryptoExecTf &&
+            !cryptoSnapshot.isReplay &&
+            cryptoBgSnapshot &&
+            normalizeVelaTickerKey(cryptoBgSnapshot.ticker) ===
+              normalizeVelaTickerKey(cryptoSnapshot.ticker)
+              ? cryptoBgSnapshot
+              : cryptoSnapshot;
+
           const smcTargetLabel =
             smcSnrSettings.defaultTarget === 'TP1'
               ? 'TP1'
@@ -3406,23 +3940,40 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 ? 'TP Max'
                 : 'TP2';
 
+          const cryptoTargetLabel =
+            cryptoVwapFibSettings.defaultTarget === 'TP1'
+              ? 'TP1'
+              : cryptoVwapFibSettings.defaultTarget === 'TP_MAX'
+                ? 'TP3'
+                : 'TP2';
+
           const canShowSmcHud = Boolean(
             smcSnrEnabled && smcSnrSettings.showWrHud && hudSnapshot && !initError
           );
           const canShowSnrHud = Boolean(
             snrSndEnabled && snrSndSettings.showWrHud && snrHudSnapshot && !initError
           );
+          const canShowCryptoHud = Boolean(
+            cryptoVwapFibEnabled &&
+              cryptoVwapFibSettings.showWrHud &&
+              cryptoHudSnapshot &&
+              cryptoHudSnapshot.isSupportedTicker &&
+              !initError
+          );
           const canShowTotalHud = Boolean(
-            combinedHudEnabled && (smcSnrEnabled || snrSndEnabled) && !initError
+            combinedHudEnabled &&
+              (smcSnrEnabled || snrSndEnabled || (cryptoVwapFibEnabled && canShowCryptoHud)) &&
+              !initError
           );
           const effectiveHudDetail =
             (activeHudDetail === 'smc' && canShowSmcHud) ||
             (activeHudDetail === 'snr' && canShowSnrHud) ||
+            (activeHudDetail === 'crypto' && canShowCryptoHud) ||
             (activeHudDetail === 'total' && canShowTotalHud)
               ? activeHudDetail
               : null;
 
-          const toggleHud = (id: 'smc' | 'snr' | 'total') => {
+          const toggleHud = (id: 'smc' | 'snr' | 'crypto' | 'total') => {
             if (hudDockJustDraggedRef.current) return;
             setActiveHudDetail((prev) => (prev === id ? null : id));
           };
@@ -3466,6 +4017,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                       setWorkspaceOptionsOpen(false);
                       setSessionSettingsOpen(false);
                       setSnrSndSettingsOpen(false);
+                      setCryptoVwapFibSettingsOpen(false);
                       setSmcSnrSettingsOpen(true);
                     }}
                   />
@@ -3496,7 +4048,45 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                       setWorkspaceOptionsOpen(false);
                       setSessionSettingsOpen(false);
                       setSmcSnrSettingsOpen(false);
+                      setCryptoVwapFibSettingsOpen(false);
                       setSnrSndSettingsOpen(true);
+                    }}
+                  />
+                </div>
+              )}
+
+              {effectiveHudDetail === 'crypto' && cryptoHudSnapshot && (
+                <div className="pointer-events-auto">
+                  <VelaCryptoWinRateHud
+                    viewMode="detail"
+                    isExpanded
+                    onToggleExpanded={() => setActiveHudDetail(null)}
+                    snapshot={cryptoHudSnapshot}
+                    settings={cryptoVwapFibSettings}
+                    defaultTargetLabel={cryptoTargetLabel}
+                    accountCapitalUsdt={cryptoVwapFibSettings.accountCapitalUsdt}
+                    riskPercent={cryptoVwapFibSettings.riskPercent}
+                    showNetUsdt={cryptoVwapFibSettings.showNetUsdt}
+                    replayWrMode={cryptoVwapFibSettings.replayWrMode}
+                    isEn={isEn}
+                    onPatchSettings={(patch) =>
+                      handleCryptoSettingsChange({ ...cryptoVwapFibSettings, ...patch })
+                    }
+                    onChangeReplayWrMode={(mode) =>
+                      handleCryptoSettingsChange({ ...cryptoVwapFibSettings, replayWrMode: mode })
+                    }
+                    onChangeCapitalUsdt={(accountCapitalUsdt) =>
+                      handleCryptoSettingsChange({ ...cryptoVwapFibSettings, accountCapitalUsdt })
+                    }
+                    onChangeRiskPercent={(riskPercent) =>
+                      handleCryptoSettingsChange({ ...cryptoVwapFibSettings, riskPercent })
+                    }
+                    onOpenSignalManager={() => {
+                      setWorkspaceOptionsOpen(false);
+                      setSessionSettingsOpen(false);
+                      setSmcSnrSettingsOpen(false);
+                      setSnrSndSettingsOpen(false);
+                      setCryptoVwapFibSettingsOpen(true);
                     }}
                   />
                 </div>
@@ -3520,6 +4110,15 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     snrReplayWrMode={snrSndSettings.replayWrMode}
                     snrTargetLabel={snrTargetLabel}
                     snrLotSize={snrSndSettings.lotSize}
+                    cryptoEnabled={cryptoVwapFibEnabled}
+                    cryptoSnapshot={cryptoHudSnapshot}
+                    cryptoReplayWrMode={cryptoVwapFibSettings.replayWrMode}
+                    cryptoTargetLabel={cryptoTargetLabel}
+                    cryptoSizingLabel={
+                      cryptoVwapFibSettings.sizingMode === 'MARGIN_LEVERAGE'
+                        ? `${cryptoVwapFibSettings.marginOpenPct}%·${cryptoVwapFibSettings.maxLeverage}x`
+                        : `${cryptoVwapFibSettings.riskPercent}%R`
+                    }
                     capitalConfig={capitalConfig}
                     onChangeCapitalConfig={handleCapitalConfigChange}
                     isEn={isEn}
@@ -3576,6 +4175,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     setWorkspaceOptionsOpen(false);
                     setSessionSettingsOpen(false);
                     setSnrSndSettingsOpen(false);
+                    setCryptoVwapFibSettingsOpen(false);
                     setSmcSnrSettingsOpen(true);
                   }}
                 />
@@ -3604,7 +4204,43 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     setWorkspaceOptionsOpen(false);
                     setSessionSettingsOpen(false);
                     setSmcSnrSettingsOpen(false);
+                    setCryptoVwapFibSettingsOpen(false);
                     setSnrSndSettingsOpen(true);
+                  }}
+                />
+              )}
+
+              {canShowCryptoHud && cryptoHudSnapshot && (
+                <VelaCryptoWinRateHud
+                  viewMode="pill"
+                  isExpanded={effectiveHudDetail === 'crypto'}
+                  onToggleExpanded={() => toggleHud('crypto')}
+                  snapshot={cryptoHudSnapshot}
+                  settings={cryptoVwapFibSettings}
+                  defaultTargetLabel={cryptoTargetLabel}
+                  accountCapitalUsdt={cryptoVwapFibSettings.accountCapitalUsdt}
+                  riskPercent={cryptoVwapFibSettings.riskPercent}
+                  showNetUsdt={cryptoVwapFibSettings.showNetUsdt}
+                  replayWrMode={cryptoVwapFibSettings.replayWrMode}
+                  isEn={isEn}
+                  onPatchSettings={(patch) =>
+                    handleCryptoSettingsChange({ ...cryptoVwapFibSettings, ...patch })
+                  }
+                  onChangeReplayWrMode={(mode) =>
+                    handleCryptoSettingsChange({ ...cryptoVwapFibSettings, replayWrMode: mode })
+                  }
+                  onChangeCapitalUsdt={(accountCapitalUsdt) =>
+                    handleCryptoSettingsChange({ ...cryptoVwapFibSettings, accountCapitalUsdt })
+                  }
+                  onChangeRiskPercent={(riskPercent) =>
+                    handleCryptoSettingsChange({ ...cryptoVwapFibSettings, riskPercent })
+                  }
+                  onOpenSignalManager={() => {
+                    setWorkspaceOptionsOpen(false);
+                    setSessionSettingsOpen(false);
+                    setSmcSnrSettingsOpen(false);
+                    setSnrSndSettingsOpen(false);
+                    setCryptoVwapFibSettingsOpen(true);
                   }}
                 />
               )}
@@ -3626,6 +4262,15 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   snrReplayWrMode={snrSndSettings.replayWrMode}
                   snrTargetLabel={snrTargetLabel}
                   snrLotSize={snrSndSettings.lotSize}
+                  cryptoEnabled={cryptoVwapFibEnabled}
+                  cryptoSnapshot={cryptoHudSnapshot}
+                  cryptoReplayWrMode={cryptoVwapFibSettings.replayWrMode}
+                  cryptoTargetLabel={cryptoTargetLabel}
+                  cryptoSizingLabel={
+                    cryptoVwapFibSettings.sizingMode === 'MARGIN_LEVERAGE'
+                      ? `${cryptoVwapFibSettings.marginOpenPct}%·${cryptoVwapFibSettings.maxLeverage}x`
+                      : `${cryptoVwapFibSettings.riskPercent}%R`
+                  }
                   capitalConfig={capitalConfig}
                   onChangeCapitalConfig={handleCapitalConfigChange}
                   isEn={isEn}
@@ -3650,7 +4295,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
 
           return (
             <>
-              {(canShowSmcHud || canShowSnrHud || canShowTotalHud) && (
+              {(canShowSmcHud || canShowSnrHud || canShowCryptoHud || canShowTotalHud) && (
                 <div
                   ref={hudDockRef}
                   data-testid="vela-hud-dock"
@@ -3700,6 +4345,22 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   onRestoreAllSignals={handleRestoreAllSnrSignals}
                   onConvertToDrawing={handleConvertSnrSignalToDrawing}
                   onClose={() => setSnrSndSettingsOpen(false)}
+                />
+              )}
+
+              {cryptoVwapFibSettingsOpen && (
+                <VelaCryptoVwapFibSettingsPopover
+                  settings={cryptoVwapFibSettings}
+                  snapshot={cryptoHudSnapshot}
+                  activeTicker={activeTicker}
+                  isEn={isEn}
+                  onChange={handleCryptoSettingsChange}
+                  onReset={handleResetCryptoSettings}
+                  onDismissSignal={handleDismissCryptoSignal}
+                  onRestoreSignal={handleRestoreCryptoSignal}
+                  onRestoreAllSignals={handleRestoreAllCryptoSignals}
+                  onConvertToDrawing={handleConvertCryptoSignalToDrawing}
+                  onClose={() => setCryptoVwapFibSettingsOpen(false)}
                 />
               )}
             </>

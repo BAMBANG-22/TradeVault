@@ -65,6 +65,16 @@ import {
   saveVelaSnrSndSettings,
   type VelaSnrSndSettings,
 } from './velaSnrSndIndicator';
+import {
+  loadDismissedVelaCryptoSignalIds,
+  loadVelaCryptoVwapFibEnabled,
+  loadVelaCryptoVwapFibSettings,
+  normalizeVelaCryptoVwapFibSettings,
+  saveDismissedVelaCryptoSignalIds,
+  saveVelaCryptoVwapFibEnabled,
+  saveVelaCryptoVwapFibSettings,
+  type VelaCryptoVwapFibSettings,
+} from './velaCryptoVwapFibIndicator';
 
 const SNAPSHOT_MAGIC = 'TRADEVAULT_VELA_MIRROR';
 const SNAPSHOT_VERSION = 1;
@@ -91,6 +101,9 @@ export interface VelaDeviceMirrorSettings {
   snrSndEnabled: boolean;
   snrSndSettings: VelaSnrSndSettings;
   snrSndDismissedIds: string[];
+  cryptoVwapFibEnabled?: boolean;
+  cryptoVwapFibSettings?: VelaCryptoVwapFibSettings;
+  cryptoVwapFibDismissedIds?: string[];
   capitalConfig: VelaCapitalConfig;
   sessionsEnabled: boolean;
   sessionSettings: VelaSessionSettings;
@@ -322,6 +335,9 @@ export async function exportVelaDeviceMirror(params: {
       snrSndEnabled: loadVelaSnrSndEnabled(),
       snrSndSettings: loadVelaSnrSndSettings(),
       snrSndDismissedIds: loadDismissedVelaSnrSignalIds(),
+      cryptoVwapFibEnabled: loadVelaCryptoVwapFibEnabled(),
+      cryptoVwapFibSettings: loadVelaCryptoVwapFibSettings(),
+      cryptoVwapFibDismissedIds: loadDismissedVelaCryptoSignalIds(),
       capitalConfig: readLocalCapitalConfig(),
       sessionsEnabled: readLocalBool(VELA_SESSIONS_ENABLED_KEY, true),
       sessionSettings: readLocalSessionSettings(),
@@ -405,6 +421,11 @@ function validateMirrorPayload(raw: unknown): VelaDeviceMirrorPayload {
       (rawSettings.snrSndSettings as Record<string, unknown>) ?? null
     ),
     snrSndDismissedIds: sanitizeDismissedIds(rawSettings.snrSndDismissedIds),
+    cryptoVwapFibEnabled: rawSettings.cryptoVwapFibEnabled === true,
+    cryptoVwapFibSettings: normalizeVelaCryptoVwapFibSettings(
+      (rawSettings.cryptoVwapFibSettings as Record<string, unknown>) ?? null
+    ),
+    cryptoVwapFibDismissedIds: sanitizeDismissedIds(rawSettings.cryptoVwapFibDismissedIds),
     capitalConfig: normalizeVelaCapitalConfig(
       (rawSettings.capitalConfig as Record<string, unknown>) ?? null
     ),
@@ -496,6 +517,15 @@ export async function importVelaDeviceMirrorFile(file: File): Promise<ImportMirr
   saveVelaSnrSndEnabled(st.snrSndEnabled);
   saveVelaSnrSndSettings(st.snrSndSettings);
   saveDismissedVelaSnrSignalIds(st.snrSndDismissedIds);
+  if (typeof st.cryptoVwapFibEnabled === 'boolean') {
+    saveVelaCryptoVwapFibEnabled(st.cryptoVwapFibEnabled);
+  }
+  if (st.cryptoVwapFibSettings) {
+    saveVelaCryptoVwapFibSettings(st.cryptoVwapFibSettings);
+  }
+  if (st.cryptoVwapFibDismissedIds) {
+    saveDismissedVelaCryptoSignalIds(st.cryptoVwapFibDismissedIds);
+  }
   saveVelaCapitalConfig(st.capitalConfig);
 
   if (typeof window !== 'undefined') {

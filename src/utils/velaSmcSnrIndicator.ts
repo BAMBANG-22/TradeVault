@@ -823,12 +823,15 @@ export function formatUsdProfit(amount: number, includePlusSign = true): string 
 
 function getPricePipUnit(ticker: string, price: number): number {
   const clean = normalizeVelaTickerKey(ticker);
-  if (clean.includes('XAU') || clean.includes('GOLD')) return 0.1; // 1 pip = $0.10 on XAUUSD
+  if (clean.includes('XAU') || clean.includes('GOLD') || clean.includes('PAXG')) return 0.1; // 1 pip = $0.10 on XAUUSD
   if (clean.includes('XAG') || clean.includes('SILVER')) return 0.01; // 1 pip = $0.01 on XAGUSD
   if (clean.includes('JPY')) return 0.01;
   if (clean.includes('BTC') || clean.includes('US30') || clean.includes('NAS') || clean.includes('US100') || clean.includes('SPX')) return 1.0;
   if (clean.includes('ETH')) return 0.1;
   if (clean.includes('SOL')) return 0.01;
+  if (clean.includes('BNB') || clean.includes('LTC') || clean.includes('AVAX') || clean.includes('LINK')) {
+    return price >= 100 ? 0.1 : 0.01;
+  }
   if (clean.includes('IDR')) return 1.0;
   if (price > 500) return 0.1;
   if (price > 20) return 0.01;
@@ -913,7 +916,7 @@ export function getPairScalpingProfile(ticker: string, samplePrice?: number): Pa
   const pipUnit = getPricePipUnit(clean, refPrice);
   const decimals = getPriceDecimals(clean, refPrice);
 
-  if (clean.includes('XAU') || clean.includes('GOLD')) {
+  if (clean.includes('XAU') || clean.includes('GOLD') || clean.includes('PAXG')) {
     return {
       ticker: clean,
       assetClass: 'GOLD',
@@ -966,53 +969,85 @@ export function getPairScalpingProfile(ticker: string, samplePrice?: number): Pa
   }
 
   if (clean.includes('BTC')) {
+    const minSlPips = Math.max(90, Math.round((refPrice * 0.0018) / pipUnit));
+    const baseCanonicalMaxSlPips = Math.max(minSlPips + 140, Math.round((refPrice * 0.0062) / pipUnit));
+    const defaultMaxSlPips = Math.max(baseCanonicalMaxSlPips + 60, Math.round((refPrice * 0.0075) / pipUnit));
     return {
       ticker: clean,
       assetClass: 'CRYPTO_BTC',
       pipUnit,
       decimals,
       is24x7: true,
-      minSlPips: 110,
-      baseCanonicalMaxSlPips: 360,
-      defaultMaxSlPips: 460,
-      minHealthyAtrUsd: Math.max(14, refPrice * 0.00028),
-      bufferMinPips: 15,
-      bufferMaxPips: 45,
-      obEdgePadPips: 15,
+      minSlPips,
+      baseCanonicalMaxSlPips,
+      defaultMaxSlPips,
+      minHealthyAtrUsd: Math.max(12, refPrice * 0.00028),
+      bufferMinPips: Math.max(12, Math.round((refPrice * 0.0003) / pipUnit)),
+      bufferMaxPips: Math.max(40, Math.round((refPrice * 0.0009) / pipUnit)),
+      obEdgePadPips: Math.max(12, Math.round((refPrice * 0.0003) / pipUnit)),
     };
   }
 
   if (clean.includes('ETH')) {
+    const minSlPips = Math.max(35, Math.round((refPrice * 0.0020) / pipUnit));
+    const baseCanonicalMaxSlPips = Math.max(minSlPips + 70, Math.round((refPrice * 0.0065) / pipUnit));
+    const defaultMaxSlPips = Math.max(baseCanonicalMaxSlPips + 40, Math.round((refPrice * 0.0080) / pipUnit));
     return {
       ticker: clean,
       assetClass: 'CRYPTO_ALT',
       pipUnit,
       decimals,
       is24x7: true,
-      minSlPips: 55,
-      baseCanonicalMaxSlPips: 190,
-      defaultMaxSlPips: 240,
-      minHealthyAtrUsd: Math.max(1.0, refPrice * 0.00032),
-      bufferMinPips: 8,
-      bufferMaxPips: 25,
-      obEdgePadPips: 8,
+      minSlPips,
+      baseCanonicalMaxSlPips,
+      defaultMaxSlPips,
+      minHealthyAtrUsd: Math.max(0.8, refPrice * 0.00032),
+      bufferMinPips: Math.max(6, Math.round((refPrice * 0.00035) / pipUnit)),
+      bufferMaxPips: Math.max(20, Math.round((refPrice * 0.0010) / pipUnit)),
+      obEdgePadPips: Math.max(6, Math.round((refPrice * 0.00035) / pipUnit)),
     };
   }
 
-  if (clean.includes('SOL')) {
+  const isOtherCrypto =
+    clean.includes('SOL') ||
+    clean.includes('BNB') ||
+    clean.includes('XRP') ||
+    clean.includes('DOGE') ||
+    clean.includes('ADA') ||
+    clean.includes('AVAX') ||
+    clean.includes('LINK') ||
+    clean.includes('DOT') ||
+    clean.includes('MATIC') ||
+    clean.includes('PEPE') ||
+    clean.includes('SHIB') ||
+    clean.includes('SUI') ||
+    clean.includes('TON') ||
+    clean.includes('TRX') ||
+    clean.includes('LTC') ||
+    clean.includes('NEAR') ||
+    clean.includes('APT') ||
+    clean.includes('ARB') ||
+    clean.includes('OP') ||
+    clean.includes('INJ') ||
+    clean.includes('USDT');
+
+  if (isOtherCrypto) {
+    const minSlPips = Math.max(25, Math.round((refPrice * 0.0022) / pipUnit));
+    const baseCanonicalMaxSlPips = Math.max(minSlPips + 60, Math.round((refPrice * 0.0068) / pipUnit));
+    const defaultMaxSlPips = Math.max(baseCanonicalMaxSlPips + 30, Math.round((refPrice * 0.0085) / pipUnit));
     return {
       ticker: clean,
       assetClass: 'CRYPTO_ALT',
       pipUnit,
       decimals,
       is24x7: true,
-      minSlPips: 45,
-      baseCanonicalMaxSlPips: 150,
-      defaultMaxSlPips: 200,
-      minHealthyAtrUsd: Math.max(0.06, refPrice * 0.00035),
-      bufferMinPips: 6,
-      bufferMaxPips: 20,
-      obEdgePadPips: 6,
+      minSlPips,
+      baseCanonicalMaxSlPips,
+      defaultMaxSlPips,
+      minHealthyAtrUsd: Math.max(0.0001, refPrice * 0.00035),
+      bufferMinPips: Math.max(4, Math.round((refPrice * 0.0004) / pipUnit)),
+      bufferMaxPips: Math.max(15, Math.round((refPrice * 0.0011) / pipUnit)),
+      obEdgePadPips: Math.max(4, Math.round((refPrice * 0.0004) / pipUnit)),
     };
   }
 
@@ -3515,6 +3550,7 @@ export function evaluateVelaSmcSnrWalkForward(params: {
   };
 
   let m5ConfluenceAll: ConfluenceCandle[] = [];
+
   if (scalpingTf) {
     const m15Data = buildIncrementalM15Data(
       bars,
@@ -3918,7 +3954,8 @@ export function evaluateVelaSmcSnrWalkForward(params: {
 
         if (!tier) continue;
 
-        const entry = roundP(tier === 'A_PLUS' ? (bar.open + bar.close) / 2 : bar.close);
+        const useConfirmationEntry = tier !== 'A_PLUS';
+        const entry = roundP(useConfirmationEntry ? bar.close : (bar.open + bar.close) / 2);
         const stopAnchor = isBuy ? minLow3 : maxHigh3;
         const buffer = Math.max(
           pipUnit * pairProfile.bufferMinPips,
@@ -3971,7 +4008,7 @@ export function evaluateVelaSmcSnrWalkForward(params: {
           sourceTfLabel: 'M5',
           createdBarIndex: globalIdx,
           createdTimeMs: bar.time,
-          isConfirmationEntry: tier !== 'A_PLUS',
+          isConfirmationEntry: useConfirmationEntry,
           entry,
           stopLoss,
           tp1,
@@ -3985,7 +4022,7 @@ export function evaluateVelaSmcSnrWalkForward(params: {
       }
 
       if (chosenCandidate) {
-        // Canonical sequential lock ALWAYS uses TP2 + Auto-BE=true so toggling TP1/TP2/TP Max, Auto-BE,
+        // Canonical sequential lock ALWAYS uses TP2 (+ Auto-BE on FX/Gold) so toggling TP1/TP2/TP Max, Auto-BE,
         // or Tier visibility filters NEVER shifts or replaces which setups were detected on the chart!
         const canonicalLock = evaluateSignalLifecycleOnBars(
           chosenCandidate,

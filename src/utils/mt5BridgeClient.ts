@@ -3,11 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Client helper for TradeVault Option 2: App (Master) -> Server Queue -> MT5 Bridge Executor EA.
- * - Security: Bridge token is held strictly in JS/React memory (never saved to localStorage/sessionStorage).
+ * - Security: Auth token is held strictly in JS/React memory (never saved to localStorage/sessionStorage);
+ *   browser/WebView continuity across reloads uses an HttpOnly signed session cookie.
  * - Safety: Never publishes Replay signals or stale historical signals (> 18 min old).
  */
 
-import { getApiEndpointCandidates } from './apiConfig';
+import { CapacitorHttp } from '@capacitor/core';
+import {
+  getEnvStandaloneBackendUrl,
+  getStoredStandaloneBackendUrl,
+  isNativeAndroidOrIos,
+  sanitizeBackendBaseUrl,
+} from './apiConfig';
 import {
   normalizeVelaTickerKey,
   type VelaSmcSnrSnapshot,
@@ -18,12 +25,13 @@ import type { VelaSnrSndSettings, VelaSnrSndSnapshot } from './velaSnrSndIndicat
 export interface Mt5BridgeConfigInfo {
   configured: boolean;
   envManaged: boolean;
+  authenticated: boolean;
 }
 
 export interface Mt5BridgeSignalSummary {
   id: string;
   symbol: string;
-  engine: 'SMC' | 'SNR';
+  engine: 'SMC' | 'SNR' | 'CRYPTO';
   direction: 'BUY' | 'SELL';
   orderKind: 'MARKET' | 'LIMIT';
   tier: string;
@@ -43,10 +51,49 @@ export interface Mt5BridgeSignalSummary {
   ackedAtMs: number | null;
 }
 
+export interface Mt5BridgeWorkerConfigInfo {
+  enabled: boolean;
+  symbols: string[];
+  feedPreference: 'twelvedata' | 'binance';
+  smcEnabled: boolean;
+  snrEnabled: boolean;
+  cryptoEnabled?: boolean;
+  lotSize: number;
+  pollIntervalSec: number;
+  tradingConfluenceMode: 'SCALP' | 'SWING';
+  mt5PriceOffset: number;
+  smcSettings: VelaSmcSnrSettings;
+  snrSettings: VelaSnrSndSettings;
+  cryptoSettings?: Record<string, unknown>;
+}
+
+export interface Mt5BridgeWorkerStatusInfo {
+  enabled: boolean;
+  running: boolean;
+  inFlight: boolean;
+  symbols: string[];
+  feedPreference: 'twelvedata' | 'binance';
+  smcEnabled: boolean;
+  snrEnabled: boolean;
+  cryptoEnabled?: boolean;
+  lotSize: number;
+  pollIntervalSec: number;
+  twelveDataKeyConfigured: boolean;
+  lastRunAtMs: number | null;
+  lastSuccessAtMs: number | null;
+  lastError: string | null;
+  lastSourceUsed: string | null;
+  barCountsBySymbol: Record<string, number>;
+  lastBarTimeBySymbol: Record<string, number | null>;
+  detectedLiveSignals: number;
+  enqueuedTotal: number;
+}
+
 export interface Mt5BridgeStatusPayload {
   success: boolean;
   configured: boolean;
   envManaged: boolean;
+  authenticated?: boolean;
   paused: boolean;
   mt5Online: boolean;
   lastMt5PollMs: number | null;
@@ -60,13 +107,15 @@ export interface Mt5BridgeStatusPayload {
     failed: number;
   };
   recentSignals: Mt5BridgeSignalSummary[];
+  workerConfig?: Mt5BridgeWorkerConfigInfo;
+  workerStatus?: Mt5BridgeWorkerStatusInfo;
   error?: string;
 }
 
 export interface Mt5BridgeOutboundSignal {
   id: string;
   symbol: string;
-  engine: 'SMC' | 'SNR';
+  engine: 'SMC' | 'SNR' | 'CRYPTO';
   direction: 'BUY' | 'SELL';
   orderKind: 'MARKET' | 'LIMIT';
   tier: string;
@@ -86,100 +135,369 @@ export interface Mt5BridgeOutboundSignal {
 }
 
 const MAX_PUBLISH_AGE_MS = 18 * 60_000;
+const BRIDGE_SERVER_URL_STORAGE_KEY = 'tradevault_mt5_bridge_server_url_v1';
+const BRIDGE_AUTO_SEND_STORAGE_KEY = 'tradevault_mt5_bridge_auto_send_v1';
 
-function resolveBridgeBaseUrl(): string {
-  const candidates = getApiEndpointCandidates('/api/mt5-bridge/config');
-  // Prefer same-origin or configured backend; never send bridge signals to Supabase Edge fallback
-  const localOrCustom = candidates.find((u) => !u.includes('/functions/v1/'));
-  if (!localOrCustom) return '/api/mt5-bridge/config';
-  return localOrCustom;
+export function sanitizeBridgeServerUrl(rawUrl: string | null | undefined): string {
+  const base = sanitizeBackendBaseUrl(rawUrl);
+  if (!base) return '';
+  if (base.includes('/functions/v1/')) return '';
+  return base.replace(/\/api\/mt5-bridge(?:\/.*)?$/i, '').replace(/\/+$/, '');
 }
 
-function buildBridgeUrl(subPath: string): string {
-  const cfgUrl = resolveBridgeBaseUrl();
-  return cfgUrl.replace(/\/api\/mt5-bridge\/config$/, `/api/mt5-bridge${subPath}`);
+export function getMt5BridgeServerUrlOverride(): string {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return '';
+  try {
+    return sanitizeBridgeServerUrl(window.localStorage.getItem(BRIDGE_SERVER_URL_STORAGE_KEY));
+  } catch {
+    return '';
+  }
+}
+
+export function saveMt5BridgeServerUrl(rawUrl: string): string {
+  const clean = sanitizeBridgeServerUrl(rawUrl);
+  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+    try {
+      if (clean) {
+        window.localStorage.setItem(BRIDGE_SERVER_URL_STORAGE_KEY, clean);
+      } else {
+        window.localStorage.removeItem(BRIDGE_SERVER_URL_STORAGE_KEY);
+      }
+    } catch {
+      // ignore localStorage failure
+    }
+  }
+  return clean;
+}
+
+export function clearMt5BridgeServerUrl(): void {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
+  try {
+    window.localStorage.removeItem(BRIDGE_SERVER_URL_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function loadMt5BridgeAutoSend(): boolean {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(BRIDGE_AUTO_SEND_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function saveMt5BridgeAutoSend(enabled: boolean): boolean {
+  const val = Boolean(enabled);
+  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+    try {
+      window.localStorage.setItem(BRIDGE_AUTO_SEND_STORAGE_KEY, val ? 'true' : 'false');
+    } catch {
+      // ignore
+    }
+  }
+  return val;
+}
+
+export function isEphemeralAiStudioHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = (window.location?.hostname || '').toLowerCase();
+  return (
+    host.startsWith('ais-dev-') ||
+    host.startsWith('ais-pre-') ||
+    host.endsWith('.scf.usercontent.goog') ||
+    host.includes('aistudio.google.com')
+  );
+}
+
+/**
+ * Resolves the bridge origin (empty string means relative same-origin on Web).
+ * Returns `null` when inside native Capacitor APK with no Bridge Server URL configured.
+ */
+export function resolveMt5BridgeOrigin(): { origin: string; isCustom: boolean; missingForApk: boolean } {
+  const bridgeOverride = getMt5BridgeServerUrlOverride();
+  if (bridgeOverride) {
+    return { origin: bridgeOverride, isCustom: true, missingForApk: false };
+  }
+
+  const standaloneStored = sanitizeBridgeServerUrl(getStoredStandaloneBackendUrl());
+  if (standaloneStored) {
+    return { origin: standaloneStored, isCustom: true, missingForApk: false };
+  }
+
+  const standaloneEnv = sanitizeBridgeServerUrl(getEnvStandaloneBackendUrl());
+  if (standaloneEnv) {
+    return { origin: standaloneEnv, isCustom: true, missingForApk: false };
+  }
+
+  if (isNativeAndroidOrIos()) {
+    return { origin: '', isCustom: false, missingForApk: true };
+  }
+
+  return {
+    origin: typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '',
+    isCustom: false,
+    missingForApk: false,
+  };
 }
 
 export function getMt5BridgeServerOrigin(): string {
-  const url = buildBridgeUrl('');
-  if (url.startsWith('http://') || url.startsWith('https://')) {
-    return url.replace(/\/api\/mt5-bridge$/, '');
-  }
-  if (typeof window !== 'undefined' && window.location?.origin) {
-    return window.location.origin;
-  }
-  return '';
+  return resolveMt5BridgeOrigin().origin;
 }
 
-function buildAuthHeaders(token: string): Record<string, string> {
-  return {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token.trim()}`,
+function buildBridgeUrl(subPath: string): string {
+  const resolved = resolveMt5BridgeOrigin();
+  if (resolved.missingForApk) {
+    throw new Error(
+      'URL Server Bridge belum diatur. Tempel URL server TradeVault (PC/VPS/Tunnel) agar APK bisa terhubung ke MT5.'
+    );
+  }
+  const normalizedSub = subPath.startsWith('/') ? subPath : `/${subPath}`;
+  if (resolved.isCustom && resolved.origin) {
+    return `${resolved.origin}/api/mt5-bridge${normalizedSub}`;
+  }
+  return `/api/mt5-bridge${normalizedSub}`;
+}
+
+export class Mt5BridgeHttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function bridgeRequest<T = any>(
+  subPath: string,
+  options: {
+    method: 'GET' | 'POST';
+    token?: string;
+    body?: Record<string, unknown>;
+  }
+): Promise<T> {
+  const url = buildBridgeUrl(subPath);
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'X-Requested-With': 'TradeVault-Bridge',
   };
+  if (options.method === 'POST') {
+    headers['Content-Type'] = 'application/json';
+  }
+  const cleanToken = options.token?.trim();
+  if (cleanToken) {
+    headers.Authorization = `Bearer ${cleanToken}`;
+  }
+
+  // In native Capacitor Android/iOS, plain http:// LAN URLs would be blocked as mixed-content by HTTPS WebView.
+  // Use CapacitorHttp for plain http:// external servers; keep WebView fetch (credentials: 'include') for https:// so HttpOnly cookies persist!
+  const useNativeHttp = isNativeAndroidOrIos() && url.startsWith('http://');
+
+  if (useNativeHttp) {
+    const res =
+      options.method === 'GET'
+        ? await CapacitorHttp.get({
+            url,
+            connectTimeout: 8000,
+            readTimeout: 8000,
+            headers,
+          })
+        : await CapacitorHttp.post({
+            url,
+            connectTimeout: 10000,
+            readTimeout: 10000,
+            headers,
+            data: options.body ?? {},
+          });
+    const status = Number(res.status || 0);
+    let parsed: any = res.data;
+    if (typeof res.data === 'string') {
+      try {
+        parsed = JSON.parse(res.data);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (status < 200 || status >= 300 || !parsed?.success) {
+      throw new Mt5BridgeHttpError(
+        status,
+        parsed?.error || `HTTP ${status || 'Network Error'}`
+      );
+    }
+    return parsed as T;
+  }
+
+  const res = await fetch(url, {
+    method: options.method,
+    headers,
+    credentials: 'include',
+    cache: 'no-store',
+    body: options.method === 'POST' ? JSON.stringify(options.body ?? {}) : undefined,
+  });
+
+  const text = await res.text().catch(() => '');
+  let parsed: any = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!res.ok || !parsed?.success) {
+    throw new Mt5BridgeHttpError(
+      res.status,
+      parsed?.error || `HTTP ${res.status}`
+    );
+  }
+  return parsed as T;
 }
 
 export async function fetchMt5BridgeConfig(): Promise<Mt5BridgeConfigInfo> {
-  const res = await fetch(buildBridgeUrl('/config'), {
-    method: 'GET',
-    cache: 'no-store',
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
-  }
-  const data = await res.json();
+  const data = await bridgeRequest<{
+    success: boolean;
+    configured?: boolean;
+    envManaged?: boolean;
+    authenticated?: boolean;
+  }>('/config', { method: 'GET' });
   return {
     configured: Boolean(data?.configured),
     envManaged: Boolean(data?.envManaged),
+    authenticated: Boolean(data?.authenticated),
   };
 }
 
-export async function setupMt5BridgeToken(token: string): Promise<{ success: boolean; error?: string }> {
-  const res = await fetch(buildBridgeUrl('/setup-token'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token: token.trim() }),
-    cache: 'no-store',
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data?.success) {
-    return { success: false, error: data?.error || `HTTP ${res.status}` };
+export async function setupMt5BridgeToken(
+  token: string
+): Promise<{ success: boolean; status?: Mt5BridgeStatusPayload; error?: string }> {
+  try {
+    const data = await bridgeRequest<Mt5BridgeStatusPayload>('/setup-token', {
+      method: 'POST',
+      body: { token: token.trim() },
+    });
+    return { success: true, status: data };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Gagal menyimpan token.',
+    };
   }
-  return { success: true };
 }
 
-export async function fetchMt5BridgeStatus(token: string): Promise<Mt5BridgeStatusPayload> {
-  const res = await fetch(buildBridgeUrl('/status'), {
-    method: 'GET',
-    headers: buildAuthHeaders(token),
-    cache: 'no-store',
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data?.success) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
+export async function connectMt5Bridge(
+  token: string
+): Promise<{ success: boolean; status?: Mt5BridgeStatusPayload; error?: string }> {
+  try {
+    const data = await bridgeRequest<Mt5BridgeStatusPayload>('/connect', {
+      method: 'POST',
+      body: { token: token.trim() },
+    });
+    return { success: true, status: data };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Token tidak cocok.',
+    };
   }
-  return data as Mt5BridgeStatusPayload;
+}
+
+export async function disconnectMt5Bridge(): Promise<void> {
+  try {
+    await bridgeRequest('/disconnect', { method: 'POST', body: {} });
+  } catch {
+    // Best-effort clear of server session cookie
+  }
+}
+
+export async function changeMt5BridgeToken(
+  newToken: string,
+  currentToken?: string
+): Promise<{ success: boolean; status?: Mt5BridgeStatusPayload; message?: string; error?: string }> {
+  try {
+    const data = await bridgeRequest<Mt5BridgeStatusPayload & { message?: string }>(
+      '/change-token',
+      {
+        method: 'POST',
+        token: currentToken,
+        body: { newToken: newToken.trim() },
+      }
+    );
+    return { success: true, status: data, message: data.message };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Gagal memperbarui token.',
+    };
+  }
+}
+
+export async function fetchMt5BridgeStatus(token?: string): Promise<Mt5BridgeStatusPayload> {
+  return bridgeRequest<Mt5BridgeStatusPayload>('/status', {
+    method: 'GET',
+    token,
+  });
 }
 
 export async function setMt5BridgePaused(
-  token: string,
-  paused: boolean
+  paused: boolean,
+  token?: string
 ): Promise<{ success: boolean; paused: boolean; error?: string }> {
-  const res = await fetch(buildBridgeUrl('/pause'), {
-    method: 'POST',
-    headers: buildAuthHeaders(token),
-    body: JSON.stringify({ paused }),
-    cache: 'no-store',
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data?.success) {
-    return { success: false, paused: !paused, error: data?.error || `HTTP ${res.status}` };
+  try {
+    const data = await bridgeRequest<{ success: boolean; paused: boolean }>('/pause', {
+      method: 'POST',
+      token,
+      body: { paused },
+    });
+    return { success: true, paused: Boolean(data.paused) };
+  } catch (err) {
+    return {
+      success: false,
+      paused: !paused,
+      error: err instanceof Error ? err.message : 'Gagal mengubah status jeda.',
+    };
   }
-  return { success: true, paused: Boolean(data.paused) };
+}
+
+export async function updateMt5BridgeWorkerConfig(
+  config: Partial<Mt5BridgeWorkerConfigInfo>,
+  token?: string
+): Promise<{ success: boolean; status?: Mt5BridgeStatusPayload; error?: string }> {
+  try {
+    const data = await bridgeRequest<Mt5BridgeStatusPayload>('/worker-config', {
+      method: 'POST',
+      token,
+      body: config as Record<string, unknown>,
+    });
+    return { success: true, status: data };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Gagal menyimpan pengaturan worker server.',
+    };
+  }
+}
+
+export async function triggerMt5BridgeWorkerNow(
+  token?: string
+): Promise<{ success: boolean; status?: Mt5BridgeStatusPayload; error?: string }> {
+  try {
+    const data = await bridgeRequest<Mt5BridgeStatusPayload>('/worker-run-now', {
+      method: 'POST',
+      token,
+      body: {},
+    });
+    return { success: true, status: data };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Gagal memicu scan server.',
+    };
+  }
 }
 
 export async function publishMt5BridgeSignals(
-  token: string,
-  signals: Mt5BridgeOutboundSignal[]
+  signals: Mt5BridgeOutboundSignal[],
+  token?: string
 ): Promise<{
   success: boolean;
   acceptedIds: string[];
@@ -187,27 +505,28 @@ export async function publishMt5BridgeSignals(
   status?: Mt5BridgeStatusPayload;
   error?: string;
 }> {
-  const res = await fetch(buildBridgeUrl('/publish'), {
-    method: 'POST',
-    headers: buildAuthHeaders(token),
-    body: JSON.stringify({ signals }),
-    cache: 'no-store',
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data?.success) {
+  try {
+    const data = await bridgeRequest<
+      Mt5BridgeStatusPayload & { acceptedIds?: string[]; skippedIds?: string[] }
+    >('/publish', {
+      method: 'POST',
+      token,
+      body: { signals },
+    });
+    return {
+      success: true,
+      acceptedIds: Array.isArray(data.acceptedIds) ? data.acceptedIds : [],
+      skippedIds: Array.isArray(data.skippedIds) ? data.skippedIds : [],
+      status: data,
+    };
+  } catch (err) {
     return {
       success: false,
       acceptedIds: [],
       skippedIds: [],
-      error: data?.error || `HTTP ${res.status}`,
+      error: err instanceof Error ? err.message : 'Gagal mengirim sinyal ke bridge MT5.',
     };
   }
-  return {
-    success: true,
-    acceptedIds: Array.isArray(data.acceptedIds) ? data.acceptedIds : [],
-    skippedIds: Array.isArray(data.skippedIds) ? data.skippedIds : [],
-    status: data as Mt5BridgeStatusPayload,
-  };
 }
 
 /**

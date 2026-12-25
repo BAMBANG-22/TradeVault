@@ -20,10 +20,12 @@ import {
   type VelaWrStatsBucket,
 } from '../../utils/velaSmcSnrIndicator';
 import type { VelaSnrSndSnapshot } from '../../utils/velaSnrSndIndicator';
+import type { VelaCryptoVwapFibSnapshot } from '../../utils/velaCryptoVwapFibIndicator';
 import {
   clampInitialCapitalUsd,
   clampRiskPercent,
   DEFAULT_VELA_CAPITAL_CONFIG,
+  extractCryptoTradeInputs,
   extractSmcTradeInputs,
   extractSnrTradeInputs,
   formatEquityUsd,
@@ -125,6 +127,11 @@ export interface VelaCombinedProfitHudProps {
   snrReplayWrMode?: VelaReplayWrMode;
   snrTargetLabel: string;
   snrLotSize: number;
+  cryptoEnabled?: boolean;
+  cryptoSnapshot?: VelaCryptoVwapFibSnapshot | null;
+  cryptoReplayWrMode?: VelaReplayWrMode;
+  cryptoTargetLabel?: string;
+  cryptoSizingLabel?: string;
   capitalConfig?: VelaCapitalConfig;
   onChangeCapitalConfig?: (next: VelaCapitalConfig) => void;
   isEn: boolean;
@@ -213,6 +220,11 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
   snrReplayWrMode,
   snrTargetLabel,
   snrLotSize,
+  cryptoEnabled = false,
+  cryptoSnapshot = null,
+  cryptoReplayWrMode,
+  cryptoTargetLabel = 'TP2',
+  cryptoSizingLabel = 'USDT',
   capitalConfig,
   onChangeCapitalConfig,
   isEn,
@@ -449,6 +461,13 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
     snrEnabled && snrSnapshot && normalizeVelaTickerKey(snrSnapshot.ticker) === cleanTicker
       ? snrSnapshot
       : null;
+  const validCryptoSnap =
+    cryptoEnabled &&
+    cryptoSnapshot &&
+    cryptoSnapshot.isSupportedTicker &&
+    normalizeVelaTickerKey(cryptoSnapshot.ticker) === cleanTicker
+      ? cryptoSnapshot
+      : null;
 
   const smcBucket = validSmcSnap
     ? smcWrSourceMode === 'LIVE_APP' && !validSmcSnap.isReplay
@@ -462,9 +481,45 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
       ? validSnrSnap.filteredStats.all
       : validSnrSnap.stats.all
     : null;
+  const cryptoBucket = validCryptoSnap
+    ? validCryptoSnap.dismissedCount > 0
+      ? validCryptoSnap.filteredStats.all
+      : validCryptoSnap.stats.all
+    : null;
 
   const smcRow = summarizeBucket(smcEnabled, smcBucket, smcLotSize, smcTargetLabel);
   const snrRow = summarizeBucket(snrEnabled, snrBucket, snrLotSize, snrTargetLabel);
+  // Crypto bucket already stores exact Net USDT after Binance fees (no MT5 lot scaling).
+  const cryptoRow: MethodRowSummary =
+    cryptoEnabled && validCryptoSnap && cryptoBucket
+      ? {
+          active: true,
+          hasData: true,
+          targetLabel: `${cryptoTargetLabel} · ${cryptoSizingLabel}`,
+          lotLabel: cryptoSizingLabel,
+          usd: cryptoBucket.netProfitUsdPerLot,
+          netR: cryptoBucket.netR,
+          netPips: 0,
+          wins: cryptoBucket.wins,
+          losses: cryptoBucket.losses,
+          breakevens: cryptoBucket.breakevens,
+          running: cryptoBucket.running,
+          wrPct: cryptoBucket.winRatePct,
+        }
+      : {
+          active: cryptoEnabled && Boolean(validCryptoSnap),
+          hasData: false,
+          targetLabel: cryptoTargetLabel,
+          lotLabel: cryptoSizingLabel,
+          usd: 0,
+          netR: 0,
+          netPips: 0,
+          wins: 0,
+          losses: 0,
+          breakevens: 0,
+          running: 0,
+          wrPct: null,
+        };
 
   const isSmcChartMode = Boolean(
     validSmcSnap && (validSmcSnap.isReplay || smcWrSourceMode !== 'LIVE_APP')
@@ -484,12 +539,21 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
         replayWrMode: snrReplayWrMode ?? validSnrSnap.replayWrMode,
       })
     : [];
+  const cryptoSimTrades = validCryptoSnap
+    ? extractCryptoTradeInputs({
+        snapshot: validCryptoSnap,
+        replayWrMode: cryptoReplayWrMode ?? validCryptoSnap.replayWrMode,
+      })
+    : [];
 
-  const simTrades = [...smcSimTrades, ...snrSimTrades];
+  const simTrades = [...smcSimTrades, ...snrSimTrades, ...cryptoSimTrades];
   const canUseChronoSim =
-    simTrades.length > 0 && (!validSmcSnap || isSmcChartMode || Boolean(validSnrSnap));
+    simTrades.length > 0 &&
+    (!validSmcSnap || isSmcChartMode || Boolean(validSnrSnap) || Boolean(validCryptoSnap));
   const refPipVal =
-    validSmcSnap?.pipValuePerStdLotUsd ?? validSnrSnap?.pipValuePerStdLotUsd ?? 10;
+    validSmcSnap?.pipValuePerStdLotUsd ??
+    validSnrSnap?.pipValuePerStdLotUsd ??
+    10;
   const simResult = simulateVelaCapital({
     trades: simTrades,
     config: effectiveCapitalCfg,
@@ -509,18 +573,18 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
       : snrRow.hasData
         ? snrRow.usd
         : 0;
+  const cryptoDisplayUsd = cryptoRow.hasData ? cryptoRow.usd : 0;
 
-  const hasAnyData = smcRow.hasData || snrRow.hasData;
-  const totalUsd =
-    canUseChronoSim && (isDynamicLotMode || simResult.isMarginCalled)
-      ? simResult.netProfitUsd
-      : Number(
-          ((smcRow.hasData ? smcDisplayUsd : 0) + (snrRow.hasData ? snrDisplayUsd : 0)).toFixed(2)
-        );
+  const hasAnyData = smcRow.hasData || snrRow.hasData || cryptoRow.hasData;
+  const totalUsd = Number(
+    (
+      (smcRow.hasData ? smcDisplayUsd : 0) +
+      (snrRow.hasData ? snrDisplayUsd : 0) +
+      (cryptoRow.hasData ? cryptoDisplayUsd : 0)
+    ).toFixed(2)
+  );
   const endingEquityUsd = canUseChronoSim
-    ? isDynamicLotMode || simResult.isMarginCalled
-      ? simResult.endingEquityUsd
-      : Number((effectiveCapitalCfg.initialCapitalUsd + totalUsd).toFixed(2))
+    ? Number((effectiveCapitalCfg.initialCapitalUsd + totalUsd).toFixed(2))
     : effectiveCapitalCfg.initialCapitalUsd;
   const roiPct =
     effectiveCapitalCfg.initialCapitalUsd > 0
@@ -533,12 +597,33 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
         )
       : 0;
 
-  const totalR = Number(((smcRow.hasData ? smcRow.netR : 0) + (snrRow.hasData ? snrRow.netR : 0)).toFixed(2));
-  const totalPips = Math.round((smcRow.hasData ? smcRow.netPips : 0) + (snrRow.hasData ? snrRow.netPips : 0));
-  const totalWins = (smcRow.hasData ? smcRow.wins : 0) + (snrRow.hasData ? snrRow.wins : 0);
-  const totalLosses = (smcRow.hasData ? smcRow.losses : 0) + (snrRow.hasData ? snrRow.losses : 0);
-  const totalBe = (smcRow.hasData ? smcRow.breakevens : 0) + (snrRow.hasData ? snrRow.breakevens : 0);
-  const totalRunning = (smcRow.hasData ? smcRow.running : 0) + (snrRow.hasData ? snrRow.running : 0);
+  const totalR = Number(
+    (
+      (smcRow.hasData ? smcRow.netR : 0) +
+      (snrRow.hasData ? snrRow.netR : 0) +
+      (cryptoRow.hasData ? cryptoRow.netR : 0)
+    ).toFixed(2)
+  );
+  const totalPips = Math.round(
+    (smcRow.hasData ? smcRow.netPips : 0) +
+      (snrRow.hasData ? snrRow.netPips : 0)
+  );
+  const totalWins =
+    (smcRow.hasData ? smcRow.wins : 0) +
+    (snrRow.hasData ? snrRow.wins : 0) +
+    (cryptoRow.hasData ? cryptoRow.wins : 0);
+  const totalLosses =
+    (smcRow.hasData ? smcRow.losses : 0) +
+    (snrRow.hasData ? snrRow.losses : 0) +
+    (cryptoRow.hasData ? cryptoRow.losses : 0);
+  const totalBe =
+    (smcRow.hasData ? smcRow.breakevens : 0) +
+    (snrRow.hasData ? snrRow.breakevens : 0) +
+    (cryptoRow.hasData ? cryptoRow.breakevens : 0);
+  const totalRunning =
+    (smcRow.hasData ? smcRow.running : 0) +
+    (snrRow.hasData ? snrRow.running : 0) +
+    (cryptoRow.hasData ? cryptoRow.running : 0);
   const decisive = totalWins + totalLosses;
   const combinedWr = decisive > 0 ? Number(((totalWins / decisive) * 100).toFixed(1)) : null;
 
@@ -670,10 +755,17 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
           )}
         </div>
 
-        {/* Compact 2-row breakdown */}
+        {/* Compact breakdown */}
         <div className="divide-y divide-[#E4E4E7]/80 dark:divide-[#20252D]/80 border-t border-[#E4E4E7]/80 dark:border-[#20252D]/80">
           {renderCompactRow('SMC', smcRow, smcDisplayUsd, simResult.bySource.SMC.lastLotUsed)}
           {renderCompactRow('SNR', snrRow, snrDisplayUsd, simResult.bySource.SNR.lastLotUsed)}
+          {(cryptoEnabled || cryptoRow.hasData) &&
+            renderCompactRow(
+              'Crypto',
+              cryptoRow,
+              cryptoDisplayUsd,
+              null
+            )}
         </div>
 
         {/* Initial Capital & Dynamic Lot Sizing Controls */}
@@ -883,7 +975,9 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
             </span>
             <span className="text-[9.5px] font-mono-numbers tabular-nums text-[#64748B] dark:text-[#929BA9] truncate">
               {row.hasData
-                ? `${row.targetLabel} · ${row.lotLabel}L`
+                ? label === 'Crypto'
+                  ? row.targetLabel
+                  : `${row.targetLabel} · ${row.lotLabel}L`
                 : row.active
                   ? tr('Memuat...', 'Loading...')
                   : tr('Nonaktif', 'Off')}
@@ -1001,6 +1095,8 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
       <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D] rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0D11]">
         {renderMethodRow('SMC', { ...smcRow, usd: smcDisplayUsd })}
         {renderMethodRow('SNR', { ...snrRow, usd: snrDisplayUsd })}
+        {(cryptoEnabled || cryptoRow.hasData) &&
+          renderMethodRow('Crypto', { ...cryptoRow, usd: cryptoDisplayUsd })}
       </div>
 
       {/* Quiet Footer Note */}
