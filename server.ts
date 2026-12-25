@@ -83,7 +83,6 @@ import {
   runAiQaDiagnostics,
 } from './src/server/agentDeskOrchestrator';
 import { registerMt5BridgeRoutes } from './src/server/mt5BridgeRoutes';
-import { registerBinanceFuturesRoutes } from './src/server/binanceFuturesRoutes';
 
 dotenv.config();
 
@@ -6917,7 +6916,6 @@ app.post('/api/agent-desk/qa-diagnose', async (req, res) => {
 });
 
 registerMt5BridgeRoutes(app, __dirname);
-registerBinanceFuturesRoutes(app, __dirname);
 
 const httpServer = http.createServer(app);
 let viteServer: { close: () => Promise<void> } | null = null;

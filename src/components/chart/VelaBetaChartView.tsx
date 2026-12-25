@@ -9,12 +9,12 @@ import { VelaWorkspace, type VelaWorkspaceOptions } from '@luxalgo/vela/workspac
 import {
   Activity,
   AlertTriangle,
+  Bitcoin,
   ChevronDown,
   ChevronUp,
   Clock,
   CloudDownload,
   CloudUpload,
-  Coins,
   Database,
   Download,
   GripVertical,
@@ -55,7 +55,21 @@ import {
   type Mt5BridgeStatusPayload,
 } from '../../utils/mt5BridgeClient';
 import { Mt5BridgePanel } from './Mt5BridgePanel';
-import { BinanceFuturesPanel } from './BinanceFuturesPanel';
+import { ChartForwardSimPopover } from './ChartForwardSimPopover';
+import {
+  isBtcSimTicker,
+  isXauSimTicker,
+  loadBtcSimState,
+  loadXauSimState,
+  resetBtcSimState,
+  resetXauSimState,
+  setXauSimEngineMode,
+  toggleBtcSimEnabled,
+  toggleXauSimEnabled,
+  type BtcSimModeState,
+  type XauSimEngineMode,
+  type XauSimModeState,
+} from '../../utils/forwardSimWindows';
 import {
   loadStoredTradingConfluenceMode,
   MT5_PRICE_OFFSET_CHANGE_EVENT,
@@ -654,7 +668,15 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   const [mt5BridgeConfig, setMt5BridgeConfig] = useState<Mt5BridgeConfigInfo | null>(null);
   const [mt5BridgeConfigLoading, setMt5BridgeConfigLoading] = useState<boolean>(true);
   const [mt5BridgePanelOpen, setMt5BridgePanelOpen] = useState<boolean>(false);
-  const [binancePanelOpen, setBinancePanelOpen] = useState<boolean>(false);
+  const [btcSimPanelOpen, setBtcSimPanelOpen] = useState<boolean>(false);
+  const [btcSimState, setBtcSimState] = useState<BtcSimModeState>(() => loadBtcSimState());
+  const btcSimStateRef = useRef<BtcSimModeState>(btcSimState);
+  btcSimStateRef.current = btcSimState;
+
+  const [xauSimPanelOpen, setXauSimPanelOpen] = useState<boolean>(false);
+  const [xauSimState, setXauSimState] = useState<XauSimModeState>(() => loadXauSimState());
+  const xauSimStateRef = useRef<XauSimModeState>(xauSimState);
+  xauSimStateRef.current = xauSimState;
   const [mt5BridgeAutoSend, setMt5BridgeAutoSend] = useState<boolean>(() =>
     loadMt5BridgeAutoSend()
   );
@@ -1385,6 +1407,130 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     setCryptoDismissedIds(next);
     pushCryptoToAllCells(cryptoEnabledRef.current, cryptoSettingsRef.current, next);
   };
+
+  const handleToggleXauSim = useCallback(
+    (enabled: boolean) => {
+      const xauSmc = getLatestM5VelaSnapshot('XAUUSD') ?? getLatestVelaSmcSnrSnapshot('XAUUSD');
+      const xauSnr = getLatestM5VelaSnrSnapshot('XAUUSD') ?? getLatestVelaSnrSndSnapshot('XAUUSD');
+      const existingSignals = [
+        ...(xauSmc?.signals ?? []),
+        ...(xauSnr?.signals ?? []),
+      ];
+      const next = toggleXauSimEnabled(xauSimStateRef.current, enabled, existingSignals);
+      xauSimStateRef.current = next;
+      setXauSimState(next);
+
+      if (enabled && !smcSnrEnabledRef.current && !snrSndEnabledRef.current) {
+        if (next.engineMode === 'SNR') {
+          saveVelaSnrSndEnabled(true);
+          setSnrSndEnabled(true);
+          snrSndEnabledRef.current = true;
+        } else {
+          saveVelaSmcSnrEnabled(true);
+          setSmcSnrEnabled(true);
+          smcSnrEnabledRef.current = true;
+        }
+      }
+
+      pushSmcSnrToAllCells(
+        smcSnrEnabledRef.current,
+        smcSnrSettingsRef.current,
+        dismissedSignalIdsRef.current
+      );
+      pushSnrSndToAllCells(
+        snrSndEnabledRef.current,
+        snrSndSettingsRef.current,
+        snrDismissedIdsRef.current
+      );
+    },
+    [pushSmcSnrToAllCells, pushSnrSndToAllCells]
+  );
+
+  const handleChangeXauEngineMode = useCallback(
+    (engineMode: XauSimEngineMode) => {
+      const next = setXauSimEngineMode(xauSimStateRef.current, engineMode);
+      xauSimStateRef.current = next;
+      setXauSimState(next);
+      pushSmcSnrToAllCells(
+        smcSnrEnabledRef.current,
+        smcSnrSettingsRef.current,
+        dismissedSignalIdsRef.current
+      );
+      pushSnrSndToAllCells(
+        snrSndEnabledRef.current,
+        snrSndSettingsRef.current,
+        snrDismissedIdsRef.current
+      );
+    },
+    [pushSmcSnrToAllCells, pushSnrSndToAllCells]
+  );
+
+  const handleResetXauSim = useCallback(() => {
+    const next = resetXauSimState(xauSimStateRef.current);
+    xauSimStateRef.current = next;
+    setXauSimState(next);
+    pushSmcSnrToAllCells(
+      smcSnrEnabledRef.current,
+      smcSnrSettingsRef.current,
+      dismissedSignalIdsRef.current
+    );
+    pushSnrSndToAllCells(
+      snrSndEnabledRef.current,
+      snrSndSettingsRef.current,
+      snrDismissedIdsRef.current
+    );
+  }, [pushSmcSnrToAllCells, pushSnrSndToAllCells]);
+
+  const handleToggleBtcSim = useCallback(
+    (enabled: boolean) => {
+      const btcSnap =
+        getLatestBgVelaCryptoSnapshot('BTCUSDT') ?? getLatestVelaCryptoVwapFibSnapshot('BTCUSDT');
+      const next = toggleBtcSimEnabled(
+        btcSimStateRef.current,
+        enabled,
+        btcSnap?.signals ?? []
+      );
+      btcSimStateRef.current = next;
+      setBtcSimState(next);
+
+      if (enabled && !cryptoEnabledRef.current && isBtcSimTicker(activeTickerRef.current)) {
+        saveVelaCryptoVwapFibEnabled(true);
+        setCryptoVwapFibEnabled(true);
+        cryptoEnabledRef.current = true;
+      }
+
+      pushCryptoToAllCells(
+        cryptoEnabledRef.current,
+        cryptoSettingsRef.current,
+        cryptoDismissedIdsRef.current
+      );
+    },
+    [pushCryptoToAllCells]
+  );
+
+  const handleResetBtcSim = useCallback(() => {
+    const next = resetBtcSimState();
+    btcSimStateRef.current = next;
+    setBtcSimState(next);
+    pushCryptoToAllCells(
+      cryptoEnabledRef.current,
+      cryptoSettingsRef.current,
+      cryptoDismissedIdsRef.current
+    );
+  }, [pushCryptoToAllCells]);
+
+  const focusChartInstrument = useCallback((symbol: string, timeframe: string) => {
+    const activeChart = workspaceRef.current?.active?.chart;
+    if (!activeChart) return;
+    const nextSym = normalizeVelaTickerKey(symbol);
+    activeTickerRef.current = nextSym;
+    setChartTicker(nextSym);
+    try {
+      void activeChart.setMarket({ symbol, timeframe, bars: 5000 });
+    } catch {
+      // ignore if chart is mid-teardown
+    }
+  }, []);
 
   const handleRestoreCryptoSignal = (signalId: string) => {
     const next = cryptoDismissedIdsRef.current.filter((id) => id !== signalId);
@@ -2247,26 +2393,32 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     const unsubMain = subscribeVelaSmcSnrSnapshot((snap) => {
       if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
       setSmcSnrSnapshot(snap);
+      if (snap.isSimMode) setXauSimState(loadXauSimState());
     });
     const unsubM5 = subscribeM5VelaSnapshot((snap) => {
       if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
       setM5Snapshot(snap);
+      if (snap.isSimMode) setXauSimState(loadXauSimState());
     });
     const unsubSnrMain = subscribeVelaSnrSndSnapshot((snap) => {
       if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
       setSnrSndSnapshot(snap);
+      if (snap.isSimMode) setXauSimState(loadXauSimState());
     });
     const unsubSnrM5 = subscribeM5VelaSnrSnapshot((snap) => {
       if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
       setSnrM5Snapshot(snap);
+      if (snap.isSimMode) setXauSimState(loadXauSimState());
     });
     const unsubCryptoMain = subscribeVelaCryptoVwapFibSnapshot((snap) => {
       if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
       setCryptoSnapshot(snap);
+      if (snap.isSimMode) setBtcSimState(loadBtcSimState());
     });
     const unsubCryptoBg = subscribeBgVelaCryptoVwapFibSnapshot((snap) => {
       if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
       setCryptoBgSnapshot(snap);
+      if (snap.isSimMode) setBtcSimState(loadBtcSimState());
     });
     return () => {
       unsubMain();
@@ -2826,6 +2978,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   setSnrSndSettingsOpen(false);
                   setCryptoVwapFibSettingsOpen(false);
                   setMt5BridgePanelOpen(false);
+                  setBtcSimPanelOpen(false);
+                  setXauSimPanelOpen(false);
                   setSmcSnrSettingsOpen((prev) => !prev);
                 }}
                 aria-label={tr('Pengaturan SMC & kelola sinyal', 'SMC settings & signal manager')}
@@ -2871,6 +3025,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   setSmcSnrSettingsOpen(false);
                   setCryptoVwapFibSettingsOpen(false);
                   setMt5BridgePanelOpen(false);
+                  setBtcSimPanelOpen(false);
+                  setXauSimPanelOpen(false);
                   setSnrSndSettingsOpen((prev) => !prev);
                 }}
                 aria-label={tr('Pengaturan SNR/SND & kelola sinyal', 'SNR/SND settings & signal manager')}
@@ -2904,7 +3060,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
                 }`}
               >
-                <Coins className="h-3 w-3 stroke-[1.75] shrink-0" />
+                <Bitcoin className="h-3 w-3 stroke-[1.75] shrink-0" />
                 <span>Crypto</span>
               </button>
               <button
@@ -2916,6 +3072,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   setSmcSnrSettingsOpen(false);
                   setSnrSndSettingsOpen(false);
                   setMt5BridgePanelOpen(false);
+                  setBtcSimPanelOpen(false);
+                  setXauSimPanelOpen(false);
                   setCryptoVwapFibSettingsOpen((prev) => !prev);
                 }}
                 aria-label={tr('Pengaturan Crypto Binance VWAP-Fib & kelola sinyal', 'Crypto Binance VWAP-Fib settings & signal manager')}
@@ -2961,6 +3119,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   setSnrSndSettingsOpen(false);
                   setCryptoVwapFibSettingsOpen(false);
                   setMt5BridgePanelOpen(false);
+                  setBtcSimPanelOpen(false);
+                  setXauSimPanelOpen(false);
                   setSessionSettingsOpen((prev) => !prev);
                 }}
                 aria-label={tr('Pengaturan kotak sesi', 'Session box settings')}
@@ -3007,7 +3167,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 setSmcSnrSettingsOpen(false);
                 setSnrSndSettingsOpen(false);
                 setCryptoVwapFibSettingsOpen(false);
-                setBinancePanelOpen(false);
+                setBtcSimPanelOpen(false);
+                setXauSimPanelOpen(false);
                 setMt5BridgePanelOpen((prev) => !prev);
               }}
               aria-expanded={mt5BridgePanelOpen}
@@ -3066,10 +3227,10 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               )}
             </button>
 
-            {/* Standalone Binance USD-M Futures (BTCUSDT Demo/Dry-Run) Trigger */}
+            {/* BTC Simulation Mode (Chart-Integrated) */}
             <button
               type="button"
-              data-testid="vela-binance-futures-button"
+              data-testid="vela-btc-forward-sim-button"
               onClick={() => {
                 setWorkspaceOptionsOpen(false);
                 setSessionSettingsOpen(false);
@@ -3077,21 +3238,69 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 setSnrSndSettingsOpen(false);
                 setCryptoVwapFibSettingsOpen(false);
                 setMt5BridgePanelOpen(false);
-                setBinancePanelOpen((prev) => !prev);
+                setXauSimPanelOpen(false);
+                setBtcSimPanelOpen((prev) => !prev);
               }}
-              aria-expanded={binancePanelOpen}
+              aria-expanded={btcSimPanelOpen}
               title={tr(
-                'Binance USDⓈ-M Futures Demo Executor (BTCUSDT)',
-                'Binance USDⓈ-M Futures Demo Executor (BTCUSDT)'
+                'Simulasi Chart BTC (Sinkron backtest tanpa histori lama)',
+                'BTC Chart Simulation (Synced to backtest without old history)'
               )}
               className={`inline-flex items-center gap-1 h-6 px-1.5 sm:px-2 rounded-lg border text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
-                binancePanelOpen
+                btcSimPanelOpen
                   ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
-                  : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                  : btcSimState.enabled
+                    ? 'bg-white dark:bg-[#101318] border-[#059669]/50 text-[#059669] dark:text-[#34D399]'
+                    : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
               }`}
             >
-              <span className="inline-block w-1.5 h-1.5 rounded-[2px] shrink-0 bg-[#F59E0B]" />
-              <span>Binance</span>
+              <Bitcoin className="h-3 w-3 stroke-[1.75] shrink-0" />
+              <span>BTC Sim</span>
+              {btcSimState.enabled && (
+                <span className="hidden md:inline text-[9.5px] font-mono tabular-nums opacity-85">
+                  ON
+                </span>
+              )}
+            </button>
+
+            {/* XAU Simulation Mode (Chart-Integrated SMC & SNR) */}
+            <button
+              type="button"
+              data-testid="vela-xau-forward-sim-button"
+              onClick={() => {
+                setWorkspaceOptionsOpen(false);
+                setSessionSettingsOpen(false);
+                setSmcSnrSettingsOpen(false);
+                setSnrSndSettingsOpen(false);
+                setCryptoVwapFibSettingsOpen(false);
+                setMt5BridgePanelOpen(false);
+                setBtcSimPanelOpen(false);
+                setXauSimPanelOpen((prev) => !prev);
+              }}
+              aria-expanded={xauSimPanelOpen}
+              title={tr(
+                'Simulasi Chart XAUUSD (Sinkron SMC & SNR tanpa histori lama)',
+                'XAUUSD Chart Simulation (Synced to SMC & SNR without old history)'
+              )}
+              className={`inline-flex items-center gap-1 h-6 px-1.5 sm:px-2 rounded-lg border text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
+                xauSimPanelOpen
+                  ? 'bg-[#0F172A] border-[#0F172A] text-white dark:bg-[#F2F4F7] dark:border-[#F2F4F7] dark:text-[#050607]'
+                  : xauSimState.enabled
+                    ? 'bg-white dark:bg-[#101318] border-[#059669]/50 text-[#059669] dark:text-[#34D399]'
+                    : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+              }`}
+            >
+              <span
+                className={`inline-block w-1.5 h-1.5 rounded-[2px] shrink-0 ${
+                  xauSimState.enabled ? 'bg-[#059669]' : 'bg-[#94A3B8]'
+                }`}
+              />
+              <span>XAU Sim</span>
+              {xauSimState.enabled && (
+                <span className="hidden md:inline text-[9.5px] font-mono tabular-nums opacity-85">
+                  ON
+                </span>
+              )}
             </button>
 
             {/* Bar Replay Toggle (idle) or Pick Candle (during active Replay tools drawer) */}
@@ -3139,6 +3348,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 setSnrSndSettingsOpen(false);
                 setCryptoVwapFibSettingsOpen(false);
                 setMt5BridgePanelOpen(false);
+                setBtcSimPanelOpen(false);
+                setXauSimPanelOpen(false);
                 setWorkspaceOptionsOpen((prev) => !prev);
               }}
               aria-label={tr('Opsi Workspace Vela', 'Vela Workspace Options')}
@@ -3358,30 +3569,51 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           }`}
         />
 
-        {/* Standalone Binance USD-M Futures Popover (BTCUSDT only) */}
-        {binancePanelOpen && (
+        {/* Chart-Integrated BTC Simulation Popover */}
+        {btcSimPanelOpen && (
           <div
-            data-testid="vela-binance-futures-popover"
+            data-testid="vela-btc-forward-sim-popover"
             role="dialog"
-            aria-label={tr('Binance Futures Demo (BTCUSDT)', 'Binance Futures Demo (BTCUSDT)')}
-            className="absolute top-2 right-2 z-30 w-[calc(100%-1rem)] max-w-[390px] rounded-xl bg-[#0C0F14] border border-[#20252D] shadow-[0_16px_40px_-8px_rgba(0,0,0,0.75)] text-[#F2F4F7] text-xs select-none animate-in fade-in duration-150"
+            aria-label={tr('Simulasi Chart BTC', 'BTC Chart Simulation')}
+            className="absolute top-2 right-2 z-30 select-none animate-in fade-in duration-150"
           >
-            <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#20252D]">
-              <h4 className="text-[12.5px] font-semibold tracking-tight">
-                {tr('Binance Futures · BTCUSDT', 'Binance Futures · BTCUSDT')}
-              </h4>
-              <button
-                type="button"
-                onClick={() => setBinancePanelOpen(false)}
-                aria-label={tr('Tutup panel Binance', 'Close Binance panel')}
-                className="inline-flex items-center justify-center h-6 w-6 rounded-lg text-[#929BA9] hover:text-[#F2F4F7] hover:bg-[#161A22] cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <BinanceFuturesPanel
-              isEn={tr('id', 'en') === 'en'}
-              onClose={() => setBinancePanelOpen(false)}
+            <ChartForwardSimPopover
+              mode="BTC"
+              isEn={isEn}
+              onClose={() => setBtcSimPanelOpen(false)}
+              activeTickerMatches={isBtcSimTicker(activeTicker)}
+              onFocusInstrument={() => focusChartInstrument('BINANCE:BTCUSDT', '30')}
+              btcState={btcSimState}
+              cryptoSnapshot={cryptoBgSnapshot ?? cryptoSnapshot}
+              cryptoSettings={cryptoVwapFibSettings}
+              onToggleBtcSim={handleToggleBtcSim}
+              onResetBtcSim={handleResetBtcSim}
+            />
+          </div>
+        )}
+
+        {/* Chart-Integrated XAUUSD Simulation Popover */}
+        {xauSimPanelOpen && (
+          <div
+            data-testid="vela-xau-forward-sim-popover"
+            role="dialog"
+            aria-label={tr('Simulasi Chart XAUUSD', 'XAUUSD Chart Simulation')}
+            className="absolute top-2 right-2 z-30 select-none animate-in fade-in duration-150"
+          >
+            <ChartForwardSimPopover
+              mode="XAU"
+              isEn={isEn}
+              onClose={() => setXauSimPanelOpen(false)}
+              activeTickerMatches={isXauSimTicker(activeTicker)}
+              onFocusInstrument={() => focusChartInstrument('OANDA:XAUUSD', '5')}
+              xauState={xauSimState}
+              smcSnapshot={m5Snapshot ?? smcSnrSnapshot}
+              snrSnapshot={snrM5Snapshot ?? snrSndSnapshot}
+              smcLotSize={smcSnrSettings.lotSize}
+              snrLotSize={snrSndSettings.lotSize}
+              onToggleXauSim={handleToggleXauSim}
+              onChangeXauEngineMode={handleChangeXauEngineMode}
+              onResetXauSim={handleResetXauSim}
             />
           </div>
         )}

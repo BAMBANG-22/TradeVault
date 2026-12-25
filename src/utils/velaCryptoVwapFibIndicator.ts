@@ -42,6 +42,12 @@ import {
   type VelaSignalLifecycleStatus,
   type VelaWrStatsBucket,
 } from './velaSmcSnrIndicator';
+import {
+  getSimScopeSignature,
+  isBtcSimTicker,
+  loadBtcSimState,
+  syncAndScopeBtcCryptoSignals,
+} from './forwardSimWindows';
 
 export const VELA_CRYPTO_VWAP_FIB_INDICATOR_TYPE = 'tradevault-crypto-vwap-fib';
 export const DEFAULT_CRYPTO_EXEC_TIMEFRAME = '30';
@@ -310,6 +316,7 @@ export interface VelaCryptoVwapFibSnapshot {
   };
   metrics: VelaCryptoExtendedMetrics;
   filteredMetrics: VelaCryptoExtendedMetrics;
+  isSimMode?: boolean;
   updatedAt: number;
 }
 
@@ -1326,6 +1333,7 @@ export function evaluateVelaCryptoVwapFibWalkForward(params: {
         filteredStats: buildDirectionalStats([], settings),
         metrics: emptyMetrics,
         filteredMetrics: emptyMetrics,
+        isSimMode: !isReplay && isBtcSimTicker(cleanTicker) && loadBtcSimState().enabled,
         updatedAt: Date.now(),
       },
       vwapSeries: [],
@@ -1956,6 +1964,25 @@ export function evaluateVelaCryptoVwapFibWalkForward(params: {
         }
       : undefined;
 
+  const btcSimState = !isReplay && isBtcSimTicker(cleanTicker) ? loadBtcSimState() : null;
+  const simActive = Boolean(btcSimState?.enabled);
+  const simScopedSignals =
+    simActive && btcSimState
+      ? syncAndScopeBtcCryptoSignals(
+          orderedSignals,
+          btcSimState,
+          getTimeframeDurationMs(timeframe || DEFAULT_CRYPTO_EXEC_TIMEFRAME)
+        )
+      : null;
+  const finalSignals = simScopedSignals ?? orderedSignals;
+  const finalForWr = simScopedSignals ?? forWr;
+  const finalNonDismissedForWr = simScopedSignals
+    ? simScopedSignals.filter((s) => !s.isDismissed)
+    : nonDismissedForWr;
+  const finalDismissedCount = simScopedSignals
+    ? simScopedSignals.filter((s) => s.isDismissed).length
+    : dismissedCount;
+
   return {
     snapshot: {
       ticker: cleanTicker,
@@ -1976,12 +2003,13 @@ export function evaluateVelaCryptoVwapFibWalkForward(params: {
       executionMode: settings.executionMode,
       feePctRoundTrip: settings.feePctRoundTrip,
       maxHoldHours: settings.maxHoldHours,
-      signals: orderedSignals,
-      dismissedCount,
-      stats: buildDirectionalStats(forWr, settings),
-      filteredStats: buildDirectionalStats(nonDismissedForWr, settings),
-      metrics: buildExtendedMetrics(forWr, settings),
-      filteredMetrics: buildExtendedMetrics(nonDismissedForWr, settings),
+      signals: finalSignals,
+      dismissedCount: finalDismissedCount,
+      stats: buildDirectionalStats(finalForWr, settings),
+      filteredStats: buildDirectionalStats(finalNonDismissedForWr, settings),
+      metrics: buildExtendedMetrics(finalForWr, settings),
+      filteredMetrics: buildExtendedMetrics(finalNonDismissedForWr, settings),
+      isSimMode: simActive,
       updatedAt: Date.now(),
     },
     vwapSeries,
@@ -2199,6 +2227,7 @@ export function buildVelaCryptoPrimitives(
   if (settings.showPositionBoxes) {
     const eligible = evaluation.snapshot.signals
       .filter((s) => !s.isDismissed)
+      .filter((s) => !evaluation.snapshot.isSimMode || s.createdTimeMs >= bars[0].time)
       .filter(
         (s) =>
           settings.showHistoricalClosedBoxes ||
@@ -2514,6 +2543,7 @@ class TradeVaultCryptoVwapFibNativeIndicator implements NativeIndicator {
   private replayTimer: ReturnType<typeof setTimeout> | null = null;
   private viewportTimer: ReturnType<typeof setTimeout> | null = null;
   private suspended = false;
+  private lastSimScopeSig = '';
 
   private clearTimers(): void {
     if (this.replayTimer !== null) {
@@ -2549,6 +2579,7 @@ class TradeVaultCryptoVwapFibNativeIndicator implements NativeIndicator {
     this.lastComputeWallMs = 0;
     this.lastComputeDurationMs = 0;
     this.lastEmitWallMs = 0;
+    this.lastSimScopeSig = getSimScopeSignature(ctx.symbol, !ctx.live);
     this.clearTimers();
     this.settings = normalizeVelaCryptoVwapFibSettings(initialInputs);
     if (typeof initialInputs.dismissedCsv === 'string') {
@@ -2656,7 +2687,10 @@ class TradeVaultCryptoVwapFibNativeIndicator implements NativeIndicator {
       prev.autoBreakeven !== next.autoBreakeven ||
       prevDismissedCsv !== nextDismissedCsv;
 
-    if (!engineChanged && this.lastEvaluation && this.ctx) {
+    const nextSimSig = this.ctx ? getSimScopeSignature(this.ctx.symbol, !this.ctx.live) : '';
+    const simScopeChanged = nextSimSig !== this.lastSimScopeSig;
+
+    if (!engineChanged && !simScopeChanged && this.lastEvaluation && this.ctx) {
       this.emitFromEvaluation(this.lastEvaluation, this.ctx.bars());
       return;
     }
@@ -2753,6 +2787,7 @@ class TradeVaultCryptoVwapFibNativeIndicator implements NativeIndicator {
         : Date.now();
     this.lastComputeDurationMs = Math.max(0, computeEndMs - computeStartMs);
 
+    this.lastSimScopeSig = getSimScopeSignature(ctx.symbol, isReplay);
     this.evalCache = evaluation.nextCache ?? null;
     this.lastEvaluation = evaluation;
     this.lastComputedBarCount = bars.length;

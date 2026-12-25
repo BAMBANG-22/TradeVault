@@ -447,7 +447,9 @@ export const VelaWinRateHud: React.FC<VelaWinRateHudProps> = ({
             : 'bg-white/92 dark:bg-[#0C0F14]/92 border-[#E4E4E7]/90 dark:border-[#20252D]/90 text-[#0F172A] dark:text-[#F2F4F7] hover:bg-white dark:hover:bg-[#101318]'
         }`}
       >
-        <span className={isExpanded ? 'opacity-80' : 'text-[#526071] dark:text-[#929BA9]'}>SMC</span>
+        <span className={isExpanded ? 'opacity-80' : 'text-[#526071] dark:text-[#929BA9]'}>
+          {snapshot.isSimMode ? 'SMC·SIM' : 'SMC'}
+        </span>
         <span className={`font-mono-numbers tabular-nums font-bold ${isExpanded ? '' : wrToneClass}`}>
           {bucket.winRatePct !== null ? `${Math.round(bucket.winRatePct)}%` : '—'}
         </span>
@@ -472,7 +474,9 @@ export const VelaWinRateHud: React.FC<VelaWinRateHudProps> = ({
         {/* Slim header */}
         <div className="flex items-center justify-between gap-1">
           <div className="flex items-center gap-1 min-w-0">
-            <span className="font-semibold text-[10.5px] truncate">SMC</span>
+            <span className="font-semibold text-[10.5px] truncate">
+              {snapshot.isSimMode ? 'SMC · SIM' : 'SMC'}
+            </span>
             <span className="text-[9.5px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] truncate">
               {displayTicker} · {defaultTargetLabel}
             </span>

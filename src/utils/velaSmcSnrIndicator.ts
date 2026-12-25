@@ -48,6 +48,13 @@ import {
 } from './snrRegimeEngine';
 import type { SmcStoredSignalRecord } from './smcSignalHistory';
 import { getTimeframeDurationMs } from './velaCandleHistoryDb';
+import {
+  getSimScopeSignature,
+  isXauSimTicker,
+  loadXauSimState,
+  syncAndScopeXauSmcSignals,
+  type XauSimEngineMode,
+} from './forwardSimWindows';
 
 export const VELA_SMC_SNR_INDICATOR_TYPE = 'tradevault-smc-snr';
 
@@ -225,6 +232,8 @@ export interface VelaSmcSnrSnapshot {
   tierStats: VelaTierStatsGroup;
   filteredTierStats: VelaTierStatsGroup;
   liveAppTierStats: VelaTierStatsGroup;
+  isSimMode?: boolean;
+  simEngineMode?: XauSimEngineMode;
   updatedAt: number;
 }
 
@@ -3349,6 +3358,9 @@ export function evaluateVelaSmcSnrWalkForward(params: {
         tierStats: emptyTierStats,
         filteredTierStats: emptyTierStats,
         liveAppTierStats,
+        isSimMode: !isReplay && isXauSimTicker(cleanTicker) && loadXauSimState().enabled,
+        simEngineMode:
+          !isReplay && isXauSimTicker(cleanTicker) ? loadXauSimState().engineMode : undefined,
         updatedAt: Date.now(),
       },
       activeSmcZones: [],
@@ -4466,6 +4478,22 @@ export function evaluateVelaSmcSnrWalkForward(params: {
 
   const nonDismissedWrSignals = wrScopedSignals.filter((s) => !s.isDismissed);
 
+  const xauSimState = !isReplay && isXauSimTicker(cleanTicker) ? loadXauSimState() : null;
+  const simActive = Boolean(xauSimState?.enabled);
+  const simScopedSignals =
+    simActive && xauSimState
+      ? syncAndScopeXauSmcSignals(
+          evaluatedChartSignals,
+          xauSimState,
+          getTimeframeDurationMs(timeframe || '5')
+        )
+      : null;
+  const finalSignals = simScopedSignals ?? relevantSignals.slice(-600).reverse();
+  const finalWrSignals = simScopedSignals ?? wrScopedSignals;
+  const finalNonDismissedWrSignals = simScopedSignals
+    ? simScopedSignals.filter((s) => !s.isDismissed)
+    : nonDismissedWrSignals;
+
   const snapshot: VelaSmcSnrSnapshot = {
     ticker: cleanTicker,
     timeframe,
@@ -4484,22 +4512,24 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     effectiveStrategyMode,
     adx14: latestM15.adx14,
     efficiencyRatio: latestM15.efficiencyRatio,
-    signals: relevantSignals.slice(-600).reverse(),
-    dismissedCount: relevantSignals.filter((s) => s.isDismissed).length,
+    signals: finalSignals,
+    dismissedCount: finalSignals.filter((s) => s.isDismissed).length,
     engineStats: {
-      all: computeWrBucket(wrScopedSignals),
-      smc: computeWrBucket(wrScopedSignals, 'SMC'),
-      snr: computeWrBucket(wrScopedSignals, 'SNR'),
+      all: computeWrBucket(finalWrSignals),
+      smc: computeWrBucket(finalWrSignals, 'SMC'),
+      snr: computeWrBucket(finalWrSignals, 'SNR'),
     },
     filteredStats: {
-      all: computeWrBucket(nonDismissedWrSignals),
-      smc: computeWrBucket(nonDismissedWrSignals, 'SMC'),
-      snr: computeWrBucket(nonDismissedWrSignals, 'SNR'),
+      all: computeWrBucket(finalNonDismissedWrSignals),
+      smc: computeWrBucket(finalNonDismissedWrSignals, 'SMC'),
+      snr: computeWrBucket(finalNonDismissedWrSignals, 'SNR'),
     },
     liveAppStats,
-    tierStats: buildTierStatsGroup(wrScopedSignals),
-    filteredTierStats: buildTierStatsGroup(nonDismissedWrSignals),
+    tierStats: buildTierStatsGroup(finalWrSignals),
+    filteredTierStats: buildTierStatsGroup(finalNonDismissedWrSignals),
     liveAppTierStats,
+    isSimMode: simActive,
+    simEngineMode: simActive ? xauSimState?.engineMode : undefined,
     updatedAt: Date.now(),
   };
 
@@ -4815,6 +4845,7 @@ export function buildVelaPrimitives(
   if (settings.showPositionBoxes) {
     const eligibleSignals = evaluation.snapshot.signals
       .filter((s) => !s.isDismissed)
+      .filter((s) => !evaluation.snapshot.isSimMode || s.createdTimeMs >= bars[0].time)
       .filter(
         (s) =>
           settings.showHistoricalClosedBoxes ||
@@ -5186,6 +5217,7 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
   private viewportTimer: ReturnType<typeof setTimeout> | null = null;
   private replayTimer: ReturnType<typeof setTimeout> | null = null;
   private suspended = false;
+  private lastSimScopeSig = '';
 
   private clearViewportTimer(): void {
     if (this.viewportTimer !== null) {
@@ -5222,6 +5254,7 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
     this.lastComputeWallMs = 0;
     this.lastComputeDurationMs = 0;
     this.evalCache = null;
+    this.lastSimScopeSig = getSimScopeSignature(ctx.symbol, !ctx.live);
     this.clearViewportTimer();
     this.clearReplayTimer();
     this.settings = normalizeVelaSmcSnrSettings(initialInputs);
@@ -5341,9 +5374,12 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
       prevSettings.showLiveAppSignals !== nextSettings.showLiveAppSignals ||
       prevDismissedCsv !== nextDismissedCsv;
 
+    const nextSimSig = this.ctx ? getSimScopeSignature(this.ctx.symbol, !this.ctx.live) : '';
+    const simScopeChanged = nextSimSig !== this.lastSimScopeSig;
+
     // Visual-only changes (colors, opacity, maxVisibleSignals, layer visibility, HUD tabs)
     // NEVER re-run walk-forward evaluation — they simply re-render the cached evaluation in <1ms!
-    if (!engineInputsChanged && this.lastEvaluation && this.ctx) {
+    if (!engineInputsChanged && !simScopeChanged && this.lastEvaluation && this.ctx) {
       this.emitFromEvaluation(this.lastEvaluation, this.ctx.bars());
       return;
     }
@@ -5441,6 +5477,7 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
         : Date.now();
     this.lastComputeDurationMs = Math.max(0, computeEndMs - computeStartMs);
 
+    this.lastSimScopeSig = getSimScopeSignature(ctx.symbol, isReplay);
     this.evalCache = evaluation.nextCache ?? null;
     this.lastEvaluation = evaluation;
     this.lastComputedBarCount = bars.length;

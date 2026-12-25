@@ -47,6 +47,13 @@ import {
   type VelaSignalLifecycleStatus,
   type VelaWrStatsBucket,
 } from './velaSmcSnrIndicator';
+import {
+  getSimScopeSignature,
+  isXauSimTicker,
+  loadXauSimState,
+  syncAndScopeXauSnrSignals,
+  type XauSimEngineMode,
+} from './forwardSimWindows';
 
 export const VELA_SNR_SND_INDICATOR_TYPE = 'tradevault-snr-snd';
 
@@ -197,6 +204,8 @@ export interface VelaSnrSndSnapshot {
   dismissedCount: number;
   stats: VelaSnrStatsByType;
   filteredStats: VelaSnrStatsByType;
+  isSimMode?: boolean;
+  simEngineMode?: XauSimEngineMode;
   updatedAt: number;
 }
 
@@ -1090,6 +1099,9 @@ export function evaluateVelaSnrSndWalkForward(params: {
         dismissedCount: 0,
         stats: emptyStats,
         filteredStats: emptyStats,
+        isSimMode: !isReplay && isXauSimTicker(cleanTicker) && loadXauSimState().enabled,
+        simEngineMode:
+          !isReplay && isXauSimTicker(cleanTicker) ? loadXauSimState().engineMode : undefined,
         updatedAt: Date.now(),
       },
       activeZones: [],
@@ -1793,6 +1805,25 @@ export function evaluateVelaSnrSndWalkForward(params: {
     };
   }
 
+  const xauSimState = !isReplay && isXauSimTicker(cleanTicker) ? loadXauSimState() : null;
+  const simActive = Boolean(xauSimState?.enabled);
+  const simScopedSignals =
+    simActive && xauSimState
+      ? syncAndScopeXauSnrSignals(
+          orderedSignals,
+          xauSimState,
+          getTimeframeDurationMs(timeframe || '5')
+        )
+      : null;
+  const finalSignals = simScopedSignals ?? orderedSignals;
+  const finalForWr = simScopedSignals ?? forWr;
+  const finalNonDismissedForWr = simScopedSignals
+    ? simScopedSignals.filter((s) => !s.isDismissed)
+    : nonDismissedForWr;
+  const finalDismissedCount = simScopedSignals
+    ? simScopedSignals.filter((s) => s.isDismissed).length
+    : dismissedCount;
+
   return {
     snapshot: {
       ticker: cleanTicker,
@@ -1809,10 +1840,12 @@ export function evaluateVelaSnrSndWalkForward(params: {
       adx14: Number(cachedAdx14.toFixed(1)),
       efficiencyRatio: Number(cachedEr.toFixed(2)),
       activeZoneCount: activeZones.length,
-      signals: orderedSignals,
-      dismissedCount,
-      stats: buildStatsByType(forWr),
-      filteredStats: buildStatsByType(nonDismissedForWr),
+      signals: finalSignals,
+      dismissedCount: finalDismissedCount,
+      stats: buildStatsByType(finalForWr),
+      filteredStats: buildStatsByType(finalNonDismissedForWr),
+      isSimMode: simActive,
+      simEngineMode: simActive ? xauSimState?.engineMode : undefined,
       updatedAt: Date.now(),
     },
     activeZones,
@@ -1955,6 +1988,7 @@ export function buildVelaSnrPrimitives(
   if (settings.showPositionBoxes) {
     const eligible = evaluation.snapshot.signals
       .filter((s) => !s.isDismissed)
+      .filter((s) => !evaluation.snapshot.isSimMode || s.createdTimeMs >= bars[0].time)
       .filter(
         (s) =>
           settings.showHistoricalClosedBoxes ||
@@ -2267,6 +2301,7 @@ class TradeVaultSnrSndNativeIndicator implements NativeIndicator {
   private replayTimer: ReturnType<typeof setTimeout> | null = null;
   private viewportTimer: ReturnType<typeof setTimeout> | null = null;
   private suspended = false;
+  private lastSimScopeSig = '';
 
   private clearTimers(): void {
     if (this.replayTimer !== null) {
@@ -2302,6 +2337,7 @@ class TradeVaultSnrSndNativeIndicator implements NativeIndicator {
     this.lastComputeWallMs = 0;
     this.lastComputeDurationMs = 0;
     this.lastEmitWallMs = 0;
+    this.lastSimScopeSig = getSimScopeSignature(ctx.symbol, !ctx.live);
     this.clearTimers();
     this.settings = normalizeVelaSnrSndSettings(initialInputs);
     if (typeof initialInputs.dismissedCsv === 'string') {
@@ -2403,7 +2439,10 @@ class TradeVaultSnrSndNativeIndicator implements NativeIndicator {
       prev.autoBreakeven !== next.autoBreakeven ||
       prevDismissedCsv !== nextDismissedCsv;
 
-    if (!engineChanged && this.lastEvaluation && this.ctx) {
+    const nextSimSig = this.ctx ? getSimScopeSignature(this.ctx.symbol, !this.ctx.live) : '';
+    const simScopeChanged = nextSimSig !== this.lastSimScopeSig;
+
+    if (!engineChanged && !simScopeChanged && this.lastEvaluation && this.ctx) {
       this.emitFromEvaluation(this.lastEvaluation, this.ctx.bars());
       return;
     }
@@ -2497,6 +2536,7 @@ class TradeVaultSnrSndNativeIndicator implements NativeIndicator {
         : Date.now();
     this.lastComputeDurationMs = Math.max(0, computeEndMs - computeStartMs);
 
+    this.lastSimScopeSig = getSimScopeSignature(ctx.symbol, isReplay);
     this.evalCache = evaluation.nextCache ?? null;
     this.lastEvaluation = evaluation;
     this.lastComputedBarCount = bars.length;

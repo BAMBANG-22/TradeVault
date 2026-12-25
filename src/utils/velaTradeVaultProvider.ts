@@ -1827,3 +1827,78 @@ export async function syncSixMonthHistoryForVela(params: {
   return finalRes;
 }
 
+/**
+ * Fetches latest public BTCUSDT M30 USDⓈ-M Perpetual Futures candles (`fapi.binance.com`)
+ * using browser / proxy / native Capacitor fallback without any API key or server secrets.
+ */
+export async function fetchBtcFuturesM30Bars(limit = 600): Promise<OHLCV[]> {
+  const safeLimit = Math.min(1000, Math.max(300, Math.round(limit)));
+  const qs = new URLSearchParams({
+    symbol: 'BTCUSDT',
+    interval: '30m',
+    limit: String(safeLimit),
+  });
+  const endpoints = [
+    `https://fapi.binance.com/fapi/v1/klines?${qs.toString()}`,
+    `https://data-api.binance.vision/api/v3/klines?${qs.toString()}`,
+    `https://api.binance.com/api/v3/klines?${qs.toString()}`,
+  ];
+
+  for (const url of endpoints) {
+    const raw = await fetchJsonNativeSafe<any[]>(url, 8000);
+    if (!Array.isArray(raw) || raw.length === 0) continue;
+    const mapped: OHLCV[] = raw.map((row: any[]) => ({
+      time: Math.floor(Number(row[0])),
+      open: Number(parseFloat(row[1]).toFixed(2)),
+      high: Number(parseFloat(row[2]).toFixed(2)),
+      low: Number(parseFloat(row[3]).toFixed(2)),
+      close: Number(parseFloat(row[4]).toFixed(2)),
+      volume: Number.isFinite(parseFloat(row[5])) ? parseFloat(row[5]) : undefined,
+    }));
+    const cleaned = sanitizeVelaBars(mapped, true);
+    if (cleaned.length >= 200) {
+      return cleaned;
+    }
+  }
+
+  const cached = await readVelaHistoryBars('BTCUSD', '30');
+  return cached.length > safeLimit ? cached.slice(-safeLimit) : cached;
+}
+
+const xauSimProviderCache = new Map<VelaFeedPreference, TradeVaultVelaProvider>();
+
+function getOrCreateXauSimProvider(preferredFeed: VelaFeedPreference): TradeVaultVelaProvider {
+  const hit = xauSimProviderCache.get(preferredFeed);
+  if (hit) return hit;
+  const created = new TradeVaultVelaProvider({ preferredFeed });
+  xauSimProviderCache.set(preferredFeed, created);
+  return created;
+}
+
+/**
+ * Fetches latest XAUUSD M5 bars for standalone SMC+SNR forward simulation, reusing
+ * TradeVaultVelaProvider's delta hydration, IndexedDB archive, and offline/rate-limit fallbacks.
+ */
+export async function fetchXauUsdM5Bars(
+  preferredFeed: VelaFeedPreference = 'twelvedata',
+  existingProvider?: TradeVaultVelaProvider | null,
+  limit = 1500
+): Promise<OHLCV[]> {
+  const safeLimit = Math.min(3000, Math.max(400, Math.round(limit)));
+  const provider = existingProvider ?? getOrCreateXauSimProvider(preferredFeed);
+
+  let bars = await provider.ensureTimeframeHistoryHydrated('XAUUSD', '5', true);
+  if (!bars || bars.length < 200) {
+    bars = await provider.getBars('XAUUSD', '5', { limit: safeLimit });
+  }
+  if (!bars || bars.length < 200) {
+    const cached = await readVelaHistoryBars('XAUUSD', '5', Date.now(), preferredFeed);
+    if (cached.length >= 200) {
+      bars = sanitizeVelaBars(cached, false);
+    }
+  }
+  if (!bars || bars.length === 0) return [];
+  return bars.length > safeLimit ? bars.slice(-safeLimit) : bars;
+}
+
+
