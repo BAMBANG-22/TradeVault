@@ -9,7 +9,7 @@ import {
   type Mt5BridgeWorkerConfig,
 } from './mt5BridgeWorker';
 
-export type Mt5BridgeEngine = 'SMC' | 'SNR' | 'CRYPTO';
+export type Mt5BridgeEngine = 'SMC' | 'SNR' | 'STEP' | 'CRYPTO';
 export type Mt5BridgeDirection = 'BUY' | 'SELL';
 export type Mt5BridgeOrderKind = 'MARKET' | 'LIMIT';
 export type Mt5BridgeStatus =
@@ -39,6 +39,8 @@ export interface Mt5BridgeSignal {
   slPips: number;
   lotSize: number;
   autoBreakeven: boolean;
+  splitTp1?: boolean;
+  maxConcurrent?: number;
   createdTimeMs: number;
   publishedAtMs: number;
   expiresAtMs: number;
@@ -77,7 +79,7 @@ const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60; // 30 days
 
 const SYMBOL_REGEX = /^[A-Z0-9._-]{3,16}$/;
 const SIGNAL_ID_REGEX = /^[A-Za-z0-9._:-]{6,140}$/;
-const ALLOWED_ENGINES = new Set<string>(['SMC', 'SNR', 'CRYPTO']);
+const ALLOWED_ENGINES = new Set<string>(['SMC', 'SNR', 'STEP', 'CRYPTO']);
 const ALLOWED_DIRECTIONS = new Set<string>(['BUY', 'SELL']);
 const ALLOWED_ORDER_KINDS = new Set<string>(['MARKET', 'LIMIT']);
 const ALLOWED_ACK_STATUS = new Set<string>(['EXECUTED', 'SKIPPED', 'FAILED']);
@@ -493,6 +495,7 @@ export function registerMt5BridgeRoutes(app: Express, baseDir: string): void {
           ? Number(lotSize.toFixed(2))
           : 0.1;
 
+      const targetLabel = sanitizeShortText(item.targetLabel || 'TP2', 16);
       const sig: Mt5BridgeSignal = {
         id,
         symbol,
@@ -501,7 +504,7 @@ export function registerMt5BridgeRoutes(app: Express, baseDir: string): void {
         orderKind: orderKind as Mt5BridgeOrderKind,
         tier: sanitizeShortText(item.tier || 'STANDARD', 24),
         label: sanitizeShortText(item.label || `${engine} ${direction}`, 64),
-        targetLabel: sanitizeShortText(item.targetLabel || 'TP2', 16),
+        targetLabel,
         rr: Number.isFinite(rr) && rr > 0 && rr <= 20 ? Number(rr.toFixed(2)) : 2,
         entry,
         stopLoss,
@@ -512,6 +515,8 @@ export function registerMt5BridgeRoutes(app: Express, baseDir: string): void {
         slPips: Number.isFinite(slPips) && slPips > 0 && slPips <= 1000 ? Math.round(slPips) : 50,
         lotSize: safeLot,
         autoBreakeven: Boolean(item.autoBreakeven),
+        splitTp1: Boolean(item.splitTp1) && targetLabel !== 'TP1',
+        maxConcurrent: Math.max(1, Math.min(3, Math.round(Number(item.maxConcurrent) || 1))),
         createdTimeMs,
         publishedAtMs: now,
         expiresAtMs: now + (orderKind === 'LIMIT' ? LIMIT_EXPIRY_MS : MARKET_EXPIRY_MS),
@@ -871,6 +876,9 @@ export function registerMt5BridgeRoutes(app: Express, baseDir: string): void {
           s.targetLabel === 'TP1' ? '1' : '0',
           String(s.expiresAtMs),
           s.label,
+          s.splitTp1 && s.targetLabel !== 'TP1' ? '1' : '0',
+          s.tp1.toFixed(5),
+          String(Math.max(1, Math.min(3, Math.round(Number(s.maxConcurrent) || 1)))),
         ].join('|')
       );
       res.send(`${lines.join('\n')}\n`);

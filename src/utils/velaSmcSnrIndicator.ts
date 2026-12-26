@@ -69,6 +69,7 @@ export type VelaPositionTargetMode = 'TP1' | 'TP2' | 'TP_MAX';
 export type VelaReplayWrMode = 'SESSION_RESET' | 'CUMULATIVE';
 export type VelaWrSourceMode = 'CHART_HISTORY' | 'LIVE_APP';
 export type VelaHtfTrendBias = 'BULLISH' | 'BEARISH' | 'FLAT';
+export type VelaSplitOutcomeTag = 'TP1_RUN' | 'TP1_BE' | 'TP1_SL' | 'TP1_FULL';
 export type VelaSignalLifecycleStatus =
   | 'PENDING'
   | 'RUNNING'
@@ -90,6 +91,9 @@ export interface VelaSmcSnrSettings {
   lotSize: number; // Custom standard lot size (0.01..100, default 0.10)
   showProfitUsd: boolean; // Show estimated profit/loss in USD alongside pips
   autoBreakevenAt1R: boolean; // Move SL to entry once price reaches +1.5R (legacy key kept for storage compat)
+  splitTp1Enabled: boolean; // Split 50/50: close 50% at TP1 (+1R), let remaining 50% run to active target with BE
+  multiSetupEnabled: boolean; // Option B: allow concurrent setups (2x/3x) with zone isolation & min price gap
+  maxConcurrentSetups: number; // Max simultaneous active setups when multiSetupEnabled is ON (2 or 3)
   filterDeadSession: boolean; // Skip low-liquidity rollover spread hours & choppy Asia session
   showSmcZones: boolean;
   showSnrZones: boolean;
@@ -119,6 +123,9 @@ export const DEFAULT_VELA_SMC_SNR_SETTINGS: VelaSmcSnrSettings = {
   lotSize: 0.1, // Default 0.10 lot ($1.00/pip on XAUUSD/EURUSD)
   showProfitUsd: true,
   autoBreakevenAt1R: true, // Move SL to entry at +1.5R to protect runners without choking +1R pullbacks
+  splitTp1Enabled: false,
+  multiSetupEnabled: false,
+  maxConcurrentSetups: 2,
   filterDeadSession: true,
   showSmcZones: true,
   showSnrZones: false,
@@ -168,6 +175,8 @@ export interface VelaTrackedSignal {
   rMultiple: number | null;
   pips: number | null;
   profitUsdPerLot: number | null; // Closed USD P&L scaled for 1.00 standard lot
+  splitTp1Secured?: boolean;
+  splitOutcomeTag?: VelaSplitOutcomeTag;
   mt5OffsetAppliedUsd: number;
   isDismissed: boolean;
 }
@@ -417,6 +426,20 @@ export function normalizeVelaSmcSnrSettings(
       typeof src.autoBreakevenAt1R === 'boolean'
         ? src.autoBreakevenAt1R
         : DEFAULT_VELA_SMC_SNR_SETTINGS.autoBreakevenAt1R,
+    splitTp1Enabled:
+      typeof src.splitTp1Enabled === 'boolean'
+        ? src.splitTp1Enabled
+        : DEFAULT_VELA_SMC_SNR_SETTINGS.splitTp1Enabled,
+    multiSetupEnabled:
+      typeof src.multiSetupEnabled === 'boolean'
+        ? src.multiSetupEnabled
+        : DEFAULT_VELA_SMC_SNR_SETTINGS.multiSetupEnabled,
+    maxConcurrentSetups: clampNum(
+      src.maxConcurrentSetups,
+      DEFAULT_VELA_SMC_SNR_SETTINGS.maxConcurrentSetups,
+      2,
+      3
+    ),
     filterDeadSession:
       typeof src.filterDeadSession === 'boolean'
         ? src.filterDeadSession
@@ -563,6 +586,9 @@ export function smcSnrSettingsToVelaInputs(
     lotSize: settings.lotSize,
     showProfitUsd: settings.showProfitUsd,
     autoBreakevenAt1R: settings.autoBreakevenAt1R,
+    splitTp1Enabled: settings.splitTp1Enabled,
+    multiSetupEnabled: settings.multiSetupEnabled,
+    maxConcurrentSetups: settings.maxConcurrentSetups,
     filterDeadSession: settings.filterDeadSession,
     showSmcZones: settings.showSmcZones,
     showSnrZones: settings.showSnrZones,
@@ -2965,7 +2991,8 @@ export function evaluateSignalLifecycleOnBars(
   ticker: string,
   expiryBars: number,
   isDismissed: boolean,
-  autoBreakevenAt1R: boolean = false
+  autoBreakevenAt1R: boolean = false,
+  splitTp1Enabled: boolean = false
 ): VelaTrackedSignal {
   const { price: activeTarget, label: targetLabel } = pickTargetPrice(cand, targetMode);
   const risk = Math.max(1e-6, Math.abs(cand.entry - cand.stopLoss));
@@ -2973,6 +3000,12 @@ export function evaluateSignalLifecycleOnBars(
   const rr = Number((reward / risk).toFixed(2));
   const pipUnit = getPricePipUnit(ticker, cand.entry);
   const slPips = Math.round(risk / pipUnit);
+  const splitActive = Boolean(splitTp1Enabled) && targetMode !== 'TP1';
+  const tp1Reward = Math.max(1e-6, Math.abs(cand.tp1 - cand.entry));
+  const tp1Rr = Number((tp1Reward / risk).toFixed(2));
+  const tp1PipsExact = tp1Reward / pipUnit;
+  const fullPipsExact = reward / pipUnit;
+  const slPipsExact = risk / pipUnit;
 
   let status: VelaSignalLifecycleStatus = 'PENDING';
   let filledBarIndex: number | null = null;
@@ -2983,6 +3016,8 @@ export function evaluateSignalLifecycleOnBars(
   let rMultiple: number | null = null;
   let pips: number | null = null;
   let breakevenArmed = false;
+  let tp1Banked = false;
+  let splitOutcomeTag: VelaSplitOutcomeTag | undefined;
 
   const isBuy = cand.direction === 'BUY';
   const startScan = cand.createdBarIndex + 1;
@@ -3009,13 +3044,24 @@ export function evaluateSignalLifecycleOnBars(
           pips = -slPips;
           break;
         }
+        if (splitActive) {
+          const hitTp1FillBar = isBuy ? bar.high >= cand.tp1 : bar.low <= cand.tp1;
+          if (hitTp1FillBar) tp1Banked = true;
+        }
         if (hitTpFillBar) {
           status = 'WIN';
           closedBarIndex = j;
           closedTimeMs = bar.time;
           filledReachPrice = activeTarget;
-          rMultiple = rr;
-          pips = Math.round(reward / pipUnit);
+          if (splitActive) {
+            tp1Banked = true;
+            rMultiple = Number((0.5 * tp1Rr + 0.5 * rr).toFixed(2));
+            pips = Math.round(0.5 * tp1PipsExact + 0.5 * fullPipsExact);
+            splitOutcomeTag = 'TP1_FULL';
+          } else {
+            rMultiple = rr;
+            pips = Math.round(fullPipsExact);
+          }
           break;
         }
         if (autoBreakevenAt1R && targetMode !== 'TP1') {
@@ -3075,9 +3121,25 @@ export function evaluateSignalLifecycleOnBars(
       const hitStop = isBuy ? bar.low <= effectiveStop : bar.high >= effectiveStop;
       const hitTp = isBuy ? bar.high >= activeTarget : bar.low <= activeTarget;
 
-      // Conservative rule: if both hit in the same candle, stop takes precedence (never inflates WR)
+      // Conservative rule: if stop is touched before/on same candle as target/TP1, stop takes precedence
       if (hitStop) {
-        if (breakevenArmed) {
+        if (splitActive && tp1Banked) {
+          closedBarIndex = j;
+          closedTimeMs = bar.time;
+          if (breakevenArmed) {
+            status = 'WIN';
+            filledReachPrice = cand.entry;
+            rMultiple = Number((0.5 * tp1Rr).toFixed(2));
+            pips = Math.round(0.5 * tp1PipsExact);
+            splitOutcomeTag = 'TP1_BE';
+          } else {
+            status = 'BREAKEVEN';
+            filledReachPrice = cand.stopLoss;
+            rMultiple = Number((0.5 * (tp1Rr - 1)).toFixed(2));
+            pips = Math.round(0.5 * (tp1PipsExact - slPipsExact));
+            splitOutcomeTag = 'TP1_SL';
+          }
+        } else if (breakevenArmed) {
           status = 'BREAKEVEN';
           closedBarIndex = j;
           closedTimeMs = bar.time;
@@ -3095,13 +3157,25 @@ export function evaluateSignalLifecycleOnBars(
         break;
       }
 
+      if (splitActive && !tp1Banked) {
+        const hitTp1 = isBuy ? bar.high >= cand.tp1 : bar.low <= cand.tp1;
+        if (hitTp1) tp1Banked = true;
+      }
+
       if (hitTp) {
         status = 'WIN';
         closedBarIndex = j;
         closedTimeMs = bar.time;
         filledReachPrice = activeTarget;
-        rMultiple = rr;
-        pips = Math.round(reward / pipUnit);
+        if (splitActive) {
+          tp1Banked = true;
+          rMultiple = Number((0.5 * tp1Rr + 0.5 * rr).toFixed(2));
+          pips = Math.round(0.5 * tp1PipsExact + 0.5 * fullPipsExact);
+          splitOutcomeTag = 'TP1_FULL';
+        } else {
+          rMultiple = rr;
+          pips = Math.round(fullPipsExact);
+        }
         break;
       }
 
@@ -3123,17 +3197,39 @@ export function evaluateSignalLifecycleOnBars(
     }
   }
 
-  const exitRefPrice =
-    status === 'WIN' ? activeTarget : status === 'LOSS' ? cand.stopLoss : cand.entry;
-  const dollarSpec = getPairDollarSpec(ticker, exitRefPrice);
-  const profitUsdPerLot: number | null =
-    status === 'BREAKEVEN'
-      ? 0
-      : status === 'WIN'
-        ? Number(((reward / pipUnit) * dollarSpec.pipValuePerStdLotUsd).toFixed(4))
-        : status === 'LOSS'
-          ? -Number(((risk / pipUnit) * dollarSpec.pipValuePerStdLotUsd).toFixed(4))
-          : null;
+  if (status === 'RUNNING' && splitActive && tp1Banked) {
+    splitOutcomeTag = 'TP1_RUN';
+  }
+
+  const tp1Spec = getPairDollarSpec(ticker, cand.tp1);
+  const fullSpec = getPairDollarSpec(ticker, activeTarget);
+  const lossSpec = getPairDollarSpec(ticker, cand.stopLoss);
+  const tp1UsdPerLot = tp1PipsExact * tp1Spec.pipValuePerStdLotUsd;
+  const fullUsdPerLot = fullPipsExact * fullSpec.pipValuePerStdLotUsd;
+  const lossUsdPerLot = -slPipsExact * lossSpec.pipValuePerStdLotUsd;
+
+  let profitUsdPerLot: number | null = null;
+  if (splitActive) {
+    if (status === 'WIN') {
+      profitUsdPerLot =
+        splitOutcomeTag === 'TP1_BE'
+          ? Number((0.5 * tp1UsdPerLot).toFixed(4))
+          : Number((0.5 * tp1UsdPerLot + 0.5 * fullUsdPerLot).toFixed(4));
+    } else if (status === 'BREAKEVEN') {
+      profitUsdPerLot = Number((0.5 * tp1UsdPerLot + 0.5 * lossUsdPerLot).toFixed(4));
+    } else if (status === 'LOSS') {
+      profitUsdPerLot = Number(lossUsdPerLot.toFixed(4));
+    }
+  } else {
+    profitUsdPerLot =
+      status === 'BREAKEVEN'
+        ? 0
+        : status === 'WIN'
+          ? Number(fullUsdPerLot.toFixed(4))
+          : status === 'LOSS'
+            ? Number(lossUsdPerLot.toFixed(4))
+            : null;
+  }
 
   return {
     id: cand.id,
@@ -3167,6 +3263,8 @@ export function evaluateSignalLifecycleOnBars(
     rMultiple,
     pips,
     profitUsdPerLot,
+    splitTp1Secured: splitActive && tp1Banked ? true : undefined,
+    splitOutcomeTag,
     mt5OffsetAppliedUsd: cand.mt5OffsetAppliedUsd,
     isDismissed,
   };
@@ -3209,6 +3307,8 @@ export interface VelaWalkForwardCache {
   offsetIndex: number;
   maxSlPips: number;
   filterDeadSession: boolean;
+  multiSetupEnabled: boolean;
+  maxConcurrentSetups: number;
   prevBarCount: number;
   safeBarBoundary: number;
   safeBarBoundaryTimeMs: number;
@@ -3246,6 +3346,7 @@ export interface VelaWalkForwardCache {
   activeTailCandidateIndex: number | null;
   stage2TargetMode: VelaPositionTargetMode;
   stage2AutoBreakeven: boolean;
+  stage2SplitTp1Enabled: boolean;
   stage2ClosedSignals: Map<string, VelaTrackedSignal>;
   cachedAppTradingMode: TradingConfluenceMode;
   cachedLiveAppStats: VelaSmcSnrSnapshot['liveAppStats'];
@@ -3518,11 +3619,25 @@ export function evaluateVelaSmcSnrWalkForward(params: {
   // 100% invariant to defaultTarget (TP1/TP2/TP Max), Auto-BE toggle, visual settings, and strategy display filter!
   let canonicalCandidates: RawCandidateSignal[] = [];
 
-  // Stateful canonical EA position tracker (strictly sequential — zero lookahead, zero spam stacking!)
+  // Stateful canonical EA position tracker (strictly sequential when multiSetupEnabled is OFF — zero lookahead, zero spam!)
   let activeTradeUntilBar = -1;
   let resolvedActiveTradeUntilBar = -1;
   let cooldownUntilBySide: Record<'BUY' | 'SELL', number> = { BUY: -1, SELL: -1 };
   let activeTailCandidateIndex: number | null = null;
+
+  // Option B multi-setup active slot tracker (only active when settings.multiSetupEnabled === true)
+  const useMultiSetup = Boolean(settings.multiSetupEnabled);
+  const maxConcurrentCap = useMultiSetup ? Math.max(2, Math.min(3, Math.round(settings.maxConcurrentSetups || 2))) : 1;
+  const MIN_CONCURRENT_ENTRY_GAP_BARS = 3;
+  const multiActiveSlots: Array<{
+    untilBar: number;
+    createdBarIndex: number;
+    direction: 'BUY' | 'SELL';
+    entry: number;
+    zoneLow: number;
+    zoneHigh: number;
+  }> = [];
+  let lastMultiAcceptedBarIdx = -999;
 
   // In Live mode, detect new setups ONLY on strictly CLOSED M5 candles (prevents mid-candle repaint/flicker).
   // In Replay mode, the rightmost bar is already a closed historical candle.
@@ -3637,6 +3752,8 @@ export function evaluateVelaSmcSnrWalkForward(params: {
       prevCache.offsetIndex === offsetIndex &&
       prevCache.maxSlPips === settings.maxSlPips &&
       prevCache.filterDeadSession === settings.filterDeadSession &&
+      !settings.multiSetupEnabled &&
+      !prevCache.multiSetupEnabled &&
       bars.length >= prevCache.prevBarCount &&
       detectionEndExclusive >= prevCache.prevDetectionEndExclusive &&
       bars[0].time === prevCache.firstBarTimeMs &&
@@ -3707,8 +3824,21 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     }
 
     for (let globalIdx = startGlobalIdx; globalIdx < detectionEndExclusive; globalIdx++) {
-      // Skip while an earlier canonical M5 position is still actively running (EA anti-spam rule)
-      if (globalIdx <= activeTradeUntilBar) continue;
+      if (useMultiSetup) {
+        // Prune closed/expired slots causally up to globalIdx
+        for (let k = multiActiveSlots.length - 1; k >= 0; k--) {
+          if (multiActiveSlots[k].untilBar < globalIdx) {
+            multiActiveSlots.splice(k, 1);
+          }
+        }
+        if (multiActiveSlots.length >= maxConcurrentCap) continue;
+        if (multiActiveSlots.length > 0 && globalIdx - lastMultiAcceptedBarIdx < MIN_CONCURRENT_ENTRY_GAP_BARS) {
+          continue;
+        }
+      } else {
+        // Skip while an earlier canonical M5 position is still actively running (EA anti-spam rule)
+        if (globalIdx <= activeTradeUntilBar) continue;
+      }
 
       const closedM15Idx = m15Data.barToClosedM15Idx[globalIdx];
       if (closedM15Idx < 16) continue;
@@ -4010,6 +4140,25 @@ export function evaluateVelaSmcSnrWalkForward(params: {
                 ? `HR ${poiTag} · M5`
                 : `HR ${poiTag} · ${structTag}`;
 
+        const candZoneLow = roundP(Math.min(zoneLow, zoneHigh));
+        const candZoneHigh = roundP(Math.max(zoneLow, zoneHigh));
+
+        if (useMultiSetup && multiActiveSlots.length > 0) {
+          const minPriceSpacing = Math.max(
+            atr * 0.85,
+            pipUnit * Math.min(25, Math.max(12, Math.round(pairProfile.defaultMaxSlPips * 0.3)))
+          );
+          const blockedByExistingSlot = multiActiveSlots.some((slot) => {
+            if (slot.direction !== dir) return false;
+            const zoneOverlaps =
+              candZoneLow <= slot.zoneHigh + atr * 0.1 &&
+              candZoneHigh >= slot.zoneLow - atr * 0.1;
+            const tooCloseInPrice = Math.abs(entry - slot.entry) < minPriceSpacing;
+            return zoneOverlaps || tooCloseInPrice;
+          });
+          if (blockedByExistingSlot) continue;
+        }
+
         chosenCandidate = {
           id: `ea_smc_${dir}_${bar.time}_${entry}`,
           origin: 'CHART_ENGINE',
@@ -4026,8 +4175,8 @@ export function evaluateVelaSmcSnrWalkForward(params: {
           tp1,
           tp2,
           tpMax,
-          zoneLow: roundP(Math.min(zoneLow, zoneHigh)),
-          zoneHigh: roundP(Math.max(zoneLow, zoneHigh)),
+          zoneLow: candZoneLow,
+          zoneHigh: candZoneHigh,
           zoneStartBarIndex,
           mt5OffsetAppliedUsd: 0,
         };
@@ -4048,24 +4197,48 @@ export function evaluateVelaSmcSnrWalkForward(params: {
 
         canonicalCandidates.push(chosenCandidate);
 
-        if (
-          canonicalLock.status === 'WIN' ||
-          canonicalLock.status === 'LOSS' ||
-          canonicalLock.status === 'BREAKEVEN'
-        ) {
-          resolvedActiveTradeUntilBar = canonicalLock.closedBarIndex ?? globalIdx;
-          activeTradeUntilBar = resolvedActiveTradeUntilBar;
-          activeTailCandidateIndex = null;
-          if (canonicalLock.status === 'LOSS') {
-            cooldownUntilBySide[canonicalLock.direction] = activeTradeUntilBar + postSlCooldownBars;
-          } else {
-            cooldownUntilBySide[canonicalLock.direction] = activeTradeUntilBar + postWinCooldownBars;
+        if (useMultiSetup) {
+          lastMultiAcceptedBarIdx = globalIdx;
+          let slotUntilBar = bars.length;
+          if (
+            canonicalLock.status === 'WIN' ||
+            canonicalLock.status === 'LOSS' ||
+            canonicalLock.status === 'BREAKEVEN'
+          ) {
+            slotUntilBar = canonicalLock.closedBarIndex ?? globalIdx;
+            cooldownUntilBySide[canonicalLock.direction] =
+              slotUntilBar + (canonicalLock.status === 'LOSS' ? postSlCooldownBars : postWinCooldownBars);
+          } else if (canonicalLock.status === 'EXPIRED' || canonicalLock.status === 'INVALIDATED') {
+            slotUntilBar = Math.max(globalIdx, (canonicalLock.closedBarIndex ?? globalIdx + 1) - 1);
           }
-        } else if (canonicalLock.status === 'RUNNING' || canonicalLock.status === 'PENDING') {
-          activeTradeUntilBar = bars.length;
-          activeTailCandidateIndex = canonicalCandidates.length - 1;
+          multiActiveSlots.push({
+            untilBar: slotUntilBar,
+            createdBarIndex: globalIdx,
+            direction: chosenCandidate.direction,
+            entry: chosenCandidate.entry,
+            zoneLow: chosenCandidate.zoneLow,
+            zoneHigh: chosenCandidate.zoneHigh,
+          });
         } else {
-          activeTailCandidateIndex = null;
+          if (
+            canonicalLock.status === 'WIN' ||
+            canonicalLock.status === 'LOSS' ||
+            canonicalLock.status === 'BREAKEVEN'
+          ) {
+            resolvedActiveTradeUntilBar = canonicalLock.closedBarIndex ?? globalIdx;
+            activeTradeUntilBar = resolvedActiveTradeUntilBar;
+            activeTailCandidateIndex = null;
+            if (canonicalLock.status === 'LOSS') {
+              cooldownUntilBySide[canonicalLock.direction] = activeTradeUntilBar + postSlCooldownBars;
+            } else {
+              cooldownUntilBySide[canonicalLock.direction] = activeTradeUntilBar + postWinCooldownBars;
+            }
+          } else if (canonicalLock.status === 'RUNNING' || canonicalLock.status === 'PENDING') {
+            activeTradeUntilBar = bars.length;
+            activeTailCandidateIndex = canonicalCandidates.length - 1;
+          } else {
+            activeTailCandidateIndex = null;
+          }
         }
       }
     }
@@ -4079,7 +4252,8 @@ export function evaluateVelaSmcSnrWalkForward(params: {
     prevCache != null &&
     prevCache.ticker === cleanTicker &&
     prevCache.stage2TargetMode === settings.defaultTarget &&
-    prevCache.stage2AutoBreakeven === settings.autoBreakevenAt1R;
+    prevCache.stage2AutoBreakeven === settings.autoBreakevenAt1R &&
+    prevCache.stage2SplitTp1Enabled === settings.splitTp1Enabled;
   const stage2ClosedSignals = new Map<string, VelaTrackedSignal>();
 
   const evaluatedChartSignals: VelaTrackedSignal[] = [];
@@ -4105,7 +4279,8 @@ export function evaluateVelaSmcSnrWalkForward(params: {
         cleanTicker,
         limitExpiryBars,
         isDis,
-        settings.autoBreakevenAt1R
+        settings.autoBreakevenAt1R,
+        settings.splitTp1Enabled
       );
     }
 
@@ -4195,7 +4370,8 @@ export function evaluateVelaSmcSnrWalkForward(params: {
           cleanTicker,
           18,
           dismissedIds.has(appCand.id),
-          settings.autoBreakevenAt1R
+          settings.autoBreakevenAt1R,
+          settings.splitTp1Enabled
         )
       );
     }
@@ -4546,6 +4722,8 @@ export function evaluateVelaSmcSnrWalkForward(params: {
       offsetIndex,
       maxSlPips: settings.maxSlPips,
       filterDeadSession: settings.filterDeadSession,
+      multiSetupEnabled: settings.multiSetupEnabled,
+      maxConcurrentSetups: settings.maxConcurrentSetups,
       prevBarCount: bars.length,
       safeBarBoundary: nextSafeBoundary,
       safeBarBoundaryTimeMs: nextSafeBar ? nextSafeBar.time : 0,
@@ -4586,6 +4764,7 @@ export function evaluateVelaSmcSnrWalkForward(params: {
       activeTailCandidateIndex,
       stage2TargetMode: settings.defaultTarget,
       stage2AutoBreakeven: settings.autoBreakevenAt1R,
+      stage2SplitTp1Enabled: settings.splitTp1Enabled,
       stage2ClosedSignals,
       cachedAppTradingMode: appTradingMode,
       cachedLiveAppStats: liveAppStats,
@@ -4988,13 +5167,21 @@ export function buildVelaPrimitives(
           : '';
       const statusBadge =
         sig.status === 'WIN'
-          ? `WIN ${sig.targetLabel} +${sig.pips ?? 0}p (+${sig.rr}R${usdSuffix})`
+          ? sig.splitOutcomeTag === 'TP1_BE'
+            ? `WIN TP1+BE +${sig.pips ?? 0}p (+${sig.rMultiple ?? 0.5}R${usdSuffix})`
+            : sig.splitOutcomeTag === 'TP1_FULL'
+              ? `WIN TP1+${sig.targetLabel} +${sig.pips ?? 0}p (+${sig.rMultiple ?? sig.rr}R${usdSuffix})`
+              : `WIN ${sig.targetLabel} +${sig.pips ?? 0}p (+${sig.rMultiple ?? sig.rr}R${usdSuffix})`
           : sig.status === 'LOSS'
             ? `SL -${sig.slPips}p (-1R${usdSuffix})`
             : sig.status === 'BREAKEVEN'
-              ? `BE 0p (0R${usdSuffix})`
+              ? sig.splitOutcomeTag === 'TP1_SL'
+                ? `BE TP1/SL 0p (0R${usdSuffix})`
+                : `BE 0p (0R${usdSuffix})`
               : sig.status === 'RUNNING'
-                ? `FILLED · SL ${sig.slPips}p · 1:${sig.rr}`
+                ? sig.splitOutcomeTag === 'TP1_RUN'
+                  ? `TP1 OK · RUN 50% · 1:${sig.rr}`
+                  : `FILLED · SL ${sig.slPips}p · 1:${sig.rr}`
                 : `${rankTag} ${sig.label} · SL ${sig.slPips}p · 1:${sig.rr}${mt5Suffix}`;
 
       // Layer 1A: Base Unfilled TP Box
@@ -5183,6 +5370,9 @@ const SMC_SNR_INPUT_SCHEMA: InputSchema[] = [
   { key: 'lotSize', title: 'Lot Size', type: 'float', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.lotSize, min: 0.01, max: 100, step: 0.01 },
   { key: 'showProfitUsd', title: 'Show Profit ($)', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.showProfitUsd },
   { key: 'autoBreakevenAt1R', title: 'Auto Breakeven at +1.5R', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.autoBreakevenAt1R },
+  { key: 'splitTp1Enabled', title: 'Split 50/50 TP1 + Runner', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.splitTp1Enabled },
+  { key: 'multiSetupEnabled', title: 'Multi-Setup Concurrent Mode', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.multiSetupEnabled },
+  { key: 'maxConcurrentSetups', title: 'Max Concurrent Setups', type: 'int', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.maxConcurrentSetups, min: 2, max: 3, step: 1 },
   { key: 'filterDeadSession', title: 'Skip Rollover Spread Hours', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.filterDeadSession },
   { key: 'showSmcZones', title: 'Show SMC Zones', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.showSmcZones },
   { key: 'showSnrZones', title: 'Show SNR Zones', type: 'bool', defval: DEFAULT_VELA_SMC_SNR_SETTINGS.showSnrZones },
@@ -5370,6 +5560,9 @@ class TradeVaultSmcSnrNativeIndicator implements NativeIndicator {
       prevSettings.showTierHighRisk !== nextSettings.showTierHighRisk ||
       prevSettings.maxSlPips !== nextSettings.maxSlPips ||
       prevSettings.autoBreakevenAt1R !== nextSettings.autoBreakevenAt1R ||
+      prevSettings.splitTp1Enabled !== nextSettings.splitTp1Enabled ||
+      prevSettings.multiSetupEnabled !== nextSettings.multiSetupEnabled ||
+      prevSettings.maxConcurrentSetups !== nextSettings.maxConcurrentSetups ||
       prevSettings.filterDeadSession !== nextSettings.filterDeadSession ||
       prevSettings.showLiveAppSignals !== nextSettings.showLiveAppSignals ||
       prevDismissedCsv !== nextDismissedCsv;

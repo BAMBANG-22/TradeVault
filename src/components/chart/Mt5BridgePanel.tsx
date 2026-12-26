@@ -31,14 +31,17 @@ import {
 } from '../../utils/mt5BridgeClient';
 import type { VelaSmcSnrSettings } from '../../utils/velaSmcSnrIndicator';
 import type { VelaSnrSndSettings } from '../../utils/velaSnrSndIndicator';
+import type { VelaMicroStepSettings } from '../../utils/velaMicroStepIndicator';
 
 export interface ChartWorkerSettingsSnapshot {
   ticker: string;
   feedPreference: 'twelvedata' | 'binance';
   smcEnabled: boolean;
   snrEnabled: boolean;
+  microStepEnabled?: boolean;
   smcSettings: VelaSmcSnrSettings;
   snrSettings: VelaSnrSndSettings;
+  microStepSettings?: VelaMicroStepSettings;
   lotSize: number;
   tradingConfluenceMode: 'SCALP' | 'SWING';
   mt5PriceOffset: number;
@@ -294,6 +297,7 @@ export const Mt5BridgePanel: React.FC<Mt5BridgePanelProps> = ({
           feedPreference: nextFeed,
           smcEnabled: chartWorkerSnapshot.smcEnabled,
           snrEnabled: chartWorkerSnapshot.snrEnabled,
+          microStepEnabled: Boolean(chartWorkerSnapshot.microStepEnabled),
           cryptoEnabled: false,
           lotSize: chartWorkerSnapshot.lotSize,
           pollIntervalSec: nextPollSec,
@@ -301,6 +305,9 @@ export const Mt5BridgePanel: React.FC<Mt5BridgePanelProps> = ({
           mt5PriceOffset: chartWorkerSnapshot.mt5PriceOffset,
           smcSettings: chartWorkerSnapshot.smcSettings,
           snrSettings: chartWorkerSnapshot.snrSettings,
+          ...(chartWorkerSnapshot.microStepSettings
+            ? { microStepSettings: chartWorkerSnapshot.microStepSettings }
+            : {}),
         },
         bridgeToken || undefined
       );
@@ -583,7 +590,7 @@ export const Mt5BridgePanel: React.FC<Mt5BridgePanelProps> = ({
                 type="button"
                 disabled={workerBusy}
                 onClick={() => void handleSaveWorkerConfig()}
-                title={tr('Salin setting SMC/SNR/Lot App ke Worker Server', 'Sync App SMC/SNR/Lot settings to Server Worker')}
+                title={tr('Salin setting SMC/SNR/Step/Lot App ke Worker Server', 'Sync App SMC/SNR/Step/Lot settings to Server Worker')}
                 className="h-6 px-2 rounded-md border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#161A22] hover:bg-[#F4F4F5] dark:hover:bg-[#1D222C] text-[9.5px] font-medium text-[#0F172A] dark:text-[#F2F4F7] cursor-pointer shrink-0 disabled:opacity-50"
               >
                 {tr('Sync Setting', 'Sync Config')}

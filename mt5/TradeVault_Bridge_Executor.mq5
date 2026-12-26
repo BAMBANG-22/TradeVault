@@ -30,17 +30,19 @@ input group "=== 2. LOT & EKSEKUSI ==="
 input ENUM_BRIDGE_LOT_MODE InpLotMode             = BLOT_FIXED;   // Mode Lot
 input double               InpFixedLot            = 0.10;         // Lot Tetap (jika BLOT_FIXED)
 input double               InpRiskPercent         = 1.0;          // Risiko % (jika BLOT_RISK_PCT)
-input bool                 InpOnePosPerEngine     = true;         // Maks 1 posisi aktif per engine (SMC / SNR)
+input bool                 InpOnePosPerEngine     = true;         // Maks 1 posisi aktif per engine (SMC / SNR / STEP)
 input bool                 InpAnchorSlTpToFill    = true;         // Jaga jarak SL/TP relatif ke harga fill broker
 input double               InpMaxPriceDriftPips   = 15.0;         // Skip MARKET jika selisih harga > N pips (0=Off)
 input int                  InpMaxSpreadPoints     = 0;            // Max Spread Points (0=Off)
-input int                  InpLimitExpiryMinutes  = 40;           // Expiry Pending Limit A+ (menit)
+input int                  InpLimitExpiryMinutes  = 40;           // Expiry Pending Limit SMC/SNR (menit)
+input int                  InpStepLimitExpiryMin  = 15;           // Expiry Pending Limit Micro-Step (menit)
 
 input group "=== 3. PROTEKSI & MAGIC ==="
 input bool                 InpLocalAutoBe         = true;         // Auto-BE lokal (+1.5R, non-TP1)
 input double               InpBeTriggerR          = 1.5;          // Trigger Auto-BE (kelipatan R)
 input ulong                InpMagicSMC            = 202631;       // Magic Number SMC Bridge
 input ulong                InpMagicSNR            = 202632;       // Magic Number SNR Bridge
+input ulong                InpMagicSTEP           = 202633;       // Magic Number Micro-Step Bridge
 input int                  InpDeviationPoints     = 30;           // Max Slippage Points
 input bool                 InpShowStatusComment   = true;         // Tampilkan status ringkas di chart
 
@@ -169,7 +171,7 @@ bool HasOpenTag(string tag)
       if(ticket == 0) continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
       ulong mg = (ulong)PositionGetInteger(POSITION_MAGIC);
-      if(mg != InpMagicSMC && mg != InpMagicSNR) continue;
+      if(mg != InpMagicSMC && mg != InpMagicSNR && mg != InpMagicSTEP) continue;
       if(StringFind(PositionGetString(POSITION_COMMENT), tag) >= 0) return true;
      }
    for(int i = OrdersTotal() - 1; i >= 0; i--)
@@ -178,7 +180,7 @@ bool HasOpenTag(string tag)
       if(ticket == 0) continue;
       if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
       ulong mg = (ulong)OrderGetInteger(ORDER_MAGIC);
-      if(mg != InpMagicSMC && mg != InpMagicSNR) continue;
+      if(mg != InpMagicSMC && mg != InpMagicSNR && mg != InpMagicSTEP) continue;
       if(StringFind(OrderGetString(ORDER_COMMENT), tag) >= 0) return true;
      }
    return false;
@@ -204,6 +206,39 @@ int CountExposureByMagic(ulong magic)
          cnt++;
      }
    return cnt;
+  }
+
+int CountActiveSignalTagsByMagic(ulong magic)
+  {
+   string tags[];
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != magic) continue;
+      string c = PositionGetString(POSITION_COMMENT);
+      int p = StringFind(c, "TVB_");
+      string key = (p >= 0 && StringLen(c) >= p + 12) ? StringSubstr(c, p, 12) : StringFormat("POS_%I64u", t);
+      bool seen = false;
+      for(int k = 0; k < count; k++) { if(tags[k] == key) { seen = true; break; } }
+      if(!seen) { ArrayResize(tags, count + 1); tags[count] = key; count++; }
+     }
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      ulong t = OrderGetTicket(i);
+      if(t == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
+      if((ulong)OrderGetInteger(ORDER_MAGIC) != magic) continue;
+      string c = OrderGetString(ORDER_COMMENT);
+      int p = StringFind(c, "TVB_");
+      string key = (p >= 0 && StringLen(c) >= p + 12) ? StringSubstr(c, p, 12) : StringFormat("ORD_%I64u", t);
+      bool seen = false;
+      for(int k = 0; k < count; k++) { if(tags[k] == key) { seen = true; break; } }
+      if(!seen) { ArrayResize(tags, count + 1); tags[count] = key; count++; }
+     }
+   return count;
   }
 
 double ComputeLot(double appLot, double riskDist, bool isBuy, double entryPx)
@@ -264,6 +299,9 @@ void HandleSignalLine(string line)
    bool   autoBe    = (cols[10] == "1");
    bool   isTp1     = (cols[11] == "1");
    string label     = cols[13];
+   bool   splitTp1  = (n >= 15 && cols[14] == "1" && !isTp1);
+   double sigTp1    = (n >= 16) ? StringToDouble(cols[15]) : 0.0;
+   int    maxConc   = (n >= 17) ? MathMax(1, MathMin(3, (int)StringToInteger(cols[16]))) : 1;
 
    if(IsSeenId(id)) return;
    string tag = "TVB_" + ShortIdTag(id);
@@ -273,15 +311,14 @@ void HandleSignalLine(string line)
       return;
      }
 
-   bool isSmc = (engine == "SMC");
    bool isBuy = (dir == "BUY");
-   ulong magic = isSmc ? InpMagicSMC : InpMagicSNR;
+   ulong magic = (engine == "SMC") ? InpMagicSMC : ((engine == "STEP") ? InpMagicSTEP : InpMagicSNR);
 
-   if(InpOnePosPerEngine && CountExposureByMagic(magic) > 0)
+   if(InpOnePosPerEngine && CountActiveSignalTagsByMagic(magic) >= maxConc)
      {
       MarkSeenId(id);
       g_statSkipped++;
-      SendAck(id, "SKIPPED", 0, 0.0, "Engine already has active position");
+      SendAck(id, "SKIPPED", 0, 0.0, StringFormat("Engine already at max %d active setup(s)", maxConc));
       return;
      }
 
@@ -335,8 +372,19 @@ void HandleSignalLine(string line)
    g_trade.SetDeviationInPoints(InpDeviationPoints);
    g_trade.SetTypeFillingBySymbol(_Symbol);
 
-   string comment = tag + "_" + engine;
-   bool ok = false;
+   double minVol = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   bool canSplit = (splitTp1 && lot >= minVol * 2.0 - 1e-9);
+   double tp1Dist = (sigTp1 > _Point) ? MathAbs(sigTp1 - sigEntry) : riskDist;
+   double finalTp1 = NormPrice(InpAnchorSlTpToFill ? (isBuy ? execEntry + tp1Dist : execEntry - tp1Dist) : (sigTp1 > _Point ? sigTp1 : finalTp));
+   if(MathAbs(finalTp1 - finalTp) <= _Point) canSplit = false;
+
+   double leg1Lot = canSplit ? NormLot(lot * 0.5) : lot;
+   double leg2Lot = canSplit ? NormLot(lot - leg1Lot) : 0.0;
+   if(canSplit && (leg1Lot < minVol - 1e-9 || leg2Lot < minVol - 1e-9))
+     {
+      canSplit = false;
+      leg1Lot = lot;
+     }
 
    if(useLimit)
      {
@@ -349,34 +397,114 @@ void HandleSignalLine(string line)
          SendAck(id, "SKIPPED", 0, 0.0, "Price already passed limit entry");
          return;
         }
-      datetime expiry = TimeCurrent() + InpLimitExpiryMinutes * 60;
-      ok = isBuy
-           ? g_trade.BuyLimit(lot, execEntry, _Symbol, finalSl, finalTp, ORDER_TIME_SPECIFIED, expiry, comment)
-           : g_trade.SellLimit(lot, execEntry, _Symbol, finalSl, finalTp, ORDER_TIME_SPECIFIED, expiry, comment);
-     }
-   else
-     {
-      if(MathAbs(livePx - finalSl) <= stopLvl || MathAbs(finalTp - livePx) <= stopLvl)
+      int expiryMin = (engine == "STEP") ? InpStepLimitExpiryMin : InpLimitExpiryMinutes;
+      datetime expiry = TimeCurrent() + MathMax(2, expiryMin) * 60;
+      if(canSplit)
         {
+         string c1 = tag + "_" + engine + "_1";
+         string c2 = tag + "_" + engine + "_2";
+         bool ok1 = isBuy
+                    ? g_trade.BuyLimit(leg1Lot, execEntry, _Symbol, finalSl, finalTp1, ORDER_TIME_SPECIFIED, expiry, c1)
+                    : g_trade.SellLimit(leg1Lot, execEntry, _Symbol, finalSl, finalTp1, ORDER_TIME_SPECIFIED, expiry, c1);
+         ulong t1 = ok1 ? g_trade.ResultOrder() : 0;
+         bool ok2 = isBuy
+                    ? g_trade.BuyLimit(leg2Lot, execEntry, _Symbol, finalSl, finalTp, ORDER_TIME_SPECIFIED, expiry, c2)
+                    : g_trade.SellLimit(leg2Lot, execEntry, _Symbol, finalSl, finalTp, ORDER_TIME_SPECIFIED, expiry, c2);
          MarkSeenId(id);
-         g_statFailed++;
-         SendAck(id, "FAILED", 0, 0.0, "SL/TP inside broker stops level");
+         if(ok1 || ok2)
+           {
+            ulong resTicket = ok1 ? t1 : g_trade.ResultOrder();
+            g_statExecuted++;
+            g_lastMessage = StringFormat("%s %s SPLIT %.2f+%.2f LMT @ %.2f (%s)", engine, dir, leg1Lot, leg2Lot, execEntry, label);
+            Print("[TV Bridge] Executed SPLIT LIMIT: ", g_lastMessage, " ticket=", resTicket);
+            SendAck(id, "EXECUTED", resTicket, execEntry, ok1 && ok2 ? "Split 50/50 limits placed" : "Partial split limit placed");
+           }
+         else
+           {
+            g_statFailed++;
+            string err = StringFormat("Retcode %d: %s", g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
+            g_lastMessage = "Fail: " + err;
+            SendAck(id, "FAILED", 0, 0.0, err);
+           }
          return;
         }
-      ok = isBuy
-           ? g_trade.Buy(lot, _Symbol, ask, finalSl, finalTp, comment)
-           : g_trade.Sell(lot, _Symbol, bid, finalSl, finalTp, comment);
+      string comment = tag + "_" + engine;
+      bool ok = isBuy
+           ? g_trade.BuyLimit(lot, execEntry, _Symbol, finalSl, finalTp, ORDER_TIME_SPECIFIED, expiry, comment)
+           : g_trade.SellLimit(lot, execEntry, _Symbol, finalSl, finalTp, ORDER_TIME_SPECIFIED, expiry, comment);
+      MarkSeenId(id);
+      if(ok)
+        {
+         ulong resTicket = g_trade.ResultOrder();
+         double resPrice = g_trade.ResultPrice() > 0.0 ? g_trade.ResultPrice() : execEntry;
+         g_statExecuted++;
+         g_lastMessage = StringFormat("%s %s %.2f @ %.2f (%s)", engine, dir, lot, resPrice, label);
+         SendAck(id, "EXECUTED", resTicket, resPrice, "Limit placed");
+        }
+      else
+        {
+         g_statFailed++;
+         string err = StringFormat("Retcode %d: %s", g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
+         g_lastMessage = "Fail: " + err;
+         SendAck(id, "FAILED", 0, 0.0, err);
+        }
+      return;
      }
+
+   if(MathAbs(livePx - finalSl) <= stopLvl || MathAbs(finalTp - livePx) <= stopLvl || (canSplit && MathAbs(finalTp1 - livePx) <= stopLvl))
+     {
+      MarkSeenId(id);
+      g_statFailed++;
+      SendAck(id, "FAILED", 0, 0.0, "SL/TP inside broker stops level");
+      return;
+     }
+
+   if(canSplit)
+     {
+      string c1 = tag + "_" + engine + "_1";
+      string c2 = tag + "_" + engine + "_2";
+      bool ok1 = isBuy
+                 ? g_trade.Buy(leg1Lot, _Symbol, ask, finalSl, finalTp1, c1)
+                 : g_trade.Sell(leg1Lot, _Symbol, bid, finalSl, finalTp1, c1);
+      ulong t1 = ok1 ? g_trade.ResultDeal() : 0;
+      double p1 = ok1 && g_trade.ResultPrice() > 0.0 ? g_trade.ResultPrice() : execEntry;
+      bool ok2 = isBuy
+                 ? g_trade.Buy(leg2Lot, _Symbol, ask, finalSl, finalTp, c2)
+                 : g_trade.Sell(leg2Lot, _Symbol, bid, finalSl, finalTp, c2);
+      MarkSeenId(id);
+      if(ok1 || ok2)
+        {
+         ulong resTicket = ok1 ? t1 : g_trade.ResultDeal();
+         double resPrice = ok1 ? p1 : (g_trade.ResultPrice() > 0.0 ? g_trade.ResultPrice() : execEntry);
+         g_statExecuted++;
+         g_lastMessage = StringFormat("%s %s SPLIT %.2f+%.2f @ %.2f (%s)", engine, dir, leg1Lot, leg2Lot, resPrice, label);
+         Print("[TV Bridge] Executed SPLIT: ", g_lastMessage, " ticket=", resTicket);
+         SendAck(id, "EXECUTED", resTicket, resPrice, ok1 && ok2 ? "Split 50/50 market filled" : "Partial split market filled");
+        }
+      else
+        {
+         g_statFailed++;
+         string err = StringFormat("Retcode %d: %s", g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
+         g_lastMessage = "Fail: " + err;
+         SendAck(id, "FAILED", 0, 0.0, err);
+        }
+      return;
+     }
+
+   string comment = tag + "_" + engine;
+   bool ok = isBuy
+        ? g_trade.Buy(lot, _Symbol, ask, finalSl, finalTp, comment)
+        : g_trade.Sell(lot, _Symbol, bid, finalSl, finalTp, comment);
 
    MarkSeenId(id);
    if(ok)
      {
-      ulong resTicket = useLimit ? g_trade.ResultOrder() : g_trade.ResultDeal();
+      ulong resTicket = g_trade.ResultDeal();
       double resPrice = g_trade.ResultPrice() > 0.0 ? g_trade.ResultPrice() : execEntry;
       g_statExecuted++;
       g_lastMessage = StringFormat("%s %s %.2f @ %.2f (%s)", engine, dir, lot, resPrice, label);
       Print("[TV Bridge] Executed: ", g_lastMessage, " ticket=", resTicket);
-      SendAck(id, "EXECUTED", resTicket, resPrice, useLimit ? "Limit placed" : "Market filled");
+      SendAck(id, "EXECUTED", resTicket, resPrice, "Market filled");
      }
    else
      {
@@ -404,7 +532,7 @@ void ManageLocalAutoBe()
       if(ticket == 0) continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
       ulong mg = (ulong)PositionGetInteger(POSITION_MAGIC);
-      if(mg != InpMagicSMC && mg != InpMagicSNR) continue;
+      if(mg != InpMagicSMC && mg != InpMagicSNR && mg != InpMagicSTEP) continue;
 
       double openPx = PositionGetDouble(POSITION_PRICE_OPEN);
       double sl     = PositionGetDouble(POSITION_SL);
@@ -509,7 +637,7 @@ void RenderStatusComment()
    Comment(
       "=== TradeVault Bridge Executor v1.0 ===\n",
       "Status : ", conn, " | Sym: ", ResolveSignalSymbol(), " (", _Symbol, ")\n",
-      "SMC Pos: ", CountExposureByMagic(InpMagicSMC), " | SNR Pos: ", CountExposureByMagic(InpMagicSNR), "\n",
+      "SMC Pos: ", CountExposureByMagic(InpMagicSMC), " | SNR Pos: ", CountExposureByMagic(InpMagicSNR), " | STEP Pos: ", CountExposureByMagic(InpMagicSTEP), "\n",
       "Exec   : ", g_statExecuted, " | Skip: ", g_statSkipped, " | Fail: ", g_statFailed, "\n",
       "Log    : ", g_lastMessage
    );

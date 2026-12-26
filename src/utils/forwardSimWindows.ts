@@ -391,6 +391,8 @@ function mergeScopedSignals<
     pips: number | null;
     sourceTfLabel?: string;
     isDismissed?: boolean;
+    splitTp1Secured?: boolean;
+    splitOutcomeTag?: string;
   },
 >(
   liveSignals: readonly T[],
@@ -420,7 +422,9 @@ function mergeScopedSignals<
       prev.closedTimeMs !== s.closedTimeMs ||
       prev.rMultiple !== s.rMultiple ||
       prev.pips !== s.pips ||
-      Boolean(prev.isDismissed) !== Boolean(s.isDismissed)
+      Boolean(prev.isDismissed) !== Boolean(s.isDismissed) ||
+      Boolean(prev.splitTp1Secured) !== Boolean(s.splitTp1Secured) ||
+      prev.splitOutcomeTag !== s.splitOutcomeTag
     ) {
       archiveChanged = true;
     }

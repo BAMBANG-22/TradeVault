@@ -21,11 +21,13 @@ import {
 } from '../../utils/velaSmcSnrIndicator';
 import type { VelaSnrSndSnapshot } from '../../utils/velaSnrSndIndicator';
 import type { VelaCryptoVwapFibSnapshot } from '../../utils/velaCryptoVwapFibIndicator';
+import type { VelaMicroStepSnapshot } from '../../utils/velaMicroStepIndicator';
 import {
   clampInitialCapitalUsd,
   clampRiskPercent,
   DEFAULT_VELA_CAPITAL_CONFIG,
   extractCryptoTradeInputs,
+  extractMicroStepTradeInputs,
   extractSmcTradeInputs,
   extractSnrTradeInputs,
   formatEquityUsd,
@@ -127,6 +129,11 @@ export interface VelaCombinedProfitHudProps {
   snrReplayWrMode?: VelaReplayWrMode;
   snrTargetLabel: string;
   snrLotSize: number;
+  microStepEnabled?: boolean;
+  microStepSnapshot?: VelaMicroStepSnapshot | null;
+  microStepReplayWrMode?: VelaReplayWrMode;
+  microStepTargetLabel?: string;
+  microStepLotSize?: number;
   cryptoEnabled?: boolean;
   cryptoSnapshot?: VelaCryptoVwapFibSnapshot | null;
   cryptoReplayWrMode?: VelaReplayWrMode;
@@ -220,6 +227,11 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
   snrReplayWrMode,
   snrTargetLabel,
   snrLotSize,
+  microStepEnabled = false,
+  microStepSnapshot = null,
+  microStepReplayWrMode,
+  microStepTargetLabel = '30/30p',
+  microStepLotSize = 0.1,
   cryptoEnabled = false,
   cryptoSnapshot = null,
   cryptoReplayWrMode,
@@ -461,6 +473,10 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
     snrEnabled && snrSnapshot && normalizeVelaTickerKey(snrSnapshot.ticker) === cleanTicker
       ? snrSnapshot
       : null;
+  const validStepSnap =
+    microStepEnabled && microStepSnapshot && normalizeVelaTickerKey(microStepSnapshot.ticker) === cleanTicker
+      ? microStepSnapshot
+      : null;
   const validCryptoSnap =
     cryptoEnabled &&
     cryptoSnapshot &&
@@ -481,6 +497,11 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
       ? validSnrSnap.filteredStats.all
       : validSnrSnap.stats.all
     : null;
+  const stepBucket = validStepSnap
+    ? validStepSnap.dismissedCount > 0
+      ? validStepSnap.filteredStats.all
+      : validStepSnap.stats.all
+    : null;
   const cryptoBucket = validCryptoSnap
     ? validCryptoSnap.dismissedCount > 0
       ? validCryptoSnap.filteredStats.all
@@ -489,6 +510,7 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
 
   const smcRow = summarizeBucket(smcEnabled, smcBucket, smcLotSize, smcTargetLabel);
   const snrRow = summarizeBucket(snrEnabled, snrBucket, snrLotSize, snrTargetLabel);
+  const stepRow = summarizeBucket(microStepEnabled, stepBucket, microStepLotSize, microStepTargetLabel);
   // Crypto bucket already stores exact Net USDT after Binance fees (no MT5 lot scaling).
   const cryptoRow: MethodRowSummary =
     cryptoEnabled && validCryptoSnap && cryptoBucket
@@ -539,6 +561,13 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
         replayWrMode: snrReplayWrMode ?? validSnrSnap.replayWrMode,
       })
     : [];
+  const stepSimTrades = validStepSnap
+    ? extractMicroStepTradeInputs({
+        snapshot: validStepSnap,
+        fixedLotSize: microStepLotSize,
+        replayWrMode: microStepReplayWrMode ?? validStepSnap.replayWrMode,
+      })
+    : [];
   const cryptoSimTrades = validCryptoSnap
     ? extractCryptoTradeInputs({
         snapshot: validCryptoSnap,
@@ -546,13 +575,18 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
       })
     : [];
 
-  const simTrades = [...smcSimTrades, ...snrSimTrades, ...cryptoSimTrades];
+  const simTrades = [...smcSimTrades, ...snrSimTrades, ...stepSimTrades, ...cryptoSimTrades];
   const canUseChronoSim =
     simTrades.length > 0 &&
-    (!validSmcSnap || isSmcChartMode || Boolean(validSnrSnap) || Boolean(validCryptoSnap));
+    (!validSmcSnap ||
+      isSmcChartMode ||
+      Boolean(validSnrSnap) ||
+      Boolean(validStepSnap) ||
+      Boolean(validCryptoSnap));
   const refPipVal =
     validSmcSnap?.pipValuePerStdLotUsd ??
     validSnrSnap?.pipValuePerStdLotUsd ??
+    validStepSnap?.pipValuePerStdLotUsd ??
     10;
   const simResult = simulateVelaCapital({
     trades: simTrades,
@@ -573,13 +607,20 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
       : snrRow.hasData
         ? snrRow.usd
         : 0;
+  const stepDisplayUsd =
+    canUseChronoSim && (isDynamicLotMode || simResult.isMarginCalled) && validStepSnap
+      ? simResult.bySource.STEP.netProfitUsd
+      : stepRow.hasData
+        ? stepRow.usd
+        : 0;
   const cryptoDisplayUsd = cryptoRow.hasData ? cryptoRow.usd : 0;
 
-  const hasAnyData = smcRow.hasData || snrRow.hasData || cryptoRow.hasData;
+  const hasAnyData = smcRow.hasData || snrRow.hasData || stepRow.hasData || cryptoRow.hasData;
   const totalUsd = Number(
     (
       (smcRow.hasData ? smcDisplayUsd : 0) +
       (snrRow.hasData ? snrDisplayUsd : 0) +
+      (stepRow.hasData ? stepDisplayUsd : 0) +
       (cryptoRow.hasData ? cryptoDisplayUsd : 0)
     ).toFixed(2)
   );
@@ -601,28 +642,34 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
     (
       (smcRow.hasData ? smcRow.netR : 0) +
       (snrRow.hasData ? snrRow.netR : 0) +
+      (stepRow.hasData ? stepRow.netR : 0) +
       (cryptoRow.hasData ? cryptoRow.netR : 0)
     ).toFixed(2)
   );
   const totalPips = Math.round(
     (smcRow.hasData ? smcRow.netPips : 0) +
-      (snrRow.hasData ? snrRow.netPips : 0)
+      (snrRow.hasData ? snrRow.netPips : 0) +
+      (stepRow.hasData ? stepRow.netPips : 0)
   );
   const totalWins =
     (smcRow.hasData ? smcRow.wins : 0) +
     (snrRow.hasData ? snrRow.wins : 0) +
+    (stepRow.hasData ? stepRow.wins : 0) +
     (cryptoRow.hasData ? cryptoRow.wins : 0);
   const totalLosses =
     (smcRow.hasData ? smcRow.losses : 0) +
     (snrRow.hasData ? snrRow.losses : 0) +
+    (stepRow.hasData ? stepRow.losses : 0) +
     (cryptoRow.hasData ? cryptoRow.losses : 0);
   const totalBe =
     (smcRow.hasData ? smcRow.breakevens : 0) +
     (snrRow.hasData ? snrRow.breakevens : 0) +
+    (stepRow.hasData ? stepRow.breakevens : 0) +
     (cryptoRow.hasData ? cryptoRow.breakevens : 0);
   const totalRunning =
     (smcRow.hasData ? smcRow.running : 0) +
     (snrRow.hasData ? snrRow.running : 0) +
+    (stepRow.hasData ? stepRow.running : 0) +
     (cryptoRow.hasData ? cryptoRow.running : 0);
   const decisive = totalWins + totalLosses;
   const combinedWr = decisive > 0 ? Number(((totalWins / decisive) * 100).toFixed(1)) : null;
@@ -759,6 +806,8 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
         <div className="divide-y divide-[#E4E4E7]/80 dark:divide-[#20252D]/80 border-t border-[#E4E4E7]/80 dark:border-[#20252D]/80">
           {renderCompactRow('SMC', smcRow, smcDisplayUsd, simResult.bySource.SMC.lastLotUsed)}
           {renderCompactRow('SNR', snrRow, snrDisplayUsd, simResult.bySource.SNR.lastLotUsed)}
+          {(microStepEnabled || stepRow.hasData) &&
+            renderCompactRow('Step', stepRow, stepDisplayUsd, simResult.bySource.STEP.lastLotUsed)}
           {(cryptoEnabled || cryptoRow.hasData) &&
             renderCompactRow(
               'Crypto',
@@ -1095,6 +1144,8 @@ export const VelaCombinedProfitHud: React.FC<VelaCombinedProfitHudProps> = ({
       <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D] rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0D11]">
         {renderMethodRow('SMC', { ...smcRow, usd: smcDisplayUsd })}
         {renderMethodRow('SNR', { ...snrRow, usd: snrDisplayUsd })}
+        {(microStepEnabled || stepRow.hasData) &&
+          renderMethodRow('Step', { ...stepRow, usd: stepDisplayUsd })}
         {(cryptoEnabled || cryptoRow.hasData) &&
           renderMethodRow('Crypto', { ...cryptoRow, usd: cryptoDisplayUsd })}
       </div>

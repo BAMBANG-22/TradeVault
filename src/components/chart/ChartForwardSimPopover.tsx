@@ -248,7 +248,7 @@ export const ChartForwardSimPopover: React.FC<ChartForwardSimPopoverProps> = ({
 
       rows.push({
         id: `smc_${s.id}`,
-        tag: `SMC · ${effSmcLot.toFixed(2)}L`,
+        tag: `SMC · ${effSmcLot.toFixed(2)}L${s.splitOutcomeTag ? ' · 50/50' : ''}`,
         direction: s.direction,
         status: s.status,
         entry: s.entry,
@@ -260,9 +260,11 @@ export const ChartForwardSimPopover: React.FC<ChartForwardSimPopoverProps> = ({
         pnlNum: usd,
         pnlText:
           usd !== null
-            ? `${formatUsdProfit(usd)} (${(s.rMultiple ?? 0) >= 0 ? '+' : ''}${(s.rMultiple ?? 0).toFixed(1)}R)`
+            ? `${s.splitOutcomeTag === 'TP1_BE' ? 'TP1+BE ' : ''}${formatUsdProfit(usd)} (${(s.rMultiple ?? 0) >= 0 ? '+' : ''}${(s.rMultiple ?? 0).toFixed(2).replace(/\.00$/, '.0')}R)`
             : s.status === 'RUNNING'
-              ? tr('Aktif', 'Active')
+              ? s.splitOutcomeTag === 'TP1_RUN'
+                ? tr('TP1 OK · Run 50%', 'TP1 OK · Run 50%')
+                : tr('Aktif', 'Active')
               : 'Pending',
       });
     }
@@ -286,7 +288,7 @@ export const ChartForwardSimPopover: React.FC<ChartForwardSimPopoverProps> = ({
 
       rows.push({
         id: `snr_${s.id}`,
-        tag: `SNR · ${effSnrLot.toFixed(2)}L`,
+        tag: `SNR · ${effSnrLot.toFixed(2)}L${s.splitOutcomeTag ? ' · 50/50' : ''}`,
         direction: s.direction,
         status: s.status,
         entry: s.entry,
@@ -298,9 +300,11 @@ export const ChartForwardSimPopover: React.FC<ChartForwardSimPopoverProps> = ({
         pnlNum: usd,
         pnlText:
           usd !== null
-            ? `${formatUsdProfit(usd)} (${(s.rMultiple ?? 0) >= 0 ? '+' : ''}${(s.rMultiple ?? 0).toFixed(1)}R)`
+            ? `${s.splitOutcomeTag === 'TP1_BE' ? 'TP1+BE ' : ''}${formatUsdProfit(usd)} (${(s.rMultiple ?? 0) >= 0 ? '+' : ''}${(s.rMultiple ?? 0).toFixed(2).replace(/\.00$/, '.0')}R)`
             : s.status === 'RUNNING'
-              ? tr('Aktif', 'Active')
+              ? s.splitOutcomeTag === 'TP1_RUN'
+                ? tr('TP1 OK · Run 50%', 'TP1 OK · Run 50%')
+                : tr('Aktif', 'Active')
               : 'Pending',
       });
     }

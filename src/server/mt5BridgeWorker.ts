@@ -21,6 +21,13 @@ import {
   type VelaSnrWalkForwardCache,
 } from '../utils/velaSnrSndIndicator';
 import {
+  DEFAULT_VELA_MICRO_STEP_SETTINGS,
+  evaluateVelaMicroStepWalkForward,
+  normalizeVelaMicroStepSettings,
+  type VelaMicroStepSettings,
+  type VelaMicroStepWalkForwardCache,
+} from '../utils/velaMicroStepIndicator';
+import {
   collectFreshBridgeSignals,
   type Mt5BridgeOutboundSignal,
 } from '../utils/mt5BridgeClient';
@@ -33,6 +40,7 @@ export interface Mt5BridgeWorkerConfig {
   feedPreference: Mt5WorkerFeedPreference;
   smcEnabled: boolean;
   snrEnabled: boolean;
+  microStepEnabled: boolean;
   cryptoEnabled: boolean;
   lotSize: number;
   pollIntervalSec: number;
@@ -40,6 +48,7 @@ export interface Mt5BridgeWorkerConfig {
   mt5PriceOffset: number;
   smcSettings: VelaSmcSnrSettings;
   snrSettings: VelaSnrSndSettings;
+  microStepSettings: VelaMicroStepSettings;
   cryptoSettings?: Record<string, unknown>;
 }
 
@@ -51,6 +60,7 @@ export interface Mt5BridgeWorkerStatus {
   feedPreference: Mt5WorkerFeedPreference;
   smcEnabled: boolean;
   snrEnabled: boolean;
+  microStepEnabled: boolean;
   cryptoEnabled: boolean;
   lotSize: number;
   pollIntervalSec: number;
@@ -274,6 +284,7 @@ export function createDefaultWorkerConfig(): Mt5BridgeWorkerConfig {
     feedPreference: 'twelvedata',
     smcEnabled: true,
     snrEnabled: true,
+    microStepEnabled: false,
     cryptoEnabled: false,
     lotSize: 0.1,
     pollIntervalSec: 120,
@@ -281,6 +292,7 @@ export function createDefaultWorkerConfig(): Mt5BridgeWorkerConfig {
     mt5PriceOffset: 0,
     smcSettings: { ...DEFAULT_VELA_SMC_SNR_SETTINGS },
     snrSettings: { ...DEFAULT_VELA_SNR_SND_SETTINGS },
+    microStepSettings: { ...DEFAULT_VELA_MICRO_STEP_SETTINGS },
   };
 }
 
@@ -334,6 +346,8 @@ export function normalizeWorkerConfig(
     feedPreference,
     smcEnabled: typeof src.smcEnabled === 'boolean' ? src.smcEnabled : base.smcEnabled,
     snrEnabled: typeof src.snrEnabled === 'boolean' ? src.snrEnabled : base.snrEnabled,
+    microStepEnabled:
+      typeof src.microStepEnabled === 'boolean' ? src.microStepEnabled : base.microStepEnabled,
     // Crypto runs on Binance USDⓈ-M Futures (USDT/Qty), never through MT5 lot bridge
     cryptoEnabled: false,
     lotSize,
@@ -345,6 +359,9 @@ export function normalizeWorkerConfig(
     ),
     snrSettings: normalizeVelaSnrSndSettings(
       (src.snrSettings as Partial<VelaSnrSndSettings>) ?? base.snrSettings
+    ),
+    microStepSettings: normalizeVelaMicroStepSettings(
+      (src.microStepSettings as Partial<VelaMicroStepSettings>) ?? base.microStepSettings
     ),
   };
 }
@@ -363,6 +380,10 @@ export class Mt5BridgeBackgroundWorker {
   private readonly barsBySymbol = new Map<string, OHLCV[]>();
   private readonly smcCacheBySymbol = new Map<string, VelaWalkForwardCache | null>();
   private readonly snrCacheBySymbol = new Map<string, VelaSnrWalkForwardCache | null>();
+  private readonly microStepCacheBySymbol = new Map<
+    string,
+    VelaMicroStepWalkForwardCache | null
+  >();
 
   private lastRunAtMs: number | null = null;
   private lastSuccessAtMs: number | null = null;
@@ -740,6 +761,23 @@ export class Mt5BridgeBackgroundWorker {
           snrSnapshot = res.snapshot;
         }
 
+        let microStepSnapshot = null;
+        if (this.config.microStepEnabled) {
+          const prevCache = this.microStepCacheBySymbol.get(meta.ticker) ?? null;
+          const res = evaluateVelaMicroStepWalkForward({
+            bars,
+            ticker: `tradevault:${meta.ticker}`,
+            timeframe: '5',
+            isReplay: false,
+            replayAnchorTimeMs: null,
+            settings: this.config.microStepSettings,
+            dismissedIds: new Set<string>(),
+            cache: prevCache,
+          });
+          this.microStepCacheBySymbol.set(meta.ticker, res.nextCache ?? null);
+          microStepSnapshot = res.snapshot;
+        }
+
         const fresh = collectFreshBridgeSignals({
           smcSnapshot,
           smcSettings: this.config.smcSettings,
@@ -747,6 +785,9 @@ export class Mt5BridgeBackgroundWorker {
           snrSnapshot,
           snrSettings: this.config.snrSettings,
           snrEnabled: this.config.snrEnabled,
+          microStepSnapshot,
+          microStepSettings: this.config.microStepSettings,
+          microStepEnabled: this.config.microStepEnabled,
           lotSizeOverride: this.config.lotSize,
           nowMs: Date.now(),
         });
@@ -795,6 +836,7 @@ export class Mt5BridgeBackgroundWorker {
     // Reset indicator caches cleanly when settings or feed change
     this.smcCacheBySymbol.clear();
     this.snrCacheBySymbol.clear();
+    this.microStepCacheBySymbol.clear();
 
     if (!this.config.enabled) {
       this.stop();
@@ -827,6 +869,7 @@ export class Mt5BridgeBackgroundWorker {
       feedPreference: this.config.feedPreference,
       smcEnabled: this.config.smcEnabled,
       snrEnabled: this.config.snrEnabled,
+      microStepEnabled: this.config.microStepEnabled,
       cryptoEnabled: this.config.cryptoEnabled,
       lotSize: this.config.lotSize,
       pollIntervalSec: this.config.pollIntervalSec,

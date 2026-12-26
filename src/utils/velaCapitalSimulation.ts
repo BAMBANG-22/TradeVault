@@ -18,6 +18,7 @@ import {
 } from './velaSmcSnrIndicator';
 import type { VelaSnrSignal, VelaSnrSndSnapshot } from './velaSnrSndIndicator';
 import type { VelaCryptoSignal, VelaCryptoVwapFibSnapshot } from './velaCryptoVwapFibIndicator';
+import type { VelaMicroStepSignal, VelaMicroStepSnapshot } from './velaMicroStepIndicator';
 
 export type VelaLotSizingMode = 'FIXED_LOT' | 'RISK_PERCENT';
 
@@ -102,7 +103,7 @@ export function saveVelaCapitalConfig(cfg: VelaCapitalConfig): void {
 
 export interface CapitalSimTradeInput {
   id: string;
-  source: 'SMC' | 'SNR' | 'CRYPTO';
+  source: 'SMC' | 'SNR' | 'STEP' | 'CRYPTO';
   status: VelaSignalLifecycleStatus;
   createdTimeMs: number;
   filledTimeMs: number | null;
@@ -143,6 +144,7 @@ export interface VelaCapitalSimulationResult {
   bySource: {
     SMC: CapitalSimBreakdown;
     SNR: CapitalSimBreakdown;
+    STEP: CapitalSimBreakdown;
     CRYPTO: CapitalSimBreakdown;
   };
 }
@@ -276,6 +278,55 @@ export function extractSnrTradeInputs(params: {
   return out;
 }
 
+export function extractMicroStepTradeInputs(params: {
+  snapshot: VelaMicroStepSnapshot;
+  fixedLotSize: number;
+  setupTab?: 'all' | 'pullback' | 'stepUp' | 'reclaim';
+  replayWrMode?: VelaReplayWrMode;
+}): CapitalSimTradeInput[] {
+  const {
+    snapshot,
+    fixedLotSize,
+    setupTab = 'all',
+    replayWrMode = snapshot.replayWrMode,
+  } = params;
+  const cleanLot = clampLotSize(fixedLotSize, 0.1);
+  const pipVal = snapshot.pipValuePerStdLotUsd > 0 ? snapshot.pipValuePerStdLotUsd : 10;
+  const anchor = snapshot.replayAnchorTimeMs;
+  const applySessionReset =
+    snapshot.isReplay && replayWrMode === 'SESSION_RESET' && anchor !== null;
+
+  const out: CapitalSimTradeInput[] = [];
+  for (const s of snapshot.signals as VelaMicroStepSignal[]) {
+    if (snapshot.dismissedCount > 0 && s.isDismissed) continue;
+    if (setupTab === 'pullback' && s.setupType !== 'PULLBACK') continue;
+    if (setupTab === 'stepUp' && s.setupType !== 'STEP_UP') continue;
+    if (setupTab === 'reclaim' && s.setupType !== 'RECLAIM') continue;
+    if (applySessionReset && anchor !== null) {
+      const inSession =
+        s.createdTimeMs >= anchor || (s.closedTimeMs !== null && s.closedTimeMs >= anchor);
+      if (!inSession) continue;
+    }
+    if (s.status !== 'WIN' && s.status !== 'LOSS' && s.status !== 'BREAKEVEN') continue;
+    if (s.profitUsdPerLot === null || !Number.isFinite(s.profitUsdPerLot)) continue;
+
+    out.push({
+      id: s.id,
+      source: 'STEP',
+      status: s.status,
+      createdTimeMs: s.createdTimeMs,
+      filledTimeMs: s.filledTimeMs,
+      closedTimeMs: s.closedTimeMs,
+      slPips: s.slPips,
+      rMultiple: s.rMultiple,
+      profitUsdPerLot: s.profitUsdPerLot,
+      pipValuePerStdLotUsd: pipVal,
+      fixedLotSize: cleanLot,
+    });
+  }
+  return out;
+}
+
 export function extractCryptoTradeInputs(params: {
   snapshot: VelaCryptoVwapFibSnapshot;
   replayWrMode?: VelaReplayWrMode;
@@ -357,9 +408,10 @@ export function simulateVelaCapital(params: {
   let lastMt5RefPipVal: number | null = null;
   let lastMt5FixedLot: number | null = null;
 
-  const bySource: Record<'SMC' | 'SNR' | 'CRYPTO', CapitalSimBreakdown> = {
+  const bySource: Record<'SMC' | 'SNR' | 'STEP' | 'CRYPTO', CapitalSimBreakdown> = {
     SMC: { tradesExecuted: 0, wins: 0, losses: 0, breakevens: 0, netProfitUsd: 0, lastLotUsed: null },
     SNR: { tradesExecuted: 0, wins: 0, losses: 0, breakevens: 0, netProfitUsd: 0, lastLotUsed: null },
+    STEP: { tradesExecuted: 0, wins: 0, losses: 0, breakevens: 0, netProfitUsd: 0, lastLotUsed: null },
     CRYPTO: { tradesExecuted: 0, wins: 0, losses: 0, breakevens: 0, netProfitUsd: 0, lastLotUsed: null },
   };
 

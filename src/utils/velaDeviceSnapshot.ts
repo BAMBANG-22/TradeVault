@@ -75,6 +75,20 @@ import {
   saveVelaCryptoVwapFibSettings,
   type VelaCryptoVwapFibSettings,
 } from './velaCryptoVwapFibIndicator';
+import {
+  getDefaultMicroStepSettingsForProfile,
+  loadDismissedVelaMicroStepSignalIds,
+  loadVelaMicroStepEnabled,
+  loadVelaMicroStepProfiles,
+  loadVelaMicroStepSettings,
+  normalizeVelaMicroStepSettings,
+  saveDismissedVelaMicroStepSignalIds,
+  saveVelaMicroStepEnabled,
+  saveVelaMicroStepProfiles,
+  saveVelaMicroStepSettings,
+  type VelaMicroStepProfileMap,
+  type VelaMicroStepSettings,
+} from './velaMicroStepIndicator';
 
 const SNAPSHOT_MAGIC = 'TRADEVAULT_VELA_MIRROR';
 const SNAPSHOT_VERSION = 1;
@@ -101,6 +115,10 @@ export interface VelaDeviceMirrorSettings {
   snrSndEnabled: boolean;
   snrSndSettings: VelaSnrSndSettings;
   snrSndDismissedIds: string[];
+  microStepEnabled?: boolean;
+  microStepSettings?: VelaMicroStepSettings;
+  microStepProfiles?: VelaMicroStepProfileMap;
+  microStepDismissedIds?: string[];
   cryptoVwapFibEnabled?: boolean;
   cryptoVwapFibSettings?: VelaCryptoVwapFibSettings;
   cryptoVwapFibDismissedIds?: string[];
@@ -335,6 +353,10 @@ export async function exportVelaDeviceMirror(params: {
       snrSndEnabled: loadVelaSnrSndEnabled(),
       snrSndSettings: loadVelaSnrSndSettings(),
       snrSndDismissedIds: loadDismissedVelaSnrSignalIds(),
+      microStepEnabled: loadVelaMicroStepEnabled(),
+      microStepSettings: loadVelaMicroStepSettings(),
+      microStepProfiles: loadVelaMicroStepProfiles(),
+      microStepDismissedIds: loadDismissedVelaMicroStepSignalIds(),
       cryptoVwapFibEnabled: loadVelaCryptoVwapFibEnabled(),
       cryptoVwapFibSettings: loadVelaCryptoVwapFibSettings(),
       cryptoVwapFibDismissedIds: loadDismissedVelaCryptoSignalIds(),
@@ -421,6 +443,30 @@ function validateMirrorPayload(raw: unknown): VelaDeviceMirrorPayload {
       (rawSettings.snrSndSettings as Record<string, unknown>) ?? null
     ),
     snrSndDismissedIds: sanitizeDismissedIds(rawSettings.snrSndDismissedIds),
+    microStepEnabled: rawSettings.microStepEnabled === true,
+    microStepSettings: normalizeVelaMicroStepSettings(
+      (rawSettings.microStepSettings as Record<string, unknown>) ?? null
+    ),
+    microStepProfiles:
+      rawSettings.microStepProfiles && typeof rawSettings.microStepProfiles === 'object'
+        ? {
+            PRO_V2: normalizeVelaMicroStepSettings({
+              ...getDefaultMicroStepSettingsForProfile('PRO_V2'),
+              ...(((rawSettings.microStepProfiles as Record<string, unknown>).PRO_V2 as Record<
+                string,
+                unknown
+              >) ?? {}),
+              engineProfile: 'PRO_V2',
+            }),
+            CLASSIC_V1: normalizeVelaMicroStepSettings({
+              ...getDefaultMicroStepSettingsForProfile('CLASSIC_V1'),
+              ...(((rawSettings.microStepProfiles as Record<string, unknown>)
+                .CLASSIC_V1 as Record<string, unknown>) ?? {}),
+              engineProfile: 'CLASSIC_V1',
+            }),
+          }
+        : undefined,
+    microStepDismissedIds: sanitizeDismissedIds(rawSettings.microStepDismissedIds),
     cryptoVwapFibEnabled: rawSettings.cryptoVwapFibEnabled === true,
     cryptoVwapFibSettings: normalizeVelaCryptoVwapFibSettings(
       (rawSettings.cryptoVwapFibSettings as Record<string, unknown>) ?? null
@@ -517,6 +563,18 @@ export async function importVelaDeviceMirrorFile(file: File): Promise<ImportMirr
   saveVelaSnrSndEnabled(st.snrSndEnabled);
   saveVelaSnrSndSettings(st.snrSndSettings);
   saveDismissedVelaSnrSignalIds(st.snrSndDismissedIds);
+  if (typeof st.microStepEnabled === 'boolean') {
+    saveVelaMicroStepEnabled(st.microStepEnabled);
+  }
+  if (st.microStepProfiles) {
+    saveVelaMicroStepProfiles(st.microStepProfiles);
+  }
+  if (st.microStepSettings) {
+    saveVelaMicroStepSettings(st.microStepSettings);
+  }
+  if (st.microStepDismissedIds) {
+    saveDismissedVelaMicroStepSignalIds(st.microStepDismissedIds);
+  }
   if (typeof st.cryptoVwapFibEnabled === 'boolean') {
     saveVelaCryptoVwapFibEnabled(st.cryptoVwapFibEnabled);
   }

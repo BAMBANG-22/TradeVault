@@ -1,0 +1,654 @@
+//@version=5
+// TradeVault Micro-Step Scalper — Standalone Pine Script v5 Indicator for LuxAlgo Vela & TradingView
+// Mirrors src/utils/velaMicroStepIndicator.ts (strictly causal, 1-position-at-a-time sequential, zero hedging/grid/martingale).
+// Supports two completely independent standalone Engine Profiles in 1 dropdown:
+//   - "V2 Aman (Limit + Filter)": Uses "V2 Aman — Standalone Settings" group below
+//   - "V1 Awal (Market Agresif)": Uses "V1 Awal — Standalone Settings" group below
+indicator("TradeVault Micro-Step Scalper", shorttitle="TV Step", overlay=true, max_boxes_count=400, max_lines_count=400, max_labels_count=200)
+
+// ── Inputs (Completely Independent V2 Aman & V1 Awal Settings) ───────────────
+grpProf = "Active Engine Version"
+i_profile = input.string("V2 Aman (Limit + Filter)", "Active Version", options=["V2 Aman (Limit + Filter)", "V1 Awal (Market Agresif)"], group=grpProf)
+
+grpV2 = "V2 Aman — Standalone Settings"
+v2_entryMode   = input.string("RETEST_LIMIT", "V2 Entry Mode", options=["RETEST_LIMIT", "MARKET"], group=grpV2)
+v2_slPips      = input.int(30, "V2 Stop Loss (Pips, XAU)", minval=20, maxval=50, step=5, group=grpV2)
+v2_tpPips      = input.int(30, "V2 Take Profit (Pips, XAU)", minval=20, maxval=50, step=5, group=grpV2)
+v2_chopFilter  = input.bool(true, "V2 Chop Guard (|EMA8-21| >= 0.20*ATR)", group=grpV2)
+v2_macroFilter = input.bool(true, "V2 EMA 50 Macro Alignment", group=grpV2)
+v2_stepUpAtr   = input.float(1.1, "V2 Step-Up Max Extension (x ATR)", minval=0.8, maxval=2.5, step=0.1, group=grpV2)
+v2_showPull    = input.bool(true, "V2 Enable EMA8 Pullback", group=grpV2)
+v2_showStepUp  = input.bool(true, "V2 Enable Step-Up Breakout", group=grpV2)
+v2_showReclaim = input.bool(true, "V2 Enable Reclaim", group=grpV2)
+v2_sessionMode = input.string("ROLLOVER_ONLY", "V2 Session Filter (UTC)", options=["OFF", "ROLLOVER_ONLY", "SKIP_ASIA"], group=grpV2)
+v2_cooldownSl  = input.int(2, "V2 Post-SL Cooldown (bars)", minval=0, maxval=3, group=grpV2)
+v2_maxDailyR   = input.int(4, "V2 Daily Loss Cap (R, 0=Off)", minval=0, maxval=5, group=grpV2)
+v2_autoBe65    = input.bool(false, "V2 Auto-BE at +65% TP", group=grpV2)
+v2_lotSize     = input.float(0.10, "V2 Lot Size (std lots)", minval=0.01, maxval=100.0, step=0.01, group=grpV2)
+v2_tpColor     = input.color(color.rgb(99, 102, 241), "V2 TP Color (#6366F1)", group=grpV2)
+
+grpV1 = "V1 Awal — Standalone Settings"
+v1_entryMode   = input.string("MARKET", "V1 Entry Mode", options=["MARKET", "RETEST_LIMIT"], group=grpV1)
+v1_slPips      = input.int(40, "V1 Stop Loss (Pips, XAU)", minval=20, maxval=50, step=5, group=grpV1)
+v1_tpPips      = input.int(40, "V1 Take Profit (Pips, XAU)", minval=20, maxval=50, step=5, group=grpV1)
+v1_chopFilter  = input.bool(false, "V1 Chop Guard (|EMA8-21| >= 0.20*ATR)", group=grpV1)
+v1_macroFilter = input.bool(false, "V1 EMA 50 Macro Alignment", group=grpV1)
+v1_stepUpAtr   = input.float(1.6, "V1 Step-Up Max Extension (x ATR)", minval=0.8, maxval=2.5, step=0.1, group=grpV1)
+v1_showPull    = input.bool(true, "V1 Enable EMA8 Pullback", group=grpV1)
+v1_showStepUp  = input.bool(true, "V1 Enable Step-Up Breakout", group=grpV1)
+v1_showReclaim = input.bool(true, "V1 Enable Reclaim", group=grpV1)
+v1_sessionMode = input.string("ROLLOVER_ONLY", "V1 Session Filter (UTC)", options=["OFF", "ROLLOVER_ONLY", "SKIP_ASIA"], group=grpV1)
+v1_cooldownSl  = input.int(2, "V1 Post-SL Cooldown (bars)", minval=0, maxval=3, group=grpV1)
+v1_maxDailyR   = input.int(4, "V1 Daily Loss Cap (R, 0=Off)", minval=0, maxval=5, group=grpV1)
+v1_autoBe65    = input.bool(false, "V1 Auto-BE at +65% TP", group=grpV1)
+v1_lotSize     = input.float(0.10, "V1 Lot Size (std lots)", minval=0.01, maxval=100.0, step=0.01, group=grpV1)
+v1_tpColor     = input.color(color.rgb(245, 158, 11), "V1 TP Color (#F59E0B)", group=grpV1)
+
+grpSim = "Evaluation & Capital Simulation"
+i_evalWindow   = input.int(5000, "Max Eval Bars (0 = All, App = 5000)", minval=0, maxval=25000, step=500, group=grpSim)
+i_initCapital  = input.float(1000.0, "Initial Capital ($)", minval=10.0, step=100.0, group=grpSim)
+i_pipUnit      = input.float(0.0, "Pip Size Override (0 = Auto)", minval=0.0, step=0.0001, group=grpSim)
+i_pipValStdLot = input.float(0.0, "$ / Pip per 1.0 Lot (0 = Auto)", minval=0.0, step=0.5, group=grpSim)
+
+grpVis = "Visuals (App Chart Style)"
+i_showEmaRib  = input.bool(true, "Show EMA 8 / EMA 21 Ribbon", group=grpVis)
+i_showBoxes   = input.bool(true, "Show Position RR Boxes", group=grpVis)
+i_showHistBox = input.bool(true, "Show Historical Closed Boxes", group=grpVis)
+i_showLabels  = input.bool(true, "Show BUY/SELL Entry Labels", group=grpVis)
+i_showUsdTag  = input.bool(true, "Show USD Profit on Badges", group=grpVis)
+i_showHud     = input.bool(true, "Show WR / Profit HUD Table", group=grpVis)
+i_hudPos      = input.string("bottom_right", "HUD Corner", options=["bottom_right", "top_right", "bottom_left", "top_left"], group=grpVis)
+i_maxHistVis  = input.int(30, "Max Closed Boxes Shown", minval=5, maxval=60, group=grpVis)
+i_slColor     = input.color(color.rgb(107, 114, 128), "SL Color (#6B7280)", group=grpVis)
+
+// ── Resolve Active Version Settings (Zero Cross-Sync Between V1 & V2) ────────
+isV1Profile = i_profile == "V1 Awal (Market Agresif)"
+
+effLimitMode   = isV1Profile ? (v1_entryMode == "RETEST_LIMIT") : (v2_entryMode == "RETEST_LIMIT")
+effSlPipsBase  = isV1Profile ? v1_slPips      : v2_slPips
+effTpPipsBase  = isV1Profile ? v1_tpPips      : v2_tpPips
+effChopGuard   = isV1Profile ? v1_chopFilter  : v2_chopFilter
+effMacroEma50  = isV1Profile ? v1_macroFilter : v2_macroFilter
+effStepUpAtr   = isV1Profile ? v1_stepUpAtr   : v2_stepUpAtr
+effShowPull    = isV1Profile ? v1_showPull    : v2_showPull
+effShowStepUp  = isV1Profile ? v1_showStepUp  : v2_showStepUp
+effShowReclaim = isV1Profile ? v1_showReclaim : v2_showReclaim
+effSessionMode = isV1Profile ? v1_sessionMode : v2_sessionMode
+effCooldownSl  = isV1Profile ? v1_cooldownSl  : v2_cooldownSl
+effMaxDailyR   = isV1Profile ? v1_maxDailyR   : v2_maxDailyR
+effAutoBe65    = isV1Profile ? v1_autoBe65    : v2_autoBe65
+effLotSize     = isV1Profile ? v1_lotSize     : v2_lotSize
+effTpColor     = isV1Profile ? v1_tpColor     : v2_tpColor
+profileTag     = isV1Profile ? "V1 Awal"      : "V2 Aman"
+
+// ── Pair Pip Spec & Proportional Scaling (Exact App Parity) ──────────────────
+symUp    = str.upper(syminfo.ticker)
+isXau    = str.contains(symUp, "XAU") or str.contains(symUp, "GOLD") or str.contains(symUp, "PAXG")
+isXag    = str.contains(symUp, "XAG") or str.contains(symUp, "SILVER")
+isJpy    = str.contains(symUp, "JPY")
+isBtc    = str.contains(symUp, "BTC")
+isEth    = str.contains(symUp, "ETH")
+isSol    = str.contains(symUp, "SOL")
+is24x7   = isBtc or isEth or isSol or str.contains(symUp, "BNB") or str.contains(symUp, "XRP") or str.contains(symUp, "DOGE") or str.contains(symUp, "ADA") or str.contains(symUp, "AVAX") or str.contains(symUp, "USDT")
+
+autoPipUnit = isXau ? 0.1 : isXag ? 0.01 : isJpy ? 0.01 : isBtc ? 1.0 : isEth ? 0.1 : isSol ? 0.01 : 0.0001
+pipUnit     = i_pipUnit > 0.0 ? i_pipUnit : autoPipUnit
+
+autoPipVal   = isXau ? 10.0 : isXag ? 50.0 : isJpy ? 6.7 : isBtc ? 1.0 : isEth ? 1.0 : isSol ? 1.0 : 10.0
+pipValStdLot = i_pipValStdLot > 0.0 ? i_pipValStdLot : autoPipVal
+
+// ── Constants & Window Alignment matching velaMicroStepIndicator.ts ─────────
+WARMUP_BARS       = 40
+LIMIT_EXPIRY_BARS = 2
+var int evalStartBar = i_evalWindow > 0 ? math.max(0, last_bar_index - i_evalWindow + 1) : 0
+
+// Anchor defaultMaxSlPips ratio identically to getPairScalpingProfile / resolveMicroStepPipsForPair
+var float refSpot = close
+if bar_index >= evalStartBar and bar_index <= evalStartBar + WARMUP_BARS
+    refSpot := close
+
+defaultMaxSlPips = isXau ? 70.0 : isXag ? 32.0 : isJpy ? ((str.contains(symUp, "GBP") or str.contains(symUp, "EUR")) ? 32.0 : 28.0) : isBtc ? math.max(math.max(90.0, math.round((refSpot * 0.0018) / pipUnit)) + 200.0, math.round((refSpot * 0.0075) / pipUnit)) : isEth ? math.max(math.max(35.0, math.round((refSpot * 0.0020) / pipUnit)) + 110.0, math.round((refSpot * 0.0080) / pipUnit)) : is24x7 ? math.max(110.0, math.round((refSpot * 0.009) / pipUnit)) : ((str.contains(symUp, "GBP") or str.contains(symUp, "EUR")) ? 24.0 : 22.0)
+pairRatio = defaultMaxSlPips / 70.0
+effSlPips = math.max(6, int(math.round(effSlPipsBase * pairRatio)))
+effTpPips = math.max(6, int(math.round(effTpPipsBase * pairRatio)))
+slDist    = effSlPips * pipUnit
+tpDist    = effTpPips * pipUnit
+
+f_roundTicker(float px) =>
+    dec = isXau ? 2 : isJpy ? 3 : isXag ? 3 : (isBtc or isEth or isSol) ? 2 : px >= 100.0 ? 2 : px >= 10.0 ? 3 : 5
+    mult = math.pow(10.0, dec)
+    math.round(px * mult) / mult
+
+f_sign(float v) =>
+    v >= 0.0 ? "+" : ""
+
+f_fmtUsd(float v) =>
+    f_sign(v) + "$" + str.tostring(math.abs(v), "#,##0.00")
+
+tfMult  = math.max(1, timeframe.multiplier)
+tfLabel = timeframe.isminutes ? "M" + str.tostring(tfMult) : timeframe.isdaily ? "D" + str.tostring(tfMult) : timeframe.period
+
+// ── Strictly Causal EMA 8, EMA 21, EMA 50 & ATR 14 (Exact App Initialization) ─
+var float ema8  = na
+var float ema21 = na
+var float ema50 = na
+var float atr14 = na
+
+if bar_index >= evalStartBar
+    if na(ema8)
+        ema8  := close
+        ema21 := close
+        ema50 := close
+        atr14 := math.max(pipUnit * 4.0, high - low)
+    else
+        k8  = 2.0 / 9.0
+        k21 = 2.0 / 22.0
+        k50 = 2.0 / 51.0
+        ema8  := close * k8  + ema8  * (1.0 - k8)
+        ema21 := close * k21 + ema21 * (1.0 - k21)
+        ema50 := close * k50 + ema50 * (1.0 - k50)
+        trVal = math.max(high - low, math.max(math.abs(high - close[1]), math.abs(low - close[1])))
+        atr14 := (atr14 * 13.0 + trVal) / 14.0
+
+// Session Filter (UTC)
+hUtc           = hour(time, "UTC")
+isRolloverUtc  = hUtc == 21 or hUtc == 22
+isAsiaUtc      = hUtc >= 0 and hUtc <= 6
+sessionBlocked = not is24x7 and effSessionMode != "OFF" and (isRolloverUtc or (effSessionMode == "SKIP_ASIA" and isAsiaUtc))
+
+// Track EMA8/EMA21 crossover bar strictly causally on every closed bar
+var int lastEmaCrossBar = -999
+if barstate.isconfirmed and bar_index >= 1
+    crossUp   = ema8 > ema21 and ema8[1] <= ema21[1]
+    crossDown = ema8 < ema21 and ema8[1] >= ema21[1]
+    if crossUp or crossDown
+        lastEmaCrossBar := bar_index
+
+// ── Global FIFO Arrays for Closed Trade Boxes ────────────────────────────────
+var box[]   cTpBoxes   = array.new_box()
+var box[]   cSlBoxes   = array.new_box()
+var box[]   cFillBoxes = array.new_box()
+var line[]  cEntLines  = array.new_line()
+var label[] cTagLabels = array.new_label()
+
+f_pushClosed(box tpB, box slB, box fillB, line entL, label tagL) =>
+    array.push(cTpBoxes, tpB)
+    array.push(cSlBoxes, slB)
+    array.push(cFillBoxes, fillB)
+    array.push(cEntLines, entL)
+    array.push(cTagLabels, tagL)
+    while array.size(cTpBoxes) > i_maxHistVis
+        oTp   = array.shift(cTpBoxes)
+        oSl   = array.shift(cSlBoxes)
+        oFill = array.shift(cFillBoxes)
+        oEnt  = array.shift(cEntLines)
+        oLbl  = array.shift(cTagLabels)
+        if not na(oTp)
+            box.delete(oTp)
+        if not na(oSl)
+            box.delete(oSl)
+        if not na(oFill)
+            box.delete(oFill)
+        if not na(oEnt)
+            line.delete(oEnt)
+        if not na(oLbl)
+            label.delete(oLbl)
+
+// ── Active Trade State, Cooldown & Daily Cap State ───────────────────────────
+var bool   inTrade       = false
+var bool   trIsLimit     = false
+var bool   trFilled      = false
+var int    trDir         = 0     // 1 = BUY, -1 = SELL
+var int    trType        = 0     // 1 = PULLBACK, 2 = STEP_UP, 3 = RECLAIM
+var float  trEntry       = na
+var float  trSl          = na
+var float  trTp          = na
+var int    trSlPips      = 30
+var int    trTpPips      = 30
+var float  trRr          = 1.0
+var bool   trBeArmed     = false
+var int    trOpenBar     = -1
+var int    trFillBar     = na
+var float  trReachPx     = na
+var string trLabel       = ""
+
+var int    activeTradeEndBar    = -1
+var int    lastClosedStatus     = 0     // 0=none, 1=WIN, -1=LOSS, 2=BE
+var int    lastClosedDir        = 0
+var float  lastClosedPrice      = na
+var int    consecSameSideLosses = 0
+var int    lastLossDir          = 0
+
+var int    trackedDayKey   = -1
+var float  trackedDayNetR  = 0.0
+var int    dailyStoppedCnt = 0
+var bool   dayCountedCap   = false
+
+curUtcDay = int(math.floor(time / 86400000.0))
+if curUtcDay != trackedDayKey
+    trackedDayKey  := curUtcDay
+    trackedDayNetR := 0.0
+    dayCountedCap  := false
+
+// Active Drawings
+var box   curTpBox   = na
+var box   curSlBox   = na
+var box   curFillBox = na
+var line  curEntLine = na
+var label curTagLbl  = na
+
+// Cumulative Stats
+var int   stWins      = 0
+var int   stLosses    = 0
+var int   stBe        = 0
+var int   stExpired   = 0
+var float stNetR      = 0.0
+var float stNetPips   = 0.0
+var float stNetUsd    = 0.0
+var float stEquity    = i_initCapital
+var float stPeakEq    = i_initCapital
+var float stMaxDdUsd  = 0.0
+var float stMaxDdPct  = 0.0
+
+var int stPullW = 0
+var int stPullL = 0
+var int stStepW = 0
+var int stStepL = 0
+var int stReclW = 0
+var int stReclL = 0
+
+// Alert flags
+bool sigBuy     = false
+bool sigSell    = false
+bool evWin      = false
+bool evLoss     = false
+
+// ── 1. Lifecycle Management (Strict 1:1 with evaluateMicroStepLifecycle) ──────
+if barstate.isconfirmed and inTrade and bar_index > trOpenBar
+    isBuy   = trDir == 1
+    rewardD = math.max(1e-6, math.abs(trTp - trEntry))
+    beTrig  = isBuy ? (trEntry + rewardD * 0.65) : (trEntry - rewardD * 0.65)
+
+    bool closedNow  = false
+    int  closeKind  = 0  // 1=WIN, -1=LOSS, 2=BE, 9=EXPIRED
+
+    // Pending LIMIT fill or expiry check (max 2 bars; invalidates if TP reached before touching entry)
+    if not trFilled
+        maxPendEnd = trOpenBar + LIMIT_EXPIRY_BARS
+        if trIsLimit
+            if bar_index > maxPendEnd
+                closedNow := true
+                closeKind := 9
+            else
+                touchedEnt = isBuy ? (low <= trEntry) : (high >= trEntry)
+                ranAway    = not touchedEnt and (isBuy ? (high >= trTp) : (low <= trTp))
+                if ranAway
+                    closedNow := true
+                    closeKind := 9
+                else if not touchedEnt
+                    if bar_index == maxPendEnd
+                        closedNow := true
+                        closeKind := 9
+                else
+                    // Limit filled on this bar
+                    trFilled  := true
+                    trFillBar := bar_index
+                    trReachPx := trEntry
+                    if not na(curEntLine)
+                        line.set_style(curEntLine, line.style_solid)
+                        line.set_color(curEntLine, color.new(color.white, 20))
+        else
+            // MARKET fills immediately at next bar after creation bar
+            trFilled  := true
+            trFillBar := bar_index
+            trReachPx := trEntry
+
+        // Conservative SL-first check ON the fill bar itself (matches evaluateMicroStepLifecycle lines 766-791)
+        if trFilled and not closedNow
+            hitSlFill = isBuy ? (low <= trSl)  : (high >= trSl)
+            hitTpFill = isBuy ? (high >= trTp) : (low <= trTp)
+            if hitSlFill
+                closedNow := true
+                closeKind := -1
+                trReachPx := trSl
+            else if hitTpFill
+                closedNow := true
+                closeKind := 1
+                trReachPx := trTp
+            else if effAutoBe65
+                if (isBuy ? (high >= beTrig) : (low <= beTrig))
+                    trBeArmed := true
+    else
+        // Already filled on an earlier bar — check effective stop first, then TP
+        effStop = trBeArmed ? trEntry : trSl
+        hitStop = isBuy ? (low <= effStop) : (high >= effStop)
+        hitTp   = isBuy ? (high >= trTp)   : (low <= trTp)
+
+        if hitStop
+            closedNow := true
+            if trBeArmed
+                closeKind := 2
+                trReachPx := trEntry
+            else
+                closeKind := -1
+                trReachPx := trSl
+        else if hitTp
+            closedNow := true
+            closeKind := 1
+            trReachPx := trTp
+        else
+            favPx = isBuy ? high : low
+            trReachPx := na(trReachPx) ? favPx : (isBuy ? math.max(trReachPx, favPx) : math.min(trReachPx, favPx))
+            if effAutoBe65 and not trBeArmed
+                if (isBuy ? (high >= beTrig) : (low <= beTrig))
+                    trBeArmed := true
+
+    // Apply close or update live drawings
+    if closedNow
+        activeTradeEndBar := bar_index
+        if closeKind == 9
+            // EXPIRED limit: remove temporary pending drawings cleanly (matches buildVelaMicroStepPrimitives)
+            stExpired += 1
+            if not na(curTpBox)
+                box.delete(curTpBox)
+            if not na(curSlBox)
+                box.delete(curSlBox)
+            if not na(curFillBox)
+                box.delete(curFillBox)
+            if not na(curEntLine)
+                line.delete(curEntLine)
+            if not na(curTagLbl)
+                label.delete(curTagLbl)
+        else
+            lastClosedStatus := closeKind
+            lastClosedDir    := trDir
+            lastClosedPrice  := closeKind == 1 ? trTp : closeKind == -1 ? trSl : trEntry
+
+            float tradeR    = closeKind == 1 ? trRr : closeKind == -1 ? -1.0 : 0.0
+            float tradePips = closeKind == 1 ? trTpPips : closeKind == -1 ? -trSlPips : 0.0
+            float tradeUsd  = tradePips * pipValStdLot * effLotSize
+
+            stNetR    += tradeR
+            stNetPips += tradePips
+            stNetUsd  += tradeUsd
+
+            stEquity := math.max(0.0, stEquity + tradeUsd)
+            if stEquity > stPeakEq
+                stPeakEq := stEquity
+            ddUsd = stPeakEq - stEquity
+            ddPct = stPeakEq > 0.0 ? (ddUsd / stPeakEq) * 100.0 : 0.0
+            if ddUsd > stMaxDdUsd
+                stMaxDdUsd := ddUsd
+            if ddPct > stMaxDdPct
+                stMaxDdPct := ddPct
+
+            trackedDayNetR += tradeR
+            if effMaxDailyR > 0 and trackedDayNetR <= -effMaxDailyR and not dayCountedCap
+                dailyStoppedCnt += 1
+                dayCountedCap   := true
+
+            if closeKind == 1
+                stWins += 1
+                consecSameSideLosses := 0
+                lastLossDir := 0
+                evWin := true
+                if trType == 1
+                    stPullW += 1
+                else if trType == 2
+                    stStepW += 1
+                else
+                    stReclW += 1
+            else if closeKind == -1
+                stLosses += 1
+                evLoss := true
+                if lastLossDir == trDir
+                    consecSameSideLosses += 1
+                else
+                    consecSameSideLosses := 1
+                lastLossDir := trDir
+                if trType == 1
+                    stPullL += 1
+                else if trType == 2
+                    stStepL += 1
+                else
+                    stReclL += 1
+            else
+                stBe += 1
+
+            usdTxt = i_showUsdTag ? " " + f_fmtUsd(tradeUsd) : ""
+            badge  = closeKind == 1 ? ("+" + str.tostring(trRr, "0.##") + "R" + usdTxt) : closeKind == -1 ? ("-1R" + usdTxt) : ("BE 0R" + usdTxt)
+            finalRight = math.max(trOpenBar + 2, bar_index)
+
+            if i_showHistBox and i_showBoxes
+                if not na(curTpBox)
+                    box.set_right(curTpBox, finalRight)
+                    if closeKind != -1
+                        box.set_text(curTpBox, badge)
+                        box.set_text_color(curTpBox, color.white)
+                if not na(curSlBox)
+                    box.set_right(curSlBox, finalRight)
+                    if closeKind == -1
+                        box.set_text(curSlBox, badge)
+                        box.set_text_color(curSlBox, color.white)
+                if not na(curEntLine)
+                    line.set_x2(curEntLine, finalRight)
+
+                // Final fill progress overlay
+                if closeKind == 1 or closeKind == -1
+                    fTop = math.max(trEntry, closeKind == 1 ? trTp : trSl)
+                    fBot = math.min(trEntry, closeKind == 1 ? trTp : trSl)
+                    fBg  = closeKind == 1 ? color.new(effTpColor, 50) : color.new(i_slColor, 58)
+                    fBrd = closeKind == 1 ? color.new(effTpColor, 18) : color.new(i_slColor, 24)
+                    if na(curFillBox)
+                        curFillBox := box.new(nz(trFillBar, trOpenBar), fTop, finalRight, fBot, border_color=fBrd, bgcolor=fBg, border_width=1)
+                    else
+                        box.set_lefttop(curFillBox, nz(trFillBar, trOpenBar), fTop)
+                        box.set_rightbottom(curFillBox, finalRight, fBot)
+                        box.set_bgcolor(curFillBox, fBg)
+                        box.set_border_color(curFillBox, fBrd)
+                f_pushClosed(curTpBox, curSlBox, curFillBox, curEntLine, curTagLbl)
+            else
+                if not na(curTpBox)
+                    box.delete(curTpBox)
+                if not na(curSlBox)
+                    box.delete(curSlBox)
+                if not na(curFillBox)
+                    box.delete(curFillBox)
+                if not na(curEntLine)
+                    line.delete(curEntLine)
+                if not na(curTagLbl)
+                    label.delete(curTagLbl)
+
+        curTpBox   := na
+        curSlBox   := na
+        curFillBox := na
+        curEntLine := na
+        curTagLbl  := na
+        inTrade    := false
+        trFilled   := false
+    else
+        // Still active (PENDING or RUNNING) — extend box right edge & shade live fill progress
+        rightBar = math.max(bar_index + 2, trOpenBar + 6)
+        if not na(curTpBox)
+            box.set_right(curTpBox, rightBar)
+        if not na(curSlBox)
+            box.set_right(curSlBox, rightBar)
+        if not na(curEntLine)
+            line.set_x2(curEntLine, rightBar)
+        if i_showBoxes and trFilled
+            inProfDir = isBuy ? (close >= trEntry) : (close <= trEntry)
+            fTop = math.max(trEntry, close)
+            fBot = math.min(trEntry, close)
+            fBg  = inProfDir ? color.new(effTpColor, 58) : color.new(i_slColor, 62)
+            fBrd = inProfDir ? color.new(effTpColor, 22) : color.new(i_slColor, 28)
+            if fTop > fBot
+                if na(curFillBox)
+                    curFillBox := box.new(nz(trFillBar, trOpenBar), fTop, math.max(nz(trFillBar, trOpenBar) + 1, bar_index), fBot, border_color=fBrd, bgcolor=fBg, border_width=1)
+                else
+                    box.set_lefttop(curFillBox, nz(trFillBar, trOpenBar), fTop)
+                    box.set_rightbottom(curFillBox, math.max(nz(trFillBar, trOpenBar) + 1, bar_index), fBot)
+                    box.set_bgcolor(curFillBox, fBg)
+                    box.set_border_color(curFillBox, fBrd)
+
+// ── 2. Causal Closed-Bar Setup Scan (Strict Parity with App Engine) ──────────
+canScanBar       = barstate.isconfirmed and bar_index >= evalStartBar + WARMUP_BARS and not inTrade and bar_index > activeTradeEndBar and not na(ema8)
+blockedDailyCap  = effMaxDailyR > 0 and trackedDayNetR <= -effMaxDailyR
+emaGap           = math.abs(ema8 - ema21)
+passedChopGuard  = not effChopGuard or emaGap >= atr14 * 0.20
+span             = high - low
+minSpan          = math.max(pipUnit * 4.0, atr14 * 0.35)
+maxSpan          = math.max(atr14 * 2.4, tpDist * 1.6)
+
+if canScanBar and not blockedDailyCap and passedChopGuard and not sessionBlocked and span >= minSpan and span <= maxSpan
+    bullMacro = not effMacroEma50 or (close > ema50 and ema21 > ema50)
+    bearMacro = not effMacroEma50 or (close < ema50 and ema21 < ema50)
+    bullTrend = ema8 > ema21 and ema8 > ema8[2] and close > ema21 and bullMacro
+    bearTrend = ema8 < ema21 and ema8 < ema8[2] and close < ema21 and bearMacro
+
+    body             = math.abs(close - open)
+    closePosFromLow  = (close - low) / span
+    closePosFromHigh = (high - close) / span
+    lowerWickPct     = (math.min(open, close) - low) / span
+    upperWickPct     = (high - math.max(open, close)) / span
+
+    int detectedType = 0   // 1=PULLBACK, 2=STEP_UP, 3=RECLAIM
+    int detectedDir  = 0   // 1=BUY, -1=SELL
+
+    // Priority 1: Reclaim (fresh EMA8/21 cross or 3-bar sweep snapback)
+    if effShowReclaim
+        freshBullCross = ema8 > ema21 and ema8 > ema8[1] and close > ema8 and close > open and closePosFromLow >= 0.45 and (not effMacroEma50 or close > ema50) and (ema8[1] <= ema21[1] or ema8[2] <= ema21[2] or ema8[3] <= ema21[3])
+        minPrev3Low    = math.min(low[1], math.min(low[2], low[3]))
+        bullSweepSnap  = bullTrend and low < minPrev3Low and lowerWickPct >= 0.30 and closePosFromLow >= 0.60 and close > ema8
+
+        freshBearCross = ema8 < ema21 and ema8 < ema8[1] and close < ema8 and close < open and closePosFromHigh >= 0.45 and (not effMacroEma50 or close < ema50) and (ema8[1] >= ema21[1] or ema8[2] >= ema21[2] or ema8[3] >= ema21[3])
+        maxPrev3High   = math.max(high[1], math.max(high[2], high[3]))
+        bearSweepSnap  = bearTrend and high > maxPrev3High and upperWickPct >= 0.30 and closePosFromHigh >= 0.60 and close < ema8
+
+        if freshBullCross or bullSweepSnap
+            detectedType := 3
+            detectedDir  := 1
+        else if freshBearCross or bearSweepSnap
+            detectedType := 3
+            detectedDir  := -1
+
+    // Priority 2: EMA8 Micro-Pullback
+    if detectedType == 0 and effShowPull
+        bullPull = bullTrend and low <= ema8 + atr14 * 0.15 and close > ema8 and close > open and closePosFromLow >= 0.45
+        bearPull = bearTrend and high >= ema8 - atr14 * 0.15 and close < ema8 and close < open and closePosFromHigh >= 0.45
+        if bullPull
+            detectedType := 1
+            detectedDir  := 1
+        else if bearPull
+            detectedType := 1
+            detectedDir  := -1
+
+    // Priority 3: Step-Up Continuation Breakout
+    if detectedType == 0 and effShowStepUp
+        bullStep = bullTrend and close > high[1] and body >= span * 0.45 and closePosFromLow >= 0.70 and (close - ema8) <= atr14 * effStepUpAtr
+        bearStep = bearTrend and close < low[1] and body >= span * 0.45 and closePosFromHigh >= 0.70 and (ema8 - close) <= atr14 * effStepUpAtr
+        if bullStep
+            detectedType := 2
+            detectedDir  := 1
+        else if bearStep
+            detectedType := 2
+            detectedDir  := -1
+
+    // Cooldown & consecutive-loss anti-chop checks
+    if detectedType > 0 and detectedDir != 0
+        bool allowed = true
+        if lastClosedStatus == 1 and bar_index == activeTradeEndBar + 1
+            steppedEnough = not na(lastClosedPrice) and math.abs(close - lastClosedPrice) >= tpDist * 0.25
+            if detectedType == 2 and not steppedEnough
+                allowed := false
+        if lastClosedStatus == -1
+            if bar_index <= activeTradeEndBar + effCooldownSl
+                allowed := false
+            else if consecSameSideLosses >= 2 and lastLossDir == detectedDir
+                hadCrossAfterLoss = lastEmaCrossBar > activeTradeEndBar
+                if not hadCrossAfterLoss and bar_index <= activeTradeEndBar + math.max(effCooldownSl, 4)
+                    allowed := false
+
+        if allowed
+            isBuy      = detectedDir == 1
+            rawMidDisc = (close + ema8) * 0.5
+            rawEntry   = effLimitMode ? (isBuy ? math.min(close - pipUnit * 0.5, rawMidDisc) : math.max(close + pipUnit * 0.5, rawMidDisc)) : close
+            entryPx    = f_roundTicker(rawEntry)
+            slPx       = f_roundTicker(isBuy ? entryPx - slDist : entryPx + slDist)
+            tpPx       = f_roundTicker(isBuy ? entryPx + tpDist : entryPx - tpDist)
+            lblTxt     = detectedType == 1 ? "Pullback" : detectedType == 2 ? "Step-Up" : "Reclaim"
+
+            inTrade   := true
+            trIsLimit := effLimitMode
+            trFilled  := false
+            trDir     := detectedDir
+            trType    := detectedType
+            trEntry   := entryPx
+            trSl      := slPx
+            trTp      := tpPx
+            trSlPips  := effSlPips
+            trTpPips  := effTpPips
+            trRr      := effSlPips > 0 ? (float(effTpPips) / float(effSlPips)) : 1.0
+            trBeArmed := false
+            trOpenBar := bar_index
+            trFillBar := na
+            trReachPx := na
+            trLabel   := lblTxt
+
+            sigBuy  := isBuy
+            sigSell := not isBuy
+
+            if i_showBoxes
+                tpTop = math.max(entryPx, tpPx)
+                tpBot = math.min(entryPx, tpPx)
+                slTop = math.max(entryPx, slPx)
+                slBot = math.min(entryPx, slPx)
+                rBar  = bar_index + 6
+                tag   = (effLimitMode ? "LMT " : "") + str.tostring(effTpPips) + "p · " + lblTxt
+                curTpBox   := box.new(bar_index, tpTop, rBar, tpBot, border_color=color.new(effTpColor, 42), bgcolor=color.new(effTpColor, 82), text=tag, text_size=size.tiny, text_color=color.new(color.white, 15))
+                curSlBox   := box.new(bar_index, slTop, rBar, slBot, border_color=color.new(i_slColor, 50), bgcolor=color.new(i_slColor, 84), text_size=size.tiny, text_color=color.new(color.white, 18))
+                curEntLine := line.new(bar_index, entryPx, rBar, entryPx, color=effLimitMode ? color.new(color.silver, 45) : color.new(color.white, 20), width=1, style=effLimitMode ? line.style_dashed : line.style_solid)
+            if i_showLabels
+                curTagLbl := label.new(bar_index, isBuy ? low : high, (isBuy ? "▲ " : "▼ ") + lblTxt, style=isBuy ? label.style_label_up : label.style_label_down, color=isBuy ? effTpColor : color.rgb(225, 29, 72), textcolor=color.white, size=size.tiny)
+
+// ── 3. EMA 8 / EMA 21 Ribbon Plots ───────────────────────────────────────────
+plot(i_showEmaRib ? ema8  : na, "EMA 8",  color=color.new(effTpColor, 15), linewidth=1)
+plot(i_showEmaRib ? ema21 : na, "EMA 21", color=color.new(color.rgb(148, 163, 184), 25), linewidth=1)
+
+// ── 4. Live Win Rate & Capital HUD Table (App Style) ─────────────────────────
+hudPos = i_hudPos == "top_right" ? position.top_right : i_hudPos == "bottom_left" ? position.bottom_left : i_hudPos == "top_left" ? position.top_left : position.bottom_right
+var table hud = table.new(hudPos, 2, 7, bgcolor=color.new(color.rgb(12, 15, 20), 8), border_color=color.rgb(38, 44, 54), border_width=1)
+
+if barstate.islast and i_showHud
+    decisive = stWins + stLosses
+    wrTxt    = decisive > 0 ? str.tostring((float(stWins) / float(decisive)) * 100.0, "0.0") + "%" : "—"
+    pnlCol   = stNetUsd > 0.0 ? color.rgb(5, 150, 105) : stNetUsd < 0.0 ? color.rgb(225, 29, 72) : color.silver
+    modeCol  = isV1Profile ? v1_tpColor : v2_tpColor
+    statTxt  = inTrade ? (trFilled ? (trDir == 1 ? "RUNNING BUY" : "RUNNING SELL") : (trDir == 1 ? "LIMIT BUY" : "LIMIT SELL")) : blockedDailyCap ? "DAILY CAP" : sessionBlocked ? "SESSION WAIT" : "SCANNING"
+    statCol  = inTrade ? effTpColor : blockedDailyCap ? color.rgb(225, 29, 72) : color.silver
+
+    table.cell(hud, 0, 0, "TV Step · " + profileTag, text_color=color.white, text_size=size.tiny, bgcolor=color.rgb(22, 26, 34), text_halign=text.align_left)
+    table.cell(hud, 1, 0, syminfo.ticker + " · " + str.tostring(effSlPips) + "/" + str.tostring(effTpPips) + "p (" + tfLabel + ")", text_color=modeCol, text_size=size.tiny, bgcolor=color.rgb(22, 26, 34), text_halign=text.align_right)
+
+    table.cell(hud, 0, 1, "Win Rate", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 1, wrTxt + " (" + str.tostring(stWins) + "W / " + str.tostring(stLosses) + "L" + (stBe > 0 ? " / " + str.tostring(stBe) + "BE" : "") + ")", text_color=color.white, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 2, "Net Profit (" + str.tostring(effLotSize, "0.00") + " L)", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 2, f_fmtUsd(stNetUsd), text_color=pnlCol, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 3, "Net R / Pips", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 3, f_sign(stNetR) + str.tostring(stNetR, "0.00") + "R · " + f_sign(stNetPips) + str.tostring(stNetPips, "0") + "p", text_color=pnlCol, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 4, "Equity / Max DD", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 4, "$" + str.tostring(stEquity, "#,##0") + " / -$" + str.tostring(stMaxDdUsd, "#,##0") + " (-" + str.tostring(stMaxDdPct, "0.0") + "%)", text_color=color.white, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 5, "Pull / Step / Recl", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 5, str.tostring(stPullW) + "-" + str.tostring(stPullL) + " | " + str.tostring(stStepW) + "-" + str.tostring(stStepL) + " | " + str.tostring(stReclW) + "-" + str.tostring(stReclL), text_color=color.silver, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 6, "Status" + (dailyStoppedCnt > 0 ? " (" + str.tostring(dailyStoppedCnt) + "D cap)" : ""), text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 6, statTxt + (effLimitMode ? " · Exp:" + str.tostring(stExpired) : ""), text_color=statCol, text_size=size.tiny, text_halign=text.align_right)
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+alertcondition(sigBuy,  "TradeVault Step BUY",  "TradeVault Micro-Step BUY setup on {{ticker}} {{interval}}")
+alertcondition(sigSell, "TradeVault Step SELL", "TradeVault Micro-Step SELL setup on {{ticker}} {{interval}}")
+alertcondition(evWin,   "TradeVault Step TP",   "TradeVault Micro-Step TP hit on {{ticker}} {{interval}}")
+alertcondition(evLoss,  "TradeVault Step SL",   "TradeVault Micro-Step SL hit on {{ticker}} {{interval}}")

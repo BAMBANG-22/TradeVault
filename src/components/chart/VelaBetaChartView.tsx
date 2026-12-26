@@ -35,6 +35,7 @@ import {
   Unlock,
   Upload,
   X,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -186,6 +187,33 @@ import {
   type VelaCryptoVwapFibSnapshot,
 } from '../../utils/velaCryptoVwapFibIndicator';
 import {
+  convertVelaMicroStepSignalToDrawing,
+  ensureVelaMicroStepIndicatorRegistered,
+  evaluateAndPublishBackgroundM5MicroStepSnapshot,
+  getDefaultMicroStepSettingsForProfile,
+  getLatestM5VelaMicroStepSnapshot,
+  getLatestVelaMicroStepSnapshot,
+  isMicroStepTimeframe,
+  loadDismissedVelaMicroStepSignalIds,
+  loadVelaMicroStepEnabled,
+  loadVelaMicroStepProfiles,
+  loadVelaMicroStepSettings,
+  microStepSettingsToVelaInputs,
+  normalizeVelaMicroStepSettings,
+  saveDismissedVelaMicroStepSignalIds,
+  saveVelaMicroStepEnabled,
+  saveVelaMicroStepProfiles,
+  saveVelaMicroStepSettings,
+  subscribeM5VelaMicroStepSnapshot,
+  subscribeVelaMicroStepSnapshot,
+  VELA_MICRO_STEP_INDICATOR_TYPE,
+  type MicroStepEngineProfile,
+  type VelaMicroStepProfileMap,
+  type VelaMicroStepSettings,
+  type VelaMicroStepSignal,
+  type VelaMicroStepSnapshot,
+} from '../../utils/velaMicroStepIndicator';
+import {
   clampInitialCapitalUsd,
   clampRiskPercent,
   loadVelaCapitalConfig,
@@ -199,6 +227,8 @@ import {
 } from './VelaCombinedProfitHud';
 import { VelaCryptoVwapFibSettingsPopover } from './VelaCryptoVwapFibSettingsPopover';
 import { VelaCryptoWinRateHud } from './VelaCryptoWinRateHud';
+import { VelaMicroStepSettingsPopover } from './VelaMicroStepSettingsPopover';
+import { VelaMicroStepWinRateHud } from './VelaMicroStepWinRateHud';
 import { VelaSessionSettingsPopover } from './VelaSessionSettingsPopover';
 import { VelaSmcSnrSettingsPopover } from './VelaSmcSnrSettingsPopover';
 import { VelaSnrSndSettingsPopover } from './VelaSnrSndSettingsPopover';
@@ -532,6 +562,40 @@ function syncCryptoVwapFibIndicatorOnChart(
   }
 }
 
+function syncMicroStepIndicatorOnChart(
+  chart: Vela,
+  enabled: boolean,
+  settings: VelaMicroStepSettings,
+  dismissedIds: string[],
+  syncRevision: number
+): void {
+  try {
+    const existing = chart
+      .indicators()
+      .filter((h) => h.nativeType === VELA_MICRO_STEP_INDICATOR_TYPE);
+    const inputMap = microStepSettingsToVelaInputs(settings, dismissedIds, syncRevision);
+
+    if (enabled) {
+      if (existing.length === 0) {
+        chart.addNativeIndicator(VELA_MICRO_STEP_INDICATOR_TYPE, { inputs: inputMap });
+      } else {
+        for (const handle of existing) {
+          if (!handle.visible) {
+            handle.setVisible(true);
+          }
+          handle.setInputs(inputMap);
+        }
+      }
+    } else {
+      for (const handle of existing) {
+        handle.remove();
+      }
+    }
+  } catch (err) {
+    console.warn('[VelaReplay] syncMicroStepIndicatorOnChart error:', err);
+  }
+}
+
 function formatReplayCursorWib(epochMs: number | null, isEn: boolean): string {
   if (epochMs === null || !Number.isFinite(epochMs)) return '—';
   try {
@@ -635,6 +699,36 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   snrSndSettingsRef.current = snrSndSettings;
   const snrDismissedIdsRef = useRef<string[]>(snrDismissedIds);
   snrDismissedIdsRef.current = snrDismissedIds;
+
+  // Standalone Micro-Step Scalper indicator state (100% isolated from SMC, SNR & Crypto)
+  const [microStepEnabled, setMicroStepEnabled] = useState<boolean>(() =>
+    loadVelaMicroStepEnabled()
+  );
+  const [microStepProfiles, setMicroStepProfiles] = useState<VelaMicroStepProfileMap>(() =>
+    loadVelaMicroStepProfiles()
+  );
+  const [microStepSettings, setMicroStepSettings] = useState<VelaMicroStepSettings>(() =>
+    loadVelaMicroStepSettings()
+  );
+  const [microStepDismissedIds, setMicroStepDismissedIds] = useState<string[]>(() =>
+    loadDismissedVelaMicroStepSignalIds()
+  );
+  const [microStepSettingsOpen, setMicroStepSettingsOpen] = useState<boolean>(false);
+  const [microStepSnapshot, setMicroStepSnapshot] = useState<VelaMicroStepSnapshot | null>(() =>
+    getLatestVelaMicroStepSnapshot(initialCleanTicker)
+  );
+  const [microStepM5Snapshot, setMicroStepM5Snapshot] = useState<VelaMicroStepSnapshot | null>(() =>
+    getLatestM5VelaMicroStepSnapshot(initialCleanTicker)
+  );
+  const microStepRevisionRef = useRef<number>(0);
+  const microStepEnabledRef = useRef<boolean>(microStepEnabled);
+  microStepEnabledRef.current = microStepEnabled;
+  const microStepProfilesRef = useRef<VelaMicroStepProfileMap>(microStepProfiles);
+  microStepProfilesRef.current = microStepProfiles;
+  const microStepSettingsRef = useRef<VelaMicroStepSettings>(microStepSettings);
+  microStepSettingsRef.current = microStepSettings;
+  const microStepDismissedIdsRef = useRef<string[]>(microStepDismissedIds);
+  microStepDismissedIdsRef.current = microStepDismissedIds;
 
   // Standalone Crypto VWAP-Fib indicator state (100% isolated from Gold/Forex SMC & SNR)
   const [cryptoVwapFibEnabled, setCryptoVwapFibEnabled] = useState<boolean>(() =>
@@ -747,9 +841,18 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
         normalizeVelaTickerKey(snrM5Snapshot.ticker) === normalizeVelaTickerKey(snrSndSnapshot.ticker)
           ? snrM5Snapshot
           : snrSndSnapshot;
+      const liveStepSnap =
+        microStepSnapshot &&
+        !microStepSnapshot.isScalpingTf &&
+        !microStepSnapshot.isReplay &&
+        microStepM5Snapshot &&
+        normalizeVelaTickerKey(microStepM5Snapshot.ticker) ===
+          normalizeVelaTickerKey(microStepSnapshot.ticker)
+          ? microStepM5Snapshot
+          : microStepSnapshot;
 
       const isAnyReplay = Boolean(
-        liveSmcSnap?.isReplay || liveSnrSnap?.isReplay
+        liveSmcSnap?.isReplay || liveSnrSnap?.isReplay || liveStepSnap?.isReplay
       );
       if (mt5BridgeAutoSend && !isAnyReplay) {
         const fresh = collectFreshBridgeSignals({
@@ -759,6 +862,9 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           snrSnapshot: liveSnrSnap,
           snrSettings: snrSndSettings,
           snrEnabled: snrSndEnabled,
+          microStepSnapshot: liveStepSnap,
+          microStepSettings,
+          microStepEnabled,
         });
         const unsent = fresh.filter((s) => !mt5BridgeSentIdsRef.current.has(s.id));
         if (unsent.length > 0) {
@@ -802,6 +908,10 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     snrM5Snapshot,
     snrSndSettings,
     snrSndEnabled,
+    microStepSnapshot,
+    microStepM5Snapshot,
+    microStepSettings,
+    microStepEnabled,
   ]);
 
   useEffect(() => {
@@ -832,7 +942,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     saveVelaCapitalConfig(next);
     setCapitalConfig(next);
   }, []);
-  const [activeHudDetail, setActiveHudDetail] = useState<'smc' | 'snr' | 'crypto' | 'total' | null>(null);
+  const [activeHudDetail, setActiveHudDetail] = useState<'smc' | 'snr' | 'step' | 'crypto' | 'total' | null>(null);
   const [hudDockPos, setHudDockPos] = useState<HudDockPosition | null>(() => loadSavedHudDockPos());
   const [isHudDockDragging, setIsHudDockDragging] = useState<boolean>(false);
   const hudDockRef = useRef<HTMLDivElement | null>(null);
@@ -897,7 +1007,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       setHudDockPos(clamped);
       saveHudDockPos(clamped);
     }
-  }, [activeHudDetail, smcSnrEnabled, snrSndEnabled, cryptoVwapFibEnabled, combinedHudEnabled, hudDockPos, clampHudDockPosition]);
+  }, [activeHudDetail, smcSnrEnabled, snrSndEnabled, microStepEnabled, cryptoVwapFibEnabled, combinedHudEnabled, hudDockPos, clampHudDockPosition]);
 
   useEffect(() => {
     const parentEl = hudDockRef.current?.parentElement;
@@ -1324,6 +1434,151 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     );
     if (ok) {
       handleDismissSnrSignal(sig.id);
+    }
+  };
+
+  // Standalone Micro-Step Scalper handlers
+  const pushMicroStepToAllCells = useCallback(
+    (enabled: boolean, settings: VelaMicroStepSettings, dismissed: string[]) => {
+      const ws = workspaceRef.current;
+      if (!ws) return;
+      ensureVelaMicroStepIndicatorRegistered();
+      microStepRevisionRef.current += 1;
+      for (const cell of ws.cells()) {
+        syncMicroStepIndicatorOnChart(
+          cell.chart,
+          enabled,
+          settings,
+          dismissed,
+          microStepRevisionRef.current
+        );
+      }
+
+      const activeChart = ws.active?.chart;
+      const activeTf = activeChart?.market?.timeframe ?? '5';
+      if (enabled && !isMicroStepTimeframe(activeTf) && !ws.replay.state.active) {
+        const cleanTicker = normalizeVelaTickerKey(
+          activeChart?.market?.symbol || initialVelaSymbol || 'XAUUSD'
+        );
+        void readVelaHistoryBars(cleanTicker, '5', Date.now(), feedPreference)
+          .then(async (m5Bars) => {
+            const barsToEval =
+              m5Bars.length >= 45 || !providerRef.current
+                ? m5Bars
+                : await providerRef.current.ensureTimeframeHistoryHydrated(cleanTicker, '5', false);
+            if (barsToEval.length >= 45) {
+              evaluateAndPublishBackgroundM5MicroStepSnapshot({
+                bars: barsToEval,
+                ticker: cleanTicker,
+                settings,
+                dismissedIds: new Set(dismissed),
+              });
+            }
+          })
+          .catch(() => {
+            // background evaluation failure is non-fatal
+          });
+      }
+    },
+    [initialVelaSymbol, feedPreference]
+  );
+
+  const handleToggleMicroStep = () => {
+    const next = !microStepEnabled;
+    saveVelaMicroStepEnabled(next);
+    setMicroStepEnabled(next);
+    if (!next) setMicroStepSettingsOpen(false);
+    pushMicroStepToAllCells(
+      next,
+      microStepSettingsRef.current,
+      microStepDismissedIdsRef.current
+    );
+  };
+
+  const handleMicroStepSettingsChange = (next: VelaMicroStepSettings) => {
+    const activeProfile = microStepSettingsRef.current.engineProfile;
+    const normalized = normalizeVelaMicroStepSettings({
+      ...next,
+      engineProfile: activeProfile,
+    });
+    const nextProfiles: VelaMicroStepProfileMap = {
+      ...microStepProfilesRef.current,
+      [activeProfile]: normalized,
+    };
+    microStepProfilesRef.current = nextProfiles;
+    saveVelaMicroStepProfiles(nextProfiles);
+    saveVelaMicroStepSettings(normalized);
+    setMicroStepProfiles(nextProfiles);
+    setMicroStepSettings(normalized);
+    if (!microStepEnabledRef.current) {
+      saveVelaMicroStepEnabled(true);
+      setMicroStepEnabled(true);
+    }
+    pushMicroStepToAllCells(true, normalized, microStepDismissedIdsRef.current);
+  };
+
+  const handleSwitchMicroStepProfile = (targetProfile: MicroStepEngineProfile) => {
+    const current = microStepSettingsRef.current;
+    if (current.engineProfile === targetProfile) return;
+    // Save current active profile cleanly before switching to target's independent settings
+    const nextProfiles: VelaMicroStepProfileMap = {
+      ...microStepProfilesRef.current,
+      [current.engineProfile]: normalizeVelaMicroStepSettings(current),
+    };
+    const targetSettings = normalizeVelaMicroStepSettings({
+      ...nextProfiles[targetProfile],
+      engineProfile: targetProfile,
+    });
+    nextProfiles[targetProfile] = targetSettings;
+    microStepProfilesRef.current = nextProfiles;
+    saveVelaMicroStepProfiles(nextProfiles);
+    saveVelaMicroStepSettings(targetSettings);
+    setMicroStepProfiles(nextProfiles);
+    setMicroStepSettings(targetSettings);
+    if (!microStepEnabledRef.current) {
+      saveVelaMicroStepEnabled(true);
+      setMicroStepEnabled(true);
+    }
+    pushMicroStepToAllCells(true, targetSettings, microStepDismissedIdsRef.current);
+  };
+
+  const handleResetMicroStepSettings = () => {
+    const activeProfile = microStepSettingsRef.current.engineProfile;
+    handleMicroStepSettingsChange(getDefaultMicroStepSettingsForProfile(activeProfile));
+  };
+
+  const handleDismissMicroStepSignal = (signalId: string) => {
+    const next = Array.from(new Set([...microStepDismissedIdsRef.current, signalId]));
+    saveDismissedVelaMicroStepSignalIds(next);
+    setMicroStepDismissedIds(next);
+    pushMicroStepToAllCells(microStepEnabledRef.current, microStepSettingsRef.current, next);
+  };
+
+  const handleRestoreMicroStepSignal = (signalId: string) => {
+    const next = microStepDismissedIdsRef.current.filter((id) => id !== signalId);
+    saveDismissedVelaMicroStepSignalIds(next);
+    setMicroStepDismissedIds(next);
+    pushMicroStepToAllCells(microStepEnabledRef.current, microStepSettingsRef.current, next);
+  };
+
+  const handleRestoreAllMicroStepSignals = () => {
+    saveDismissedVelaMicroStepSignalIds([]);
+    setMicroStepDismissedIds([]);
+    pushMicroStepToAllCells(microStepEnabledRef.current, microStepSettingsRef.current, []);
+  };
+
+  const handleConvertMicroStepSignalToDrawing = (sig: VelaMicroStepSignal) => {
+    const ws = workspaceRef.current;
+    if (!ws) return;
+    const targetCell = ws.cells()[0];
+    if (!targetCell) return;
+    const ok = convertVelaMicroStepSignalToDrawing(
+      targetCell.chart,
+      sig,
+      microStepSettingsRef.current
+    );
+    if (ok) {
+      handleDismissMicroStepSignal(sig.id);
     }
   };
 
@@ -1774,6 +2029,15 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       setSnrSndEnabled(st.snrSndEnabled);
       setSnrSndSettings(st.snrSndSettings);
       setSnrDismissedIds(st.snrSndDismissedIds);
+      if (typeof st.microStepEnabled === 'boolean') {
+        setMicroStepEnabled(st.microStepEnabled);
+      }
+      if (st.microStepSettings) {
+        setMicroStepSettings(st.microStepSettings);
+      }
+      if (st.microStepDismissedIds) {
+        setMicroStepDismissedIds(st.microStepDismissedIds);
+      }
       if (typeof st.cryptoVwapFibEnabled === 'boolean') {
         setCryptoVwapFibEnabled(st.cryptoVwapFibEnabled);
       }
@@ -1791,6 +2055,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       setM5Snapshot(null);
       setSnrSndSnapshot(null);
       setSnrM5Snapshot(null);
+      setMicroStepSnapshot(null);
+      setMicroStepM5Snapshot(null);
       setCryptoSnapshot(null);
       setCryptoBgSnapshot(null);
       await refreshHistorySummary();
@@ -2069,6 +2335,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
     ensureVelaSessionsIndicatorRegistered();
     ensureVelaSmcSnrIndicatorRegistered();
     ensureVelaSnrSndIndicatorRegistered();
+    ensureVelaMicroStepIndicatorRegistered();
     ensureVelaCryptoVwapFibIndicatorRegistered();
 
     let disposed = false;
@@ -2124,6 +2391,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           setM5Snapshot(getLatestM5VelaSnapshot(nextSym));
           setSnrSndSnapshot(getLatestVelaSnrSndSnapshot(nextSym));
           setSnrM5Snapshot(getLatestM5VelaSnrSnapshot(nextSym));
+          setMicroStepSnapshot(getLatestVelaMicroStepSnapshot(nextSym));
+          setMicroStepM5Snapshot(getLatestM5VelaMicroStepSnapshot(nextSym));
           setCryptoSnapshot(getLatestVelaCryptoVwapFibSnapshot(nextSym));
           setCryptoBgSnapshot(getLatestBgVelaCryptoSnapshot(nextSym));
         }
@@ -2150,6 +2419,14 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 ticker: cleanTicker,
                 settings: snrSndSettingsRef.current,
                 dismissedIds: new Set(snrDismissedIdsRef.current),
+              });
+            }
+            if (microStepEnabledRef.current) {
+              evaluateAndPublishBackgroundM5MicroStepSnapshot({
+                bars: m5Bars,
+                ticker: cleanTicker,
+                settings: microStepSettingsRef.current,
+                dismissedIds: new Set(microStepDismissedIdsRef.current),
               });
             }
           })
@@ -2208,6 +2485,13 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           snrDismissedIdsRef.current,
           snrSndRevisionRef.current
         );
+        syncMicroStepIndicatorOnChart(
+          cellChart,
+          microStepEnabledRef.current,
+          microStepSettingsRef.current,
+          microStepDismissedIdsRef.current,
+          microStepRevisionRef.current
+        );
         syncCryptoVwapFibIndicatorOnChart(
           cellChart,
           cryptoEnabledRef.current,
@@ -2231,6 +2515,12 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               saveVelaSnrSndEnabled(hasSnr);
               setSnrSndEnabled(hasSnr);
               if (!hasSnr) setSnrSndSettingsOpen(false);
+            }
+            const hasStep = types.has(VELA_MICRO_STEP_INDICATOR_TYPE);
+            if (hasStep !== microStepEnabledRef.current) {
+              saveVelaMicroStepEnabled(hasStep);
+              setMicroStepEnabled(hasStep);
+              if (!hasStep) setMicroStepSettingsOpen(false);
             }
             const hasCrypto = types.has(VELA_CRYPTO_VWAP_FIB_INDICATOR_TYPE);
             if (hasCrypto !== cryptoEnabledRef.current) {
@@ -2410,6 +2700,14 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       setSnrM5Snapshot(snap);
       if (snap.isSimMode) setXauSimState(loadXauSimState());
     });
+    const unsubStepMain = subscribeVelaMicroStepSnapshot((snap) => {
+      if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
+      setMicroStepSnapshot(snap);
+    });
+    const unsubStepM5 = subscribeM5VelaMicroStepSnapshot((snap) => {
+      if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
+      setMicroStepM5Snapshot(snap);
+    });
     const unsubCryptoMain = subscribeVelaCryptoVwapFibSnapshot((snap) => {
       if (normalizeVelaTickerKey(snap.ticker) !== activeTickerRef.current) return;
       setCryptoSnapshot(snap);
@@ -2425,6 +2723,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       unsubM5();
       unsubSnrMain();
       unsubSnrM5();
+      unsubStepMain();
+      unsubStepM5();
       unsubCryptoMain();
       unsubCryptoBg();
     };
@@ -2446,6 +2746,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
       setM5Snapshot(getLatestM5VelaSnapshot(nextSym));
       setSnrSndSnapshot(getLatestVelaSnrSndSnapshot(nextSym));
       setSnrM5Snapshot(getLatestM5VelaSnrSnapshot(nextSym));
+      setMicroStepSnapshot(getLatestVelaMicroStepSnapshot(nextSym));
+      setMicroStepM5Snapshot(getLatestM5VelaMicroStepSnapshot(nextSym));
       setCryptoSnapshot(getLatestVelaCryptoVwapFibSnapshot(nextSym));
       setCryptoBgSnapshot(getLatestBgVelaCryptoSnapshot(nextSym));
     }
@@ -2976,6 +3278,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   setWorkspaceOptionsOpen(false);
                   setSessionSettingsOpen(false);
                   setSnrSndSettingsOpen(false);
+                  setMicroStepSettingsOpen(false);
                   setCryptoVwapFibSettingsOpen(false);
                   setMt5BridgePanelOpen(false);
                   setBtcSimPanelOpen(false);
@@ -3023,6 +3326,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   setWorkspaceOptionsOpen(false);
                   setSessionSettingsOpen(false);
                   setSmcSnrSettingsOpen(false);
+                  setMicroStepSettingsOpen(false);
                   setCryptoVwapFibSettingsOpen(false);
                   setMt5BridgePanelOpen(false);
                   setBtcSimPanelOpen(false);
@@ -3036,6 +3340,54 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 )}
                 className={`inline-flex items-center justify-center h-full w-5 sm:w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
                   snrSndSettingsOpen
+                    ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
+                }`}
+              >
+                <Settings2 className="h-3 w-3 stroke-[1.75]" />
+              </button>
+            </div>
+
+            {/* Standalone Micro-Step Scalper Split Toggle + Settings */}
+            <div className="inline-flex items-center h-6 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] overflow-hidden shrink-0">
+              <button
+                type="button"
+                data-testid="vela-micro-step-toggle"
+                onClick={handleToggleMicroStep}
+                title={tr(
+                  'Indikator Micro-Step Scalper (20–50 pips SL/TP sekuensial, frekuensi tinggi tanpa hedging/grid)',
+                  'Standalone Micro-Step Scalper (tight 20–50 pips sequential SL/TP, high frequency, no hedging/grid)'
+                )}
+                className={`inline-flex items-center gap-1 h-full px-1.5 sm:px-2 text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap ${
+                  microStepEnabled
+                    ? 'bg-[#0F172A] text-white dark:bg-[#F2F4F7] dark:text-[#050607]'
+                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                }`}
+              >
+                <Zap className="h-3 w-3 stroke-[1.75] shrink-0" />
+                <span>Step</span>
+              </button>
+              <button
+                type="button"
+                data-testid="vela-micro-step-settings-button"
+                onClick={() => {
+                  setWorkspaceOptionsOpen(false);
+                  setSessionSettingsOpen(false);
+                  setSmcSnrSettingsOpen(false);
+                  setSnrSndSettingsOpen(false);
+                  setCryptoVwapFibSettingsOpen(false);
+                  setMt5BridgePanelOpen(false);
+                  setBtcSimPanelOpen(false);
+                  setXauSimPanelOpen(false);
+                  setMicroStepSettingsOpen((prev) => !prev);
+                }}
+                aria-label={tr('Pengaturan Micro-Step Scalper', 'Micro-Step Scalper settings & signals')}
+                title={tr(
+                  'Atur SL/TP 20-50p, Pullback/Step-Up/Reclaim, cooldown, batas rugi harian & WR Step',
+                  'Configure 20-50p SL/TP, Pullback/Step-Up/Reclaim, cooldown, daily cap & Step WR'
+                )}
+                className={`inline-flex items-center justify-center h-full w-5 sm:w-6 border-l border-[#E4E4E7] dark:border-[#20252D] transition-colors cursor-pointer touch-manipulation ${
+                  microStepSettingsOpen
                     ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
                     : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
                 }`}
@@ -3071,6 +3423,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   setSessionSettingsOpen(false);
                   setSmcSnrSettingsOpen(false);
                   setSnrSndSettingsOpen(false);
+                  setMicroStepSettingsOpen(false);
                   setMt5BridgePanelOpen(false);
                   setBtcSimPanelOpen(false);
                   setXauSimPanelOpen(false);
@@ -3117,6 +3470,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   setWorkspaceOptionsOpen(false);
                   setSmcSnrSettingsOpen(false);
                   setSnrSndSettingsOpen(false);
+                  setMicroStepSettingsOpen(false);
                   setCryptoVwapFibSettingsOpen(false);
                   setMt5BridgePanelOpen(false);
                   setBtcSimPanelOpen(false);
@@ -3144,8 +3498,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               data-testid="vela-combined-hud-toggle"
               onClick={handleToggleCombinedHud}
               title={tr(
-                'Tampilkan atau sembunyikan HUD Profit Gabungan (SMC + SNR + Crypto)',
-                'Toggle standalone Combined Profit HUD (SMC + SNR + Crypto)'
+                'Tampilkan atau sembunyikan HUD Profit Gabungan (SMC + SNR + Step + Crypto)',
+                'Toggle standalone Combined Profit HUD (SMC + SNR + Step + Crypto)'
               )}
               className={`inline-flex items-center gap-1 h-6 px-1.5 sm:px-2 rounded-lg border text-[10.5px] font-medium transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 ${
                 combinedHudEnabled
@@ -3166,6 +3520,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 setSessionSettingsOpen(false);
                 setSmcSnrSettingsOpen(false);
                 setSnrSndSettingsOpen(false);
+                setMicroStepSettingsOpen(false);
                 setCryptoVwapFibSettingsOpen(false);
                 setBtcSimPanelOpen(false);
                 setXauSimPanelOpen(false);
@@ -3236,6 +3591,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 setSessionSettingsOpen(false);
                 setSmcSnrSettingsOpen(false);
                 setSnrSndSettingsOpen(false);
+                setMicroStepSettingsOpen(false);
                 setCryptoVwapFibSettingsOpen(false);
                 setMt5BridgePanelOpen(false);
                 setXauSimPanelOpen(false);
@@ -3272,6 +3628,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 setSessionSettingsOpen(false);
                 setSmcSnrSettingsOpen(false);
                 setSnrSndSettingsOpen(false);
+                setMicroStepSettingsOpen(false);
                 setCryptoVwapFibSettingsOpen(false);
                 setMt5BridgePanelOpen(false);
                 setBtcSimPanelOpen(false);
@@ -3346,6 +3703,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 setSessionSettingsOpen(false);
                 setSmcSnrSettingsOpen(false);
                 setSnrSndSettingsOpen(false);
+                setMicroStepSettingsOpen(false);
                 setCryptoVwapFibSettingsOpen(false);
                 setMt5BridgePanelOpen(false);
                 setBtcSimPanelOpen(false);
@@ -3672,7 +4030,9 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 lastError={mt5BridgeError}
                 onErrorChange={setMt5BridgeError}
                 isReplayActive={Boolean(
-                  smcSnrSnapshot?.isReplay || snrSndSnapshot?.isReplay
+                  smcSnrSnapshot?.isReplay ||
+                    snrSndSnapshot?.isReplay ||
+                    microStepSnapshot?.isReplay
                 )}
                 onManualSync={() => void runMt5BridgeSync()}
                 chartWorkerSnapshot={{
@@ -3682,6 +4042,8 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   snrEnabled: snrSndEnabled,
                   smcSettings: smcSnrSettings,
                   snrSettings: snrSndSettings,
+                  microStepEnabled,
+                  microStepSettings,
                   lotSize: smcSnrSettings.lotSize,
                   tradingConfluenceMode: loadStoredTradingConfluenceMode(),
                   mt5PriceOffset: loadStoredMt5PriceOffset(),
@@ -4207,6 +4569,16 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
               ? snrM5Snapshot
               : snrSndSnapshot;
 
+          const stepHudSnapshot =
+            microStepSnapshot &&
+            !microStepSnapshot.isScalpingTf &&
+            !microStepSnapshot.isReplay &&
+            microStepM5Snapshot &&
+            normalizeVelaTickerKey(microStepM5Snapshot.ticker) ===
+              normalizeVelaTickerKey(microStepSnapshot.ticker)
+              ? microStepM5Snapshot
+              : microStepSnapshot;
+
           const cryptoHudSnapshot =
             cryptoSnapshot &&
             !cryptoSnapshot.isCryptoExecTf &&
@@ -4231,6 +4603,10 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                 ? 'TP Max'
                 : 'TP2';
 
+          const stepTargetLabel = stepHudSnapshot
+            ? `${stepHudSnapshot.effectiveSlPips}/${stepHudSnapshot.effectiveTpPips}p`
+            : `${microStepSettings.slPips}/${microStepSettings.tpPips}p`;
+
           const cryptoTargetLabel =
             cryptoVwapFibSettings.defaultTarget === 'TP1'
               ? 'TP1'
@@ -4244,6 +4620,9 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           const canShowSnrHud = Boolean(
             snrSndEnabled && snrSndSettings.showWrHud && snrHudSnapshot && !initError
           );
+          const canShowStepHud = Boolean(
+            microStepEnabled && microStepSettings.showWrHud && stepHudSnapshot && !initError
+          );
           const canShowCryptoHud = Boolean(
             cryptoVwapFibEnabled &&
               cryptoVwapFibSettings.showWrHud &&
@@ -4253,18 +4632,22 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           );
           const canShowTotalHud = Boolean(
             combinedHudEnabled &&
-              (smcSnrEnabled || snrSndEnabled || (cryptoVwapFibEnabled && canShowCryptoHud)) &&
+              (smcSnrEnabled ||
+                snrSndEnabled ||
+                microStepEnabled ||
+                (cryptoVwapFibEnabled && canShowCryptoHud)) &&
               !initError
           );
           const effectiveHudDetail =
             (activeHudDetail === 'smc' && canShowSmcHud) ||
             (activeHudDetail === 'snr' && canShowSnrHud) ||
+            (activeHudDetail === 'step' && canShowStepHud) ||
             (activeHudDetail === 'crypto' && canShowCryptoHud) ||
             (activeHudDetail === 'total' && canShowTotalHud)
               ? activeHudDetail
               : null;
 
-          const toggleHud = (id: 'smc' | 'snr' | 'crypto' | 'total') => {
+          const toggleHud = (id: 'smc' | 'snr' | 'step' | 'crypto' | 'total') => {
             if (hudDockJustDraggedRef.current) return;
             setActiveHudDetail((prev) => (prev === id ? null : id));
           };
@@ -4308,6 +4691,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                       setWorkspaceOptionsOpen(false);
                       setSessionSettingsOpen(false);
                       setSnrSndSettingsOpen(false);
+                      setMicroStepSettingsOpen(false);
                       setCryptoVwapFibSettingsOpen(false);
                       setSmcSnrSettingsOpen(true);
                     }}
@@ -4339,8 +4723,40 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                       setWorkspaceOptionsOpen(false);
                       setSessionSettingsOpen(false);
                       setSmcSnrSettingsOpen(false);
+                      setMicroStepSettingsOpen(false);
                       setCryptoVwapFibSettingsOpen(false);
                       setSnrSndSettingsOpen(true);
+                    }}
+                  />
+                </div>
+              )}
+
+              {effectiveHudDetail === 'step' && stepHudSnapshot && (
+                <div className="pointer-events-auto">
+                  <VelaMicroStepWinRateHud
+                    viewMode="detail"
+                    isExpanded
+                    onToggleExpanded={() => setActiveHudDetail(null)}
+                    snapshot={stepHudSnapshot}
+                    lotSize={microStepSettings.lotSize}
+                    showProfitUsd={microStepSettings.showProfitUsd}
+                    replayWrMode={microStepSettings.replayWrMode}
+                    capitalConfig={capitalConfig}
+                    onChangeCapitalConfig={handleCapitalConfigChange}
+                    isEn={isEn}
+                    onChangeReplayWrMode={(mode) =>
+                      handleMicroStepSettingsChange({ ...microStepSettings, replayWrMode: mode })
+                    }
+                    onChangeLotSize={(lot) =>
+                      handleMicroStepSettingsChange({ ...microStepSettings, lotSize: lot })
+                    }
+                    onOpenSignalManager={() => {
+                      setWorkspaceOptionsOpen(false);
+                      setSessionSettingsOpen(false);
+                      setSmcSnrSettingsOpen(false);
+                      setSnrSndSettingsOpen(false);
+                      setCryptoVwapFibSettingsOpen(false);
+                      setMicroStepSettingsOpen(true);
                     }}
                   />
                 </div>
@@ -4377,6 +4793,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                       setSessionSettingsOpen(false);
                       setSmcSnrSettingsOpen(false);
                       setSnrSndSettingsOpen(false);
+                      setMicroStepSettingsOpen(false);
                       setCryptoVwapFibSettingsOpen(true);
                     }}
                   />
@@ -4401,6 +4818,11 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     snrReplayWrMode={snrSndSettings.replayWrMode}
                     snrTargetLabel={snrTargetLabel}
                     snrLotSize={snrSndSettings.lotSize}
+                    microStepEnabled={microStepEnabled}
+                    microStepSnapshot={stepHudSnapshot}
+                    microStepReplayWrMode={microStepSettings.replayWrMode}
+                    microStepTargetLabel={stepTargetLabel}
+                    microStepLotSize={microStepSettings.lotSize}
                     cryptoEnabled={cryptoVwapFibEnabled}
                     cryptoSnapshot={cryptoHudSnapshot}
                     cryptoReplayWrMode={cryptoVwapFibSettings.replayWrMode}
@@ -4466,6 +4888,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     setWorkspaceOptionsOpen(false);
                     setSessionSettingsOpen(false);
                     setSnrSndSettingsOpen(false);
+                    setMicroStepSettingsOpen(false);
                     setCryptoVwapFibSettingsOpen(false);
                     setSmcSnrSettingsOpen(true);
                   }}
@@ -4495,8 +4918,38 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     setWorkspaceOptionsOpen(false);
                     setSessionSettingsOpen(false);
                     setSmcSnrSettingsOpen(false);
+                    setMicroStepSettingsOpen(false);
                     setCryptoVwapFibSettingsOpen(false);
                     setSnrSndSettingsOpen(true);
+                  }}
+                />
+              )}
+
+              {canShowStepHud && stepHudSnapshot && (
+                <VelaMicroStepWinRateHud
+                  viewMode="pill"
+                  isExpanded={effectiveHudDetail === 'step'}
+                  onToggleExpanded={() => toggleHud('step')}
+                  snapshot={stepHudSnapshot}
+                  lotSize={microStepSettings.lotSize}
+                  showProfitUsd={microStepSettings.showProfitUsd}
+                  replayWrMode={microStepSettings.replayWrMode}
+                  capitalConfig={capitalConfig}
+                  onChangeCapitalConfig={handleCapitalConfigChange}
+                  isEn={isEn}
+                  onChangeReplayWrMode={(mode) =>
+                    handleMicroStepSettingsChange({ ...microStepSettings, replayWrMode: mode })
+                  }
+                  onChangeLotSize={(lot) =>
+                    handleMicroStepSettingsChange({ ...microStepSettings, lotSize: lot })
+                  }
+                  onOpenSignalManager={() => {
+                    setWorkspaceOptionsOpen(false);
+                    setSessionSettingsOpen(false);
+                    setSmcSnrSettingsOpen(false);
+                    setSnrSndSettingsOpen(false);
+                    setCryptoVwapFibSettingsOpen(false);
+                    setMicroStepSettingsOpen(true);
                   }}
                 />
               )}
@@ -4531,6 +4984,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     setSessionSettingsOpen(false);
                     setSmcSnrSettingsOpen(false);
                     setSnrSndSettingsOpen(false);
+                    setMicroStepSettingsOpen(false);
                     setCryptoVwapFibSettingsOpen(true);
                   }}
                 />
@@ -4553,6 +5007,11 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   snrReplayWrMode={snrSndSettings.replayWrMode}
                   snrTargetLabel={snrTargetLabel}
                   snrLotSize={snrSndSettings.lotSize}
+                  microStepEnabled={microStepEnabled}
+                  microStepSnapshot={stepHudSnapshot}
+                  microStepReplayWrMode={microStepSettings.replayWrMode}
+                  microStepTargetLabel={stepTargetLabel}
+                  microStepLotSize={microStepSettings.lotSize}
                   cryptoEnabled={cryptoVwapFibEnabled}
                   cryptoSnapshot={cryptoHudSnapshot}
                   cryptoReplayWrMode={cryptoVwapFibSettings.replayWrMode}
@@ -4586,7 +5045,11 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
 
           return (
             <>
-              {(canShowSmcHud || canShowSnrHud || canShowCryptoHud || canShowTotalHud) && (
+              {(canShowSmcHud ||
+                canShowSnrHud ||
+                canShowStepHud ||
+                canShowCryptoHud ||
+                canShowTotalHud) && (
                 <div
                   ref={hudDockRef}
                   data-testid="vela-hud-dock"
@@ -4636,6 +5099,24 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                   onRestoreAllSignals={handleRestoreAllSnrSignals}
                   onConvertToDrawing={handleConvertSnrSignalToDrawing}
                   onClose={() => setSnrSndSettingsOpen(false)}
+                />
+              )}
+
+              {microStepSettingsOpen && (
+                <VelaMicroStepSettingsPopover
+                  settings={microStepSettings}
+                  profiles={microStepProfiles}
+                  snapshot={stepHudSnapshot}
+                  activeTicker={activeTicker}
+                  isEn={isEn}
+                  onChange={handleMicroStepSettingsChange}
+                  onSwitchProfile={handleSwitchMicroStepProfile}
+                  onReset={handleResetMicroStepSettings}
+                  onDismissSignal={handleDismissMicroStepSignal}
+                  onRestoreSignal={handleRestoreMicroStepSignal}
+                  onRestoreAllSignals={handleRestoreAllMicroStepSignals}
+                  onConvertToDrawing={handleConvertMicroStepSignalToDrawing}
+                  onClose={() => setMicroStepSettingsOpen(false)}
                 />
               )}
 

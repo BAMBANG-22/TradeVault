@@ -124,16 +124,34 @@ export const VelaSnrSndSettingsPopover: React.FC<VelaSnrSndSettingsPopoverProps>
         ? ` · ${formatUsdProfit(calcUsdProfitForLot(sig.profitUsdPerLot, effectiveLot))}`
         : '';
     if (sig.status === 'WIN') {
-      return { text: `WIN +${sig.rr}R${usdPart}`, cls: 'text-[#059669] dark:text-[#00A878]' };
+      const tag =
+        sig.splitOutcomeTag === 'TP1_BE'
+          ? 'WIN TP1+BE'
+          : sig.splitOutcomeTag === 'TP1_FULL'
+            ? `WIN TP1+${sig.targetLabel}`
+            : 'WIN';
+      return {
+        text: `${tag} +${sig.rMultiple ?? sig.rr}R${usdPart}`,
+        cls: 'text-[#059669] dark:text-[#00A878]',
+      };
     }
     if (sig.status === 'LOSS') {
       return { text: `SL -1R${usdPart}`, cls: 'text-[#E11D48] dark:text-[#E05260]' };
     }
     if (sig.status === 'BREAKEVEN') {
-      return { text: `BE 0R${usdPart}`, cls: 'text-[#D97706] dark:text-[#F59E0B]' };
+      return {
+        text: `${sig.splitOutcomeTag === 'TP1_SL' ? 'BE TP1/SL' : 'BE'} 0R${usdPart}`,
+        cls: 'text-[#D97706] dark:text-[#F59E0B]',
+      };
     }
     if (sig.status === 'RUNNING') {
-      return { text: 'FILLED', cls: 'text-[#0F172A] dark:text-[#F2F4F7]' };
+      return {
+        text: sig.splitOutcomeTag === 'TP1_RUN' ? 'TP1 OK · 50%' : 'FILLED',
+        cls:
+          sig.splitOutcomeTag === 'TP1_RUN'
+            ? 'text-[#059669] dark:text-[#00A878]'
+            : 'text-[#0F172A] dark:text-[#F2F4F7]',
+      };
     }
     return { text: 'PENDING', cls: 'text-[#526071] dark:text-[#929BA9]' };
   };
@@ -264,6 +282,107 @@ export const VelaSnrSndSettingsPopover: React.FC<VelaSnrSndSettingsPopoverProps>
                   </button>
                 ))}
               </div>
+            </div>
+
+            {/* Position Management: Single 100% vs Split 50/50 (TP1 + Runner) */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-[#526071] dark:text-[#929BA9]">
+                  {tr('Manajemen Lot & TP', 'Position Management')}
+                </span>
+                {settings.splitTp1Enabled && settings.defaultTarget === 'TP1' && (
+                  <span className="text-[9.5px] font-mono-numbers text-[#D97706] dark:text-[#F59E0B]">
+                    {tr('Pilih TP2/Max', 'Use TP2/Max')}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-2 p-0.5 rounded-lg bg-[#F4F4F5] dark:bg-[#050607] border border-[#E4E4E7] dark:border-[#20252D]">
+                {(
+                  [
+                    { id: 'SINGLE', enabled: false, label: tr('Single 100%', 'Single 100%') },
+                    { id: 'SPLIT', enabled: true, label: tr('Split 50/50 (TP1)', 'Split 50/50 (TP1)') },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`vela-snr-split-${opt.id.toLowerCase()}`}
+                    onClick={() => update({ splitTp1Enabled: opt.enabled })}
+                    className={`h-7 rounded-md text-[10.5px] font-medium transition-colors cursor-pointer ${
+                      Boolean(settings.splitTp1Enabled) === opt.enabled
+                        ? 'bg-white dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7] shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none'
+                        : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[10px] text-[#64748B] dark:text-[#929BA9] leading-snug">
+                {tr(
+                  `Tutup ${(effectiveLot * 0.5).toFixed(2)} lot di TP1 (+1R), sisa ${(effectiveLot * 0.5).toFixed(2)} lot lanjut ${settings.defaultTarget === 'TP_MAX' ? 'TP Max' : 'TP2'} · BE +1.5R kunci +0.5R.`,
+                  `Close ${(effectiveLot * 0.5).toFixed(2)} lot at TP1 (+1R), run ${(effectiveLot * 0.5).toFixed(2)} lot to ${settings.defaultTarget === 'TP_MAX' ? 'TP Max' : 'TP2'} · +1.5R BE locks +0.5R.`
+                )}
+              </p>
+            </div>
+
+            {/* Option B: Multi-Setup Concurrent Capacity (OFF / 2x / 3x) */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-[#526071] dark:text-[#929BA9]">
+                  {tr('Multi-Setup Aktif (Opsi B)', 'Concurrent Setups (Option B)')}
+                </span>
+                <span className="text-[9.5px] font-mono-numbers text-[#64748B] dark:text-[#929BA9]">
+                  {settings.multiSetupEnabled
+                    ? tr(`Maks ${settings.maxConcurrentSetups}x`, `Max ${settings.maxConcurrentSetups}x`)
+                    : tr('Terkunci 1x', 'Single Lock')}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 p-0.5 rounded-lg bg-[#F4F4F5] dark:bg-[#050607] border border-[#E4E4E7] dark:border-[#20252D]">
+                {(
+                  [
+                    { id: 'OFF', enabled: false, max: settings.maxConcurrentSetups, label: tr('OFF (1x)', 'OFF (1x)') },
+                    { id: '2X', enabled: true, max: 2, label: 'Multi 2x' },
+                    { id: '3X', enabled: true, max: 3, label: 'Multi 3x' },
+                  ] as const
+                ).map((opt) => {
+                  const isActive =
+                    opt.enabled === false
+                      ? !settings.multiSetupEnabled
+                      : settings.multiSetupEnabled && settings.maxConcurrentSetups === opt.max;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`vela-snr-multi-${opt.id.toLowerCase()}`}
+                      onClick={() =>
+                        update({
+                          multiSetupEnabled: opt.enabled,
+                          ...(opt.enabled ? { maxConcurrentSetups: opt.max } : {}),
+                        })
+                      }
+                      className={`h-7 rounded-md text-[10.5px] font-medium transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-white dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7] shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none'
+                          : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[10px] text-[#64748B] dark:text-[#929BA9] leading-snug">
+                {settings.multiSetupEnabled
+                  ? tr(
+                      `Opsi B ON: maks ${settings.maxConcurrentSetups} setup paralel · beda zona S/R, jarak minimal harga & jeda 3 candle.`,
+                      `Option B ON: up to ${settings.maxConcurrentSetups} parallel setups · distinct S/R zones, min price gap & 3-bar gap.`
+                    )
+                  : tr(
+                      'OFF: mode default 1 posisi aktif sampai selesai (hasil sinyal sebelumnya tetap utuh 100%).',
+                      'OFF: default single-position lock until trade closes (preserves prior signals 100%).'
+                    )}
+              </p>
             </div>
 
             {/* Min Touches */}

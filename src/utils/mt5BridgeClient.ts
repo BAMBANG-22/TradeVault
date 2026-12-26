@@ -21,6 +21,7 @@ import {
   type VelaSmcSnrSettings,
 } from './velaSmcSnrIndicator';
 import type { VelaSnrSndSettings, VelaSnrSndSnapshot } from './velaSnrSndIndicator';
+import type { VelaMicroStepSettings, VelaMicroStepSnapshot } from './velaMicroStepIndicator';
 
 export interface Mt5BridgeConfigInfo {
   configured: boolean;
@@ -31,7 +32,7 @@ export interface Mt5BridgeConfigInfo {
 export interface Mt5BridgeSignalSummary {
   id: string;
   symbol: string;
-  engine: 'SMC' | 'SNR' | 'CRYPTO';
+  engine: 'SMC' | 'SNR' | 'STEP' | 'CRYPTO';
   direction: 'BUY' | 'SELL';
   orderKind: 'MARKET' | 'LIMIT';
   tier: string;
@@ -57,6 +58,7 @@ export interface Mt5BridgeWorkerConfigInfo {
   feedPreference: 'twelvedata' | 'binance';
   smcEnabled: boolean;
   snrEnabled: boolean;
+  microStepEnabled?: boolean;
   cryptoEnabled?: boolean;
   lotSize: number;
   pollIntervalSec: number;
@@ -64,6 +66,7 @@ export interface Mt5BridgeWorkerConfigInfo {
   mt5PriceOffset: number;
   smcSettings: VelaSmcSnrSettings;
   snrSettings: VelaSnrSndSettings;
+  microStepSettings?: VelaMicroStepSettings;
   cryptoSettings?: Record<string, unknown>;
 }
 
@@ -75,6 +78,7 @@ export interface Mt5BridgeWorkerStatusInfo {
   feedPreference: 'twelvedata' | 'binance';
   smcEnabled: boolean;
   snrEnabled: boolean;
+  microStepEnabled?: boolean;
   cryptoEnabled?: boolean;
   lotSize: number;
   pollIntervalSec: number;
@@ -115,7 +119,7 @@ export interface Mt5BridgeStatusPayload {
 export interface Mt5BridgeOutboundSignal {
   id: string;
   symbol: string;
-  engine: 'SMC' | 'SNR' | 'CRYPTO';
+  engine: 'SMC' | 'SNR' | 'STEP' | 'CRYPTO';
   direction: 'BUY' | 'SELL';
   orderKind: 'MARKET' | 'LIMIT';
   tier: string;
@@ -131,6 +135,8 @@ export interface Mt5BridgeOutboundSignal {
   slPips: number;
   lotSize: number;
   autoBreakeven: boolean;
+  splitTp1?: boolean;
+  maxConcurrent?: number;
   createdTimeMs: number;
 }
 
@@ -530,7 +536,7 @@ export async function publishMt5BridgeSignals(
 }
 
 /**
- * Extracts strictly fresh, live (non-Replay) active SMC & SNR setups ready for MT5 execution.
+ * Extracts strictly fresh, live (non-Replay) active SMC, SNR & Micro-Step setups ready for MT5 execution.
  */
 export function collectFreshBridgeSignals(params: {
   smcSnapshot: VelaSmcSnrSnapshot | null;
@@ -539,6 +545,9 @@ export function collectFreshBridgeSignals(params: {
   snrSnapshot: VelaSnrSndSnapshot | null;
   snrSettings: VelaSnrSndSettings;
   snrEnabled: boolean;
+  microStepSnapshot?: VelaMicroStepSnapshot | null;
+  microStepSettings?: VelaMicroStepSettings;
+  microStepEnabled?: boolean;
   lotSizeOverride?: number | null;
   nowMs?: number;
 }): Mt5BridgeOutboundSignal[] {
@@ -573,6 +582,12 @@ export function collectFreshBridgeSignals(params: {
         slPips: sig.slPips,
         lotSize: Math.max(0.01, Math.min(100, lot)),
         autoBreakeven: Boolean(params.smcSettings.autoBreakevenAt1R),
+        splitTp1: Boolean(
+          params.smcSettings.splitTp1Enabled && params.smcSettings.defaultTarget !== 'TP1'
+        ),
+        maxConcurrent: params.smcSettings.multiSetupEnabled
+          ? Math.max(2, Math.min(3, Math.round(params.smcSettings.maxConcurrentSetups || 2)))
+          : 1,
         createdTimeMs: sig.createdTimeMs,
       });
     }
@@ -604,6 +619,47 @@ export function collectFreshBridgeSignals(params: {
         slPips: sig.slPips,
         lotSize: Math.max(0.01, Math.min(100, lot)),
         autoBreakeven: Boolean(params.snrSettings.autoBreakeven),
+        splitTp1: Boolean(
+          params.snrSettings.splitTp1Enabled && params.snrSettings.defaultTarget !== 'TP1'
+        ),
+        maxConcurrent: params.snrSettings.multiSetupEnabled
+          ? Math.max(2, Math.min(3, Math.round(params.snrSettings.maxConcurrentSetups || 2)))
+          : 1,
+        createdTimeMs: sig.createdTimeMs,
+      });
+    }
+  }
+
+  if (params.microStepEnabled && params.microStepSnapshot && !params.microStepSnapshot.isReplay) {
+    const symbol = normalizeVelaTickerKey(params.microStepSnapshot.ticker);
+    const lot = Number(
+      (params.lotSizeOverride || params.microStepSettings?.lotSize || 0.1).toFixed(2)
+    );
+    for (const sig of params.microStepSnapshot.signals) {
+      if (sig.isDismissed) continue;
+      if (sig.status !== 'PENDING' && sig.status !== 'RUNNING') continue;
+      if (nowMs - sig.createdTimeMs > MAX_PUBLISH_AGE_MS) continue;
+      out.push({
+        id: sig.id,
+        symbol,
+        engine: 'STEP',
+        direction: sig.direction,
+        orderKind: sig.entryOrderKind === 'LIMIT' && sig.status === 'PENDING' ? 'LIMIT' : 'MARKET',
+        tier: sig.setupType,
+        label: sig.label,
+        targetLabel: sig.targetLabel,
+        rr: sig.rr,
+        entry: sig.entry,
+        stopLoss: sig.stopLoss,
+        tp1: sig.activeTarget,
+        tp2: sig.activeTarget,
+        tpMax: sig.activeTarget,
+        activeTarget: sig.activeTarget,
+        slPips: sig.slPips,
+        lotSize: Math.max(0.01, Math.min(100, lot)),
+        autoBreakeven: Boolean(params.microStepSettings?.autoBreakevenAt65Pct),
+        splitTp1: false,
+        maxConcurrent: 1,
         createdTimeMs: sig.createdTimeMs,
       });
     }
