@@ -666,6 +666,7 @@ export const VelaMicroStepWinRateHud: React.FC<VelaMicroStepWinRateHudProps> = (
         <div className="pt-1 border-t border-[#E4E4E7]/80 dark:border-[#20252D]/80 flex items-center justify-between gap-1 text-[9.5px] text-[#526071] dark:text-[#929BA9]">
           <span className="font-mono-numbers tabular-nums truncate">
             {targetLabel}
+            {snapshot.effectiveSpreadPips > 0 ? ` · Spr ${snapshot.effectiveSpreadPips}p` : ''}
             {snapshot.dailyStoppedDaysCount > 0
               ? ` · ${snapshot.dailyStoppedDaysCount}D cap`
               : ''}
@@ -1019,6 +1020,7 @@ export const VelaMicroStepWinRateHud: React.FC<VelaMicroStepWinRateHudProps> = (
       <div className="pt-2 border-t border-[#E4E4E7] dark:border-[#20252D] flex items-center justify-between gap-1 text-[10px] text-[#526071] dark:text-[#929BA9]">
         <span className="font-mono-numbers tabular-nums truncate">
           {targetLabel}
+          {snapshot.effectiveSpreadPips > 0 ? ` · Spr ${snapshot.effectiveSpreadPips}p` : ''}
           {snapshot.dailyStoppedDaysCount > 0
             ? ` · ${snapshot.dailyStoppedDaysCount}D cap`
             : ''}

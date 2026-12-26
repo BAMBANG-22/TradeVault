@@ -14,6 +14,7 @@ grpV2 = "V2 Aman — Standalone Settings"
 v2_entryMode   = input.string("RETEST_LIMIT", "V2 Entry Mode", options=["RETEST_LIMIT", "MARKET"], group=grpV2)
 v2_slPips      = input.int(30, "V2 Stop Loss (Pips, XAU)", minval=20, maxval=50, step=5, group=grpV2)
 v2_tpPips      = input.int(30, "V2 Take Profit (Pips, XAU)", minval=20, maxval=50, step=5, group=grpV2)
+v2_spreadPips  = input.float(2.0, "V2 Broker Spread (Pips, XAU)", minval=0.0, maxval=10.0, step=0.5, group=grpV2)
 v2_chopFilter  = input.bool(true, "V2 Chop Guard (|EMA8-21| >= 0.20*ATR)", group=grpV2)
 v2_macroFilter = input.bool(true, "V2 EMA 50 Macro Alignment", group=grpV2)
 v2_stepUpAtr   = input.float(1.1, "V2 Step-Up Max Extension (x ATR)", minval=0.8, maxval=2.5, step=0.1, group=grpV2)
@@ -31,6 +32,7 @@ grpV1 = "V1 Awal — Standalone Settings"
 v1_entryMode   = input.string("MARKET", "V1 Entry Mode", options=["MARKET", "RETEST_LIMIT"], group=grpV1)
 v1_slPips      = input.int(40, "V1 Stop Loss (Pips, XAU)", minval=20, maxval=50, step=5, group=grpV1)
 v1_tpPips      = input.int(40, "V1 Take Profit (Pips, XAU)", minval=20, maxval=50, step=5, group=grpV1)
+v1_spreadPips  = input.float(2.0, "V1 Broker Spread (Pips, XAU)", minval=0.0, maxval=10.0, step=0.5, group=grpV1)
 v1_chopFilter  = input.bool(false, "V1 Chop Guard (|EMA8-21| >= 0.20*ATR)", group=grpV1)
 v1_macroFilter = input.bool(false, "V1 EMA 50 Macro Alignment", group=grpV1)
 v1_stepUpAtr   = input.float(1.6, "V1 Step-Up Max Extension (x ATR)", minval=0.8, maxval=2.5, step=0.1, group=grpV1)
@@ -67,6 +69,7 @@ isV1Profile = i_profile == "V1 Awal (Market Agresif)"
 effLimitMode   = isV1Profile ? (v1_entryMode == "RETEST_LIMIT") : (v2_entryMode == "RETEST_LIMIT")
 effSlPipsBase  = isV1Profile ? v1_slPips      : v2_slPips
 effTpPipsBase  = isV1Profile ? v1_tpPips      : v2_tpPips
+effSpreadBase  = isV1Profile ? v1_spreadPips  : v2_spreadPips
 effChopGuard   = isV1Profile ? v1_chopFilter  : v2_chopFilter
 effMacroEma50  = isV1Profile ? v1_macroFilter : v2_macroFilter
 effStepUpAtr   = isV1Profile ? v1_stepUpAtr   : v2_stepUpAtr
@@ -109,10 +112,12 @@ if bar_index >= evalStartBar and bar_index <= evalStartBar + WARMUP_BARS
 
 defaultMaxSlPips = isXau ? 70.0 : isXag ? 32.0 : isJpy ? ((str.contains(symUp, "GBP") or str.contains(symUp, "EUR")) ? 32.0 : 28.0) : isBtc ? math.max(math.max(90.0, math.round((refSpot * 0.0018) / pipUnit)) + 200.0, math.round((refSpot * 0.0075) / pipUnit)) : isEth ? math.max(math.max(35.0, math.round((refSpot * 0.0020) / pipUnit)) + 110.0, math.round((refSpot * 0.0080) / pipUnit)) : is24x7 ? math.max(110.0, math.round((refSpot * 0.009) / pipUnit)) : ((str.contains(symUp, "GBP") or str.contains(symUp, "EUR")) ? 24.0 : 22.0)
 pairRatio = defaultMaxSlPips / 70.0
-effSlPips = math.max(6, int(math.round(effSlPipsBase * pairRatio)))
-effTpPips = math.max(6, int(math.round(effTpPipsBase * pairRatio)))
-slDist    = effSlPips * pipUnit
-tpDist    = effTpPips * pipUnit
+effSlPips     = math.max(6, int(math.round(effSlPipsBase * pairRatio)))
+effTpPips     = math.max(6, int(math.round(effTpPipsBase * pairRatio)))
+effSpreadPips = math.round(math.max(0.0, effSpreadBase * pairRatio) * 10.0) / 10.0
+slDist        = effSlPips * pipUnit
+tpDist        = effTpPips * pipUnit
+spreadPx      = effSpreadPips * pipUnit
 
 f_roundTicker(float px) =>
     dec = isXau ? 2 : isJpy ? 3 : isXag ? 3 : (isBtc or isEth or isSol) ? 2 : px >= 100.0 ? 2 : px >= 10.0 ? 3 : 5
@@ -272,7 +277,7 @@ if barstate.isconfirmed and inTrade and bar_index > trOpenBar
     bool closedNow  = false
     int  closeKind  = 0  // 1=WIN, -1=LOSS, 2=BE, 9=EXPIRED
 
-    // Pending LIMIT fill or expiry check (max 2 bars; invalidates if TP reached before touching entry)
+    // Pending LIMIT fill or expiry check (max 2 bars; spread-adjusted Bid/Ask; invalidates if TP hit first)
     if not trFilled
         maxPendEnd = trOpenBar + LIMIT_EXPIRY_BARS
         if trIsLimit
@@ -280,8 +285,9 @@ if barstate.isconfirmed and inTrade and bar_index > trOpenBar
                 closedNow := true
                 closeKind := 9
             else
-                touchedEnt = isBuy ? (low <= trEntry) : (high >= trEntry)
-                ranAway    = not touchedEnt and (isBuy ? (high >= trTp) : (low <= trTp))
+                // Bid chart OHLC: BUY LIMIT fills when Ask (low + spread) <= entry; SELL LIMIT fills when Bid high >= entry
+                touchedEnt = isBuy ? ((low + spreadPx) <= trEntry) : (high >= trEntry)
+                ranAway    = not touchedEnt and (isBuy ? (high >= trTp) : ((low + spreadPx) <= trTp))
                 if ranAway
                     closedNow := true
                     closeKind := 9
@@ -290,39 +296,78 @@ if barstate.isconfirmed and inTrade and bar_index > trOpenBar
                         closedNow := true
                         closeKind := 9
                 else
-                    // Limit filled on this bar
+                    // Limit filled on this bar — anchor RR boxes honestly at actual fill bar
                     trFilled  := true
                     trFillBar := bar_index
                     trReachPx := trEntry
                     if not na(curEntLine)
+                        line.set_x1(curEntLine, bar_index)
                         line.set_style(curEntLine, line.style_solid)
                         line.set_color(curEntLine, color.new(color.white, 20))
+                    if i_showBoxes
+                        tpTopF = math.max(trEntry, trTp)
+                        tpBotF = math.min(trEntry, trTp)
+                        slTopF = math.max(trEntry, trSl)
+                        slBotF = math.min(trEntry, trSl)
+                        rBarF  = bar_index + 6
+                        tagF   = "LMT " + str.tostring(trTpPips) + "p · " + trLabel
+                        if not na(curTpBox)
+                            box.set_lefttop(curTpBox, bar_index, tpTopF)
+                            box.set_rightbottom(curTpBox, rBarF, tpBotF)
+                            box.set_text(curTpBox, tagF)
+                        if not na(curSlBox)
+                            box.set_lefttop(curSlBox, bar_index, slTopF)
+                            box.set_rightbottom(curSlBox, rBarF, slBotF)
         else
-            // MARKET fills immediately at next bar after creation bar
+            // MARKET fills at next bar OPEN (+ spread for BUY; Bid open for SELL)
+            rawFillPx = isBuy ? (open + spreadPx) : open
+            trEntry   := f_roundTicker(rawFillPx)
+            trSl      := f_roundTicker(isBuy ? trEntry - slDist : trEntry + slDist)
+            trTp      := f_roundTicker(isBuy ? trEntry + tpDist : trEntry - tpDist)
             trFilled  := true
             trFillBar := bar_index
             trReachPx := trEntry
+            if not na(curEntLine)
+                line.set_xy1(curEntLine, bar_index, trEntry)
+                line.set_y2(curEntLine, trEntry)
+            if i_showBoxes
+                tpTopM = math.max(trEntry, trTp)
+                tpBotM = math.min(trEntry, trTp)
+                slTopM = math.max(trEntry, trSl)
+                slBotM = math.min(trEntry, trSl)
+                rBarM  = bar_index + 6
+                if not na(curTpBox)
+                    box.set_lefttop(curTpBox, bar_index, tpTopM)
+                    box.set_rightbottom(curTpBox, rBarM, tpBotM)
+                if not na(curSlBox)
+                    box.set_lefttop(curSlBox, bar_index, slTopM)
+                    box.set_rightbottom(curSlBox, rBarM, slBotM)
 
-        // Conservative SL-first check ON the fill bar itself (matches evaluateMicroStepLifecycle lines 766-791)
+        // Conservative SL-first check ON the fill bar (BUY exits Bid, SELL exits Ask)
         if trFilled and not closedNow
-            hitSlFill = isBuy ? (low <= trSl)  : (high >= trSl)
-            hitTpFill = isBuy ? (high >= trTp) : (low <= trTp)
+            rewardD2 = math.max(1e-6, math.abs(trTp - trEntry))
+            beTrig2  = isBuy ? (trEntry + rewardD2 * 0.65) : (trEntry - rewardD2 * 0.65)
+            hitSlFill = isBuy ? (low <= trSl) : ((high + spreadPx) >= trSl)
             if hitSlFill
                 closedNow := true
                 closeKind := -1
                 trReachPx := trSl
-            else if hitTpFill
-                closedNow := true
-                closeKind := 1
-                trReachPx := trTp
-            else if effAutoBe65
-                if (isBuy ? (high >= beTrig) : (low <= beTrig))
-                    trBeArmed := true
+            else if not trIsLimit
+                // Only MARKET fills know exact entry time (bar open); LIMIT defers TP & BE to next bar
+                // to eliminate OHLC intra-bar ordering illusion (TP hit before pullback limit fill).
+                hitTpFill = isBuy ? (high >= trTp) : ((low + spreadPx) <= trTp)
+                if hitTpFill
+                    closedNow := true
+                    closeKind := 1
+                    trReachPx := trTp
+                else if effAutoBe65
+                    if (isBuy ? (high >= beTrig2) : ((low + spreadPx) <= beTrig2))
+                        trBeArmed := true
     else
-        // Already filled on an earlier bar — check effective stop first, then TP
+        // Already filled on an earlier bar — check effective stop first, then TP (Bid/Ask spread-adjusted)
         effStop = trBeArmed ? trEntry : trSl
-        hitStop = isBuy ? (low <= effStop) : (high >= effStop)
-        hitTp   = isBuy ? (high >= trTp)   : (low <= trTp)
+        hitStop = isBuy ? (low <= effStop) : ((high + spreadPx) >= effStop)
+        hitTp   = isBuy ? (high >= trTp)   : ((low + spreadPx) <= trTp)
 
         if hitStop
             closedNow := true
@@ -337,10 +382,10 @@ if barstate.isconfirmed and inTrade and bar_index > trOpenBar
             closeKind := 1
             trReachPx := trTp
         else
-            favPx = isBuy ? high : low
+            favPx = isBuy ? high : (low + spreadPx)
             trReachPx := na(trReachPx) ? favPx : (isBuy ? math.max(trReachPx, favPx) : math.min(trReachPx, favPx))
             if effAutoBe65 and not trBeArmed
-                if (isBuy ? (high >= beTrig) : (low <= beTrig))
+                if (isBuy ? (high >= beTrig) : ((low + spreadPx) <= beTrig))
                     trBeArmed := true
 
     // Apply close or update live drawings
@@ -417,7 +462,7 @@ if barstate.isconfirmed and inTrade and bar_index > trOpenBar
 
             usdTxt = i_showUsdTag ? " " + f_fmtUsd(tradeUsd) : ""
             badge  = closeKind == 1 ? ("+" + str.tostring(trRr, "0.##") + "R" + usdTxt) : closeKind == -1 ? ("-1R" + usdTxt) : ("BE 0R" + usdTxt)
-            finalRight = math.max(trOpenBar + 2, bar_index)
+            finalRight = math.max(nz(trFillBar, trOpenBar + 1) + 2, bar_index)
 
             if i_showHistBox and i_showBoxes
                 if not na(curTpBox)
@@ -602,13 +647,14 @@ if canScanBar and not blockedDailyCap and passedChopGuard and not sessionBlocked
                 tpBot = math.min(entryPx, tpPx)
                 slTop = math.max(entryPx, slPx)
                 slBot = math.min(entryPx, slPx)
+                lBar  = bar_index + 1
                 rBar  = bar_index + 6
-                tag   = (effLimitMode ? "LMT " : "") + str.tostring(effTpPips) + "p · " + lblTxt
-                curTpBox   := box.new(bar_index, tpTop, rBar, tpBot, border_color=color.new(effTpColor, 42), bgcolor=color.new(effTpColor, 82), text=tag, text_size=size.tiny, text_color=color.new(color.white, 15))
-                curSlBox   := box.new(bar_index, slTop, rBar, slBot, border_color=color.new(i_slColor, 50), bgcolor=color.new(i_slColor, 84), text_size=size.tiny, text_color=color.new(color.white, 18))
-                curEntLine := line.new(bar_index, entryPx, rBar, entryPx, color=effLimitMode ? color.new(color.silver, 45) : color.new(color.white, 20), width=1, style=effLimitMode ? line.style_dashed : line.style_solid)
+                tag   = (effLimitMode ? "LMT " : "MKT ") + str.tostring(effTpPips) + "p · " + lblTxt
+                curTpBox   := box.new(lBar, tpTop, rBar, tpBot, border_color=color.new(effTpColor, 42), bgcolor=color.new(effTpColor, 82), text=tag, text_size=size.tiny, text_color=color.new(color.white, 15))
+                curSlBox   := box.new(lBar, slTop, rBar, slBot, border_color=color.new(i_slColor, 50), bgcolor=color.new(i_slColor, 84), text_size=size.tiny, text_color=color.new(color.white, 18))
+                curEntLine := line.new(lBar, entryPx, rBar, entryPx, color=effLimitMode ? color.new(color.silver, 45) : color.new(color.white, 20), width=1, style=effLimitMode ? line.style_dashed : line.style_solid)
             if i_showLabels
-                curTagLbl := label.new(bar_index, isBuy ? low : high, (isBuy ? "▲ " : "▼ ") + lblTxt, style=isBuy ? label.style_label_up : label.style_label_down, color=isBuy ? effTpColor : color.rgb(225, 29, 72), textcolor=color.white, size=size.tiny)
+                curTagLbl := label.new(bar_index, isBuy ? low : high, (isBuy ? "▲ " : "▼ ") + lblTxt + (effLimitMode ? " (LMT)" : " (MKT)"), style=isBuy ? label.style_label_up : label.style_label_down, color=isBuy ? effTpColor : color.rgb(225, 29, 72), textcolor=color.white, size=size.tiny)
 
 // ── 3. EMA 8 / EMA 21 Ribbon Plots ───────────────────────────────────────────
 plot(i_showEmaRib ? ema8  : na, "EMA 8",  color=color.new(effTpColor, 15), linewidth=1)
@@ -627,7 +673,7 @@ if barstate.islast and i_showHud
     statCol  = inTrade ? effTpColor : blockedDailyCap ? color.rgb(225, 29, 72) : color.silver
 
     table.cell(hud, 0, 0, "TV Step · " + profileTag, text_color=color.white, text_size=size.tiny, bgcolor=color.rgb(22, 26, 34), text_halign=text.align_left)
-    table.cell(hud, 1, 0, syminfo.ticker + " · " + str.tostring(effSlPips) + "/" + str.tostring(effTpPips) + "p (" + tfLabel + ")", text_color=modeCol, text_size=size.tiny, bgcolor=color.rgb(22, 26, 34), text_halign=text.align_right)
+    table.cell(hud, 1, 0, syminfo.ticker + " · " + str.tostring(effSlPips) + "/" + str.tostring(effTpPips) + "p" + (effSpreadPips > 0.0 ? " S" + str.tostring(effSpreadPips, "0.#") : "") + " (" + tfLabel + ")", text_color=modeCol, text_size=size.tiny, bgcolor=color.rgb(22, 26, 34), text_halign=text.align_right)
 
     table.cell(hud, 0, 1, "Win Rate", text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
     table.cell(hud, 1, 1, wrTxt + " (" + str.tostring(stWins) + "W / " + str.tostring(stLosses) + "L" + (stBe > 0 ? " / " + str.tostring(stBe) + "BE" : "") + ")", text_color=color.white, text_size=size.tiny, text_halign=text.align_right)

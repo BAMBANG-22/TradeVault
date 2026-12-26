@@ -106,7 +106,8 @@ export const VelaMicroStepSettingsPopover: React.FC<VelaMicroStepSettingsPopover
     displayTicker,
     snapshot?.lastPrice ?? undefined,
     settings.slPips,
-    settings.tpPips
+    settings.tpPips,
+    settings.spreadPips
   );
 
   const previewBucket = snapshot
@@ -344,7 +345,7 @@ export const VelaMicroStepSettingsPopover: React.FC<VelaMicroStepSettingsPopover
                   {(
                     [
                       { id: 'RETEST_LIMIT', label: tr('Limit EMA8', 'Limit EMA8') },
-                      { id: 'MARKET', label: 'Market Close' },
+                      { id: 'MARKET', label: tr('Market Open', 'Market Open') },
                     ] as Array<{ id: MicroStepEntryMode; label: string }>
                   ).map((opt) => (
                     <button
@@ -364,12 +365,12 @@ export const VelaMicroStepSettingsPopover: React.FC<VelaMicroStepSettingsPopover
                 <p className="text-[10px] text-[#64748B] dark:text-[#929BA9] leading-snug">
                   {settings.entryMode === 'RETEST_LIMIT'
                     ? tr(
-                        'Menunggu retest ringan ke area tengah EMA 8 (maks 2 bar) agar tidak tersapu wick candle pembuka.',
-                        'Waits up to 2 bars for a shallow pullback toward EMA 8 midpoint to avoid first-bar wick stop-outs.'
+                        'Menunggu retest ke area tengah EMA 8 (maks 2 bar, ikut spread). TP & BE baru dicek mulai bar berikutnya agar bebas ilusi OHLC.',
+                        'Waits up to 2 bars for an EMA 8 midpoint retest (with spread). TP & BE are deferred until the next bar to avoid OHLC fill illusion.'
                       )
                     : tr(
-                        'Masuk langsung di harga close candle sinyal (paling cocok di M1 atau SL >= 45p).',
-                        'Enters immediately on signal candle close (best suited for M1 or wider SL >= 45p).'
+                        'Masuk di open candle berikutnya (+ spread broker untuk BUY), bukan close candle sinyal.',
+                        'Enters at the next bar open (+ broker spread for BUY), not the signal candle close.'
                       )}
                 </p>
               </div>
@@ -465,6 +466,37 @@ export const VelaMicroStepSettingsPopover: React.FC<VelaMicroStepSettingsPopover
                   <span>20p</span>
                   <span>30p</span>
                   <span>50p</span>
+                </div>
+              </div>
+
+              <div className="space-y-1 pt-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#526071] dark:text-[#929BA9]">
+                    {tr('Spread Simulasi (Realistis)', 'Simulated Broker Spread')}
+                  </span>
+                  <span className="font-mono-numbers tabular-nums font-semibold">
+                    {settings.spreadPips.toFixed(1)}p
+                    {resolvedPips.spreadPips !== settings.spreadPips && (
+                      <span className="font-normal text-[#64748B] dark:text-[#929BA9]">
+                        {' '}
+                        ({displayTicker}: {resolvedPips.spreadPips.toFixed(1)}p)
+                      </span>
+                    )}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={10}
+                  step={0.5}
+                  value={settings.spreadPips}
+                  onChange={(e) => update({ spreadPips: Number(e.target.value) })}
+                  className="w-full h-1.5 accent-[#0F172A] dark:accent-[#F2F4F7] cursor-pointer"
+                />
+                <div className="flex items-center justify-between text-[9.5px] font-mono-numbers tabular-nums text-[#64748B] dark:text-[#929BA9]">
+                  <span>0p (raw)</span>
+                  <span>2.0p (ECN)</span>
+                  <span>10p</span>
                 </div>
               </div>
             </div>

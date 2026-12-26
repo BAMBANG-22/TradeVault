@@ -67,7 +67,8 @@ export interface VelaMicroStepSettings {
   engineProfile: MicroStepEngineProfile; // PRO_V2 = Limit EMA8 + Chop/EMA50 filters; CLASSIC_V1 = Original V1 Market aggressive rules
   slPips: number; // 20..50 (XAUUSD baseline; scaled proportionally for FX/Crypto)
   tpPips: number; // 20..50 (XAUUSD baseline; scaled proportionally for FX/Crypto)
-  entryMode: MicroStepEntryMode; // RETEST_LIMIT waits up to 2 bars at midpoint(close, EMA8); MARKET enters immediately on close
+  spreadPips: number; // 0..10 (XAUUSD baseline broker spread simulated on Bid/Ask fills & exits; scaled proportionally)
+  entryMode: MicroStepEntryMode; // RETEST_LIMIT waits up to 2 bars at midpoint(close, EMA8); MARKET enters on next bar open
   chopFilterEnabled: boolean; // Blocks tight EMA8-EMA21 sideways chop (< 0.20 * ATR)
   macroTrendFilter: boolean; // Aligns setups with EMA50 structure (close & EMA21 vs EMA50)
   showPullback: boolean;
@@ -115,6 +116,7 @@ export const DEFAULT_VELA_MICRO_STEP_V2_SETTINGS: VelaMicroStepSettings = {
   engineProfile: 'PRO_V2',
   slPips: 30,
   tpPips: 30,
+  spreadPips: 2,
   entryMode: 'RETEST_LIMIT',
   chopFilterEnabled: true,
   macroTrendFilter: true,
@@ -146,6 +148,7 @@ export const DEFAULT_VELA_MICRO_STEP_V1_SETTINGS: VelaMicroStepSettings = {
   engineProfile: 'CLASSIC_V1',
   slPips: 40,
   tpPips: 40,
+  spreadPips: 2,
   entryMode: 'MARKET',
   chopFilterEnabled: false,
   macroTrendFilter: false,
@@ -213,6 +216,7 @@ export interface VelaMicroStepSnapshot {
   pipValuePerStdLotUsd: number;
   effectiveSlPips: number;
   effectiveTpPips: number;
+  effectiveSpreadPips: number;
   isReplay: boolean;
   replayAnchorTimeMs: number | null;
   replayWrMode: VelaReplayWrMode;
@@ -266,6 +270,7 @@ export interface VelaMicroStepWalkForwardCache {
   engineProfile: MicroStepEngineProfile;
   slPips: number;
   tpPips: number;
+  spreadPips: number;
   entryMode: MicroStepEntryMode;
   chopFilterEnabled: boolean;
   macroTrendFilter: boolean;
@@ -422,21 +427,42 @@ function roundToTicker(ticker: string, price: number): number {
   return Number(price.toFixed(5));
 }
 
+function clampFloatHalf(val: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n * 2) / 2));
+}
+
 export function resolveMicroStepPipsForPair(
   ticker: string,
   refPrice: number | undefined,
   slPipsSetting: number,
-  tpPipsSetting: number
-): { slPips: number; tpPips: number; pipUnit: number; ratioLabel: string } {
+  tpPipsSetting: number,
+  spreadPipsSetting: number = DEFAULT_VELA_MICRO_STEP_SETTINGS.spreadPips
+): {
+  slPips: number;
+  tpPips: number;
+  spreadPips: number;
+  pipUnit: number;
+  ratioLabel: string;
+} {
   const profile = getPairScalpingProfile(ticker, refPrice);
   const ratio = profile.defaultMaxSlPips / 70;
   const cleanSlBase = clampInt(slPipsSetting, DEFAULT_VELA_MICRO_STEP_SETTINGS.slPips, 20, 50);
   const cleanTpBase = clampInt(tpPipsSetting, DEFAULT_VELA_MICRO_STEP_SETTINGS.tpPips, 20, 50);
+  const cleanSpreadBase = clampFloatHalf(
+    spreadPipsSetting,
+    DEFAULT_VELA_MICRO_STEP_SETTINGS.spreadPips,
+    0,
+    10
+  );
   const slPips = Math.max(6, Math.round(cleanSlBase * ratio));
   const tpPips = Math.max(6, Math.round(cleanTpBase * ratio));
+  const spreadPips = Number(Math.max(0, cleanSpreadBase * ratio).toFixed(1));
   return {
     slPips,
     tpPips,
+    spreadPips,
     pipUnit: profile.pipUnit,
     ratioLabel: `1:${(tpPips / slPips).toFixed(2).replace(/\.00$/, '')}`,
   };
@@ -492,6 +518,12 @@ export function normalizeVelaMicroStepSettings(
     engineProfile,
     slPips: clampInt(src.slPips, DEFAULT_VELA_MICRO_STEP_SETTINGS.slPips, 20, 50),
     tpPips: clampInt(src.tpPips, DEFAULT_VELA_MICRO_STEP_SETTINGS.tpPips, 20, 50),
+    spreadPips: clampFloatHalf(
+      src.spreadPips,
+      DEFAULT_VELA_MICRO_STEP_SETTINGS.spreadPips,
+      0,
+      10
+    ),
     entryMode,
     chopFilterEnabled,
     macroTrendFilter,
@@ -734,6 +766,7 @@ export function microStepSettingsToVelaInputs(
     engineProfile: settings.engineProfile,
     slPips: settings.slPips,
     tpPips: settings.tpPips,
+    spreadPips: settings.spreadPips,
     entryMode: settings.entryMode,
     chopFilterEnabled: settings.chopFilterEnabled,
     macroTrendFilter: settings.macroTrendFilter,
@@ -849,18 +882,29 @@ function getUtcDayKey(timeMs: number): number {
 
 /**
  * Evaluates closed-bar signal forward onto bars[createdBarIndex + 1 .. bars.length - 1].
- * Strictly causal & conservative: SL checks always precede TP on the same bar.
+ * Strictly causal & forward-test realistic:
+ * - Bid/Ask spread is modeled on fills & exits (BUY enters Ask, exits Bid; SELL enters Bid, exits Ask).
+ * - MARKET orders fill at next bar OPEN (+spread for BUY) with SL/TP re-anchored to real fill price.
+ * - LIMIT orders require spread-adjusted touch (BUY: low+spread <= entry; SELL: high >= entry) and
+ *   NEVER award same-bar TP or BE arming on the fill bar (eliminates OHLC intra-bar ordering illusion).
+ * - Conservative SL-first evaluation on every bar.
  */
 export function evaluateMicroStepLifecycle(
   cand: RawMicroStepCandidate,
   bars: readonly OHLCV[],
   autoBreakevenAt65Pct: boolean,
   isDismissed: boolean,
-  pipValuePerStdLotUsd: number
+  pipValuePerStdLotUsd: number,
+  spreadPx: number = 0,
+  ticker: string = 'XAUUSD'
 ): VelaMicroStepSignal {
-  const risk = Math.max(1e-6, Math.abs(cand.entry - cand.stopLoss));
-  const reward = Math.max(1e-6, Math.abs(cand.activeTarget - cand.entry));
-  const rr = Number((reward / risk).toFixed(2));
+  let actualEntry = cand.entry;
+  let actualStopLoss = cand.stopLoss;
+  let actualTarget = cand.activeTarget;
+  const slDist = Math.max(1e-6, Math.abs(cand.entry - cand.stopLoss));
+  const tpDist = Math.max(1e-6, Math.abs(cand.activeTarget - cand.entry));
+  const rr = Number((tpDist / slDist).toFixed(2));
+  const cleanSpread = Math.max(0, Number.isFinite(spreadPx) ? spreadPx : 0);
 
   let status: VelaSignalLifecycleStatus = 'PENDING';
   let filledBarIndex: number | null = null;
@@ -873,7 +917,7 @@ export function evaluateMicroStepLifecycle(
   let breakevenArmed = false;
 
   const isBuy = cand.direction === 'BUY';
-  const beTrigger = isBuy ? cand.entry + reward * 0.65 : cand.entry - reward * 0.65;
+  let beTrigger = isBuy ? actualEntry + tpDist * 0.65 : actualEntry - tpDist * 0.65;
   const startScan = cand.createdBarIndex + 1;
   const maxPendingEnd = cand.createdBarIndex + LIMIT_EXPIRY_BARS;
 
@@ -887,9 +931,11 @@ export function evaluateMicroStepLifecycle(
           closedTimeMs = bar.time;
           break;
         }
-        const touchedEntry = isBuy ? bar.low <= cand.entry : bar.high >= cand.entry;
+        // Bid chart OHLC: BUY LIMIT fills when Ask (low + spread) <= entry; SELL LIMIT fills when Bid high >= entry
+        const touchedEntry = isBuy ? bar.low + cleanSpread <= actualEntry : bar.high >= actualEntry;
         const ranAwayBeforeFill =
-          !touchedEntry && (isBuy ? bar.high >= cand.activeTarget : bar.low <= cand.activeTarget);
+          !touchedEntry &&
+          (isBuy ? bar.high >= actualTarget : bar.low + cleanSpread <= actualTarget);
         if (ranAwayBeforeFill) {
           status = 'EXPIRED';
           closedBarIndex = j;
@@ -905,57 +951,77 @@ export function evaluateMicroStepLifecycle(
           }
           continue;
         }
+      } else {
+        // MARKET fills at next bar OPEN (with Bid/Ask spread: BUY at Ask open+spread, SELL at Bid open)
+        const rawFill = isBuy ? bar.open + cleanSpread : bar.open;
+        actualEntry = roundToTicker(ticker, rawFill);
+        actualStopLoss = roundToTicker(ticker, isBuy ? actualEntry - slDist : actualEntry + slDist);
+        actualTarget = roundToTicker(ticker, isBuy ? actualEntry + tpDist : actualEntry - tpDist);
+        beTrigger = isBuy ? actualEntry + tpDist * 0.65 : actualEntry - tpDist * 0.65;
       }
 
       filledBarIndex = j;
       filledTimeMs = bar.time;
       status = 'RUNNING';
-      filledReachPrice = cand.entry;
+      filledReachPrice = actualEntry;
 
-      const hitSlFill = isBuy ? bar.low <= cand.stopLoss : bar.high >= cand.stopLoss;
-      const hitTpFill = isBuy ? bar.high >= cand.activeTarget : bar.low <= cand.activeTarget;
-
+      // Conservative SL check on fill bar (BUY exits Bid, SELL exits Ask)
+      const hitSlFill = isBuy
+        ? bar.low <= actualStopLoss
+        : bar.high + cleanSpread >= actualStopLoss;
       if (hitSlFill) {
         status = 'LOSS';
         closedBarIndex = j;
         closedTimeMs = bar.time;
-        filledReachPrice = cand.stopLoss;
+        filledReachPrice = actualStopLoss;
         rMultiple = -1.0;
         pips = -cand.slPips;
         break;
       }
-      if (hitTpFill) {
-        status = 'WIN';
-        closedBarIndex = j;
-        closedTimeMs = bar.time;
-        filledReachPrice = cand.activeTarget;
-        rMultiple = rr;
-        pips = cand.tpPips;
-        break;
-      }
-      if (autoBreakevenAt65Pct) {
-        if (isBuy ? bar.high >= beTrigger : bar.low <= beTrigger) {
-          breakevenArmed = true;
+
+      // Only MARKET orders know they filled right at bar open; LIMIT defers TP/BE checks to next bar
+      // to avoid OHLC intra-bar ordering illusion (TP before pullback fill).
+      if (cand.entryOrderKind === 'MARKET') {
+        const hitTpFill = isBuy
+          ? bar.high >= actualTarget
+          : bar.low + cleanSpread <= actualTarget;
+        if (hitTpFill) {
+          status = 'WIN';
+          closedBarIndex = j;
+          closedTimeMs = bar.time;
+          filledReachPrice = actualTarget;
+          rMultiple = rr;
+          pips = cand.tpPips;
+          break;
+        }
+        if (autoBreakevenAt65Pct) {
+          if (isBuy ? bar.high >= beTrigger : bar.low + cleanSpread <= beTrigger) {
+            breakevenArmed = true;
+          }
         }
       }
       continue;
     }
 
-    const effectiveStop = breakevenArmed ? cand.entry : cand.stopLoss;
-    const hitStop = isBuy ? bar.low <= effectiveStop : bar.high >= effectiveStop;
-    const hitTp = isBuy ? bar.high >= cand.activeTarget : bar.low <= cand.activeTarget;
+    const effectiveStop = breakevenArmed ? actualEntry : actualStopLoss;
+    const hitStop = isBuy
+      ? bar.low <= effectiveStop
+      : bar.high + cleanSpread >= effectiveStop;
+    const hitTp = isBuy
+      ? bar.high >= actualTarget
+      : bar.low + cleanSpread <= actualTarget;
 
     if (hitStop) {
       if (breakevenArmed) {
         status = 'BREAKEVEN';
         rMultiple = 0;
         pips = 0;
-        filledReachPrice = cand.entry;
+        filledReachPrice = actualEntry;
       } else {
         status = 'LOSS';
         rMultiple = -1.0;
         pips = -cand.slPips;
-        filledReachPrice = cand.stopLoss;
+        filledReachPrice = actualStopLoss;
       }
       closedBarIndex = j;
       closedTimeMs = bar.time;
@@ -966,7 +1032,7 @@ export function evaluateMicroStepLifecycle(
       status = 'WIN';
       closedBarIndex = j;
       closedTimeMs = bar.time;
-      filledReachPrice = cand.activeTarget;
+      filledReachPrice = actualTarget;
       rMultiple = rr;
       pips = cand.tpPips;
       break;
@@ -976,12 +1042,15 @@ export function evaluateMicroStepLifecycle(
       if (filledReachPrice === null || bar.high > filledReachPrice) {
         filledReachPrice = bar.high;
       }
-    } else if (filledReachPrice === null || bar.low < filledReachPrice) {
-      filledReachPrice = bar.low;
+    } else {
+      const askLow = bar.low + cleanSpread;
+      if (filledReachPrice === null || askLow < filledReachPrice) {
+        filledReachPrice = askLow;
+      }
     }
 
     if (autoBreakevenAt65Pct && !breakevenArmed) {
-      if (isBuy ? bar.high >= beTrigger : bar.low <= beTrigger) {
+      if (isBuy ? bar.high >= beTrigger : bar.low + cleanSpread <= beTrigger) {
         breakevenArmed = true;
       }
     }
@@ -1003,9 +1072,9 @@ export function evaluateMicroStepLifecycle(
     filledTimeMs,
     closedBarIndex,
     closedTimeMs,
-    entry: cand.entry,
-    stopLoss: cand.stopLoss,
-    activeTarget: cand.activeTarget,
+    entry: actualEntry,
+    stopLoss: actualStopLoss,
+    activeTarget: actualTarget,
     targetLabel: `${cand.tpPips}p`,
     rr,
     slPips: cand.slPips,
@@ -1036,7 +1105,8 @@ function emptyEvaluation(
     cleanTicker,
     lastPrice ?? undefined,
     settings.slPips,
-    settings.tpPips
+    settings.tpPips,
+    settings.spreadPips
   );
   const empty = buildStatsByType([]);
   return {
@@ -1050,6 +1120,7 @@ function emptyEvaluation(
       pipValuePerStdLotUsd: pairDollar.pipValuePerStdLotUsd,
       effectiveSlPips: resolvedPips.slPips,
       effectiveTpPips: resolvedPips.tpPips,
+      effectiveSpreadPips: resolvedPips.spreadPips,
       isReplay,
       replayAnchorTimeMs,
       replayWrMode: settings.replayWrMode,
@@ -1151,11 +1222,13 @@ export function evaluateVelaMicroStepWalkForward(params: {
     cleanTicker,
     refPrice,
     settings.slPips,
-    settings.tpPips
+    settings.tpPips,
+    settings.spreadPips
   );
   const pipUnit = pipSpec.pipUnit;
   const slDist = pipSpec.slPips * pipUnit;
   const tpDist = pipSpec.tpPips * pipUnit;
+  const spreadPx = pipSpec.spreadPips * pipUnit;
 
   // Check incremental Replay cache parity (never reuse when viewport shifts or settings change)
   const prevCache = params.cache ?? null;
@@ -1173,6 +1246,7 @@ export function evaluateVelaMicroStepWalkForward(params: {
       prevCache.engineProfile === settings.engineProfile &&
       prevCache.slPips === settings.slPips &&
       prevCache.tpPips === settings.tpPips &&
+      prevCache.spreadPips === settings.spreadPips &&
       prevCache.entryMode === settings.entryMode &&
       prevCache.chopFilterEnabled === settings.chopFilterEnabled &&
       prevCache.macroTrendFilter === settings.macroTrendFilter &&
@@ -1305,11 +1379,13 @@ export function evaluateVelaMicroStepWalkForward(params: {
         winBars,
         settings.autoBreakevenAt65Pct,
         dismissedIds.has(cand.id),
-        pipValuePerStdLotUsd
+        pipValuePerStdLotUsd,
+        spreadPx,
+        cleanTicker
       );
       acceptedSignals.push(reEval);
       if (reEval.closedBarIndex !== null) {
-        recordClosedOutcome(reEval, reEval.closedBarIndex - startIdx, cand.entry);
+        recordClosedOutcome(reEval, reEval.closedBarIndex - startIdx, reEval.entry);
       } else {
         activeTradeEndIdx = n;
       }
@@ -1576,12 +1652,14 @@ export function evaluateVelaMicroStepWalkForward(params: {
               bars,
               settings.autoBreakevenAt65Pct,
               dismissedIds.has(sigId),
-              pipValuePerStdLotUsd
+              pipValuePerStdLotUsd,
+              spreadPx,
+              cleanTicker
             );
             acceptedSignals.push(evaluated);
 
             if (evaluated.closedBarIndex !== null) {
-              recordClosedOutcome(evaluated, evaluated.closedBarIndex - startIdx, cand.entry);
+              recordClosedOutcome(evaluated, evaluated.closedBarIndex - startIdx, evaluated.entry);
             } else {
               activeTradeEndIdx = n;
             }
@@ -1681,6 +1759,7 @@ export function evaluateVelaMicroStepWalkForward(params: {
       engineProfile: settings.engineProfile,
       slPips: settings.slPips,
       tpPips: settings.tpPips,
+      spreadPips: settings.spreadPips,
       entryMode: settings.entryMode,
       chopFilterEnabled: settings.chopFilterEnabled,
       macroTrendFilter: settings.macroTrendFilter,
@@ -1719,6 +1798,7 @@ export function evaluateVelaMicroStepWalkForward(params: {
       pipValuePerStdLotUsd,
       effectiveSlPips: pipSpec.slPips,
       effectiveTpPips: pipSpec.tpPips,
+      effectiveSpreadPips: pipSpec.spreadPips,
       isReplay,
       replayAnchorTimeMs,
       replayWrMode: settings.replayWrMode,
@@ -1856,9 +1936,13 @@ export function buildVelaMicroStepPrimitives(
     const isClosed = sig.status === 'WIN' || sig.status === 'LOSS' || sig.status === 'BREAKEVEN';
     const isFilled = sig.status === 'RUNNING' || isClosed;
 
-    const baseLeft = Math.max(0, sig.createdBarIndex);
+    // Anchor box honestly at actual fill bar (or next bar while PENDING) — never backwards onto the signal candle
+    const baseLeft =
+      isFilled && sig.filledBarIndex !== null
+        ? Math.max(0, sig.filledBarIndex)
+        : Math.min(lastBarIdx, Math.max(0, sig.createdBarIndex + 1));
     const baseRight = isClosed
-      ? Math.max(sig.closedBarIndex ?? baseLeft + 4, baseLeft + 3)
+      ? Math.max(sig.closedBarIndex ?? baseLeft + 2, baseLeft + 2)
       : lastBarIdx + 10;
 
     const tpTop = Math.max(sig.entry, sig.activeTarget);
@@ -2056,6 +2140,7 @@ const MICRO_STEP_INPUT_SCHEMA: InputSchema[] = [
   { key: 'engineProfile', title: 'Engine Profile', type: 'string', defval: DEFAULT_VELA_MICRO_STEP_SETTINGS.engineProfile },
   { key: 'slPips', title: 'SL Pips', type: 'int', defval: DEFAULT_VELA_MICRO_STEP_SETTINGS.slPips, min: 20, max: 50, step: 5 },
   { key: 'tpPips', title: 'TP Pips', type: 'int', defval: DEFAULT_VELA_MICRO_STEP_SETTINGS.tpPips, min: 20, max: 50, step: 5 },
+  { key: 'spreadPips', title: 'Spread Sim (Pips)', type: 'float', defval: DEFAULT_VELA_MICRO_STEP_SETTINGS.spreadPips, min: 0, max: 10, step: 0.5 },
   { key: 'entryMode', title: 'Entry Mode', type: 'string', defval: DEFAULT_VELA_MICRO_STEP_SETTINGS.entryMode },
   { key: 'chopFilterEnabled', title: 'Chop Guard Filter', type: 'bool', defval: DEFAULT_VELA_MICRO_STEP_SETTINGS.chopFilterEnabled },
   { key: 'macroTrendFilter', title: 'EMA50 Macro Trend Filter', type: 'bool', defval: DEFAULT_VELA_MICRO_STEP_SETTINGS.macroTrendFilter },
@@ -2228,6 +2313,7 @@ class TradeVaultMicroStepNativeIndicator implements NativeIndicator {
       prev.engineProfile !== next.engineProfile ||
       prev.slPips !== next.slPips ||
       prev.tpPips !== next.tpPips ||
+      prev.spreadPips !== next.spreadPips ||
       prev.entryMode !== next.entryMode ||
       prev.chopFilterEnabled !== next.chopFilterEnabled ||
       prev.macroTrendFilter !== next.macroTrendFilter ||
