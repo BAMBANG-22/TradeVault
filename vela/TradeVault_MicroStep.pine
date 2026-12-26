@@ -47,7 +47,7 @@ v1_lotSize     = input.float(0.10, "V1 Lot Size (std lots)", minval=0.01, maxval
 v1_tpColor     = input.color(color.rgb(245, 158, 11), "V1 TP Color (#F59E0B)", group=grpV1)
 
 grpSim = "Evaluation & Capital Simulation"
-i_evalWindow   = input.int(5000, "Max Eval Bars (0 = All, App = 5000)", minval=0, maxval=25000, step=500, group=grpSim)
+i_evalWindow   = input.int(50000, "Max Eval Bars (0 = All Loaded Bars)", minval=0, maxval=100000, step=1000, group=grpSim)
 i_initCapital  = input.float(1000.0, "Initial Capital ($)", minval=10.0, step=100.0, group=grpSim)
 i_pipUnit      = input.float(0.0, "Pip Size Override (0 = Auto)", minval=0.0, step=0.0001, group=grpSim)
 i_pipValStdLot = input.float(0.0, "$ / Pip per 1.0 Lot (0 = Auto)", minval=0.0, step=0.5, group=grpSim)
