@@ -102,6 +102,16 @@ input bool                InpSnrShowBounce         = true;          // Aktifkan 
 input bool                InpSnrShowFlip           = true;          // Aktifkan Setup FLIP (RBS/SBR)
 input bool                InpSnrShowSfp            = true;          // Aktifkan Setup SFP (Liquidity Sweep)
 
+//--- Input Group 3B: BE Plus, Spread-Aware TP & Profit Lock
+input group "=== 3B. BE PLUS, SPREAD TP & PROFIT LOCK ==="
+input double              InpBeOffsetPips          = 4.0;           // BE Plus Offset (pips, 0 = tepat Entry)
+input bool                InpBeAutoSpreadBuffer    = true;          // Auto Buffer BE >= Spread Live + 1.5p
+input bool                InpSellTpSpreadBuffer    = true;          // Geser TP SELL Lebih Dekat (Cover Spread Ask)
+input double              InpSellTpBufferPips      = 0.0;           // Buffer TP SELL (pips, 0 = Auto Spread Live)
+input bool                InpEnableProfitLock2     = true;          // Profit Lock Tahap 2 (Kunci Profit Saat Jauh)
+input double              InpLock2TriggerR         = 2.2;           // Trigger Profit Lock 2 (R)
+input double              InpLock2SlR              = 1.5;           // Posisi SL Profit Lock 2 (+R)
+
 //--- Input Group 4: Proteksi Opsional (Default 0 / Off = Murni App)
 input group "=== 4. PROTEKSI OPSIONAL (0 = OFF) ==="
 input int                 InpMaxSpreadPoints       = 0;             // Max Spread Points (0 = Off)
@@ -1766,7 +1776,45 @@ void SyncCooldownsFromClosedDeals(const datetime closedBarTime)
   }
 
 //+------------------------------------------------------------------+
-//| Tick-Level Management: Auto-BE, Partial Close, Pending Guard     |
+//| Helper: BE Plus & Spread-Aware SELL TP                           |
+//+------------------------------------------------------------------+
+double ComputeBePlusSl(const bool isBuy, const double openPrice)
+  {
+   TVPairProfile prof = BuildPairProfile(openPrice);
+   double pipUnit = (prof.pipUnit > 0.0) ? prof.pipUnit : (_Point * 10.0);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double liveSpreadPips = (ask > bid) ? ((ask - bid) / pipUnit) : 0.0;
+
+   double offsetPips = MathMax(0.0, InpBeOffsetPips);
+   if(InpBeAutoSpreadBuffer)
+      offsetPips = MathMax(offsetPips, liveSpreadPips + 1.5);
+
+   double offsetPx = offsetPips * pipUnit;
+   return NormPrice(isBuy ? (openPrice + offsetPx) : (openPrice - offsetPx));
+  }
+
+double ApplySellTpSpreadBuffer(const bool isBuy, const double rawTp, const double entryPx)
+  {
+   double cleanTp = NormPrice(rawTp);
+   if(isBuy || !InpSellTpSpreadBuffer) return cleanTp;
+
+   TVPairProfile prof = BuildPairProfile(entryPx);
+   double pipUnit = (prof.pipUnit > 0.0) ? prof.pipUnit : (_Point * 10.0);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bufPx = (InpSellTpBufferPips > 0.0)
+                  ? (InpSellTpBufferPips * pipUnit)
+                  : MathMax(0.0, ask - bid);
+
+   double adjTp = cleanTp + bufPx;
+   double maxTp = entryPx - pipUnit;
+   if(adjTp > maxTp) adjTp = MathMax(cleanTp, maxTp);
+   return NormPrice(adjTp);
+  }
+
+//+------------------------------------------------------------------+
+//| Tick-Level Management: Auto-BE+, Profit Lock 2, Partial, Pending |
 //+------------------------------------------------------------------+
 void ManageOpenPositionsAndPending(const datetime currentM5Time)
   {
@@ -1796,14 +1844,23 @@ void ManageOpenPositionsAndPending(const datetime currentM5Time)
       if(sl <= 0.0 || tp <= 0.0) continue;
 
       bool isBuy = (posType == POSITION_TYPE_BUY);
-      double risk = isBuy ? (openPrice - sl) : (sl - openPrice);
-      if(risk <= _Point) continue;
+      ENUM_TV_TARGET_MODE tgtMode = isSmc ? InpSmcTargetMode : InpSnrTargetMode;
+      bool slPreBe = isBuy ? (sl < openPrice - _Point) : (sl > openPrice + _Point);
 
-      // Optional partial close at +InpPartialCloseAtR
-      if(InpEnablePartialClose && !IsPartialDone(posId))
+      // Recover original 1R risk even after SL has moved to BE or BE Plus
+      double origRisk = isBuy ? (openPrice - sl) : (sl - openPrice);
+      if(origRisk <= _Point)
         {
-         double partTrigger = isBuy ? (openPrice + risk * InpPartialCloseAtR)
-                                    : (openPrice - risk * InpPartialCloseAtR);
+         double targetR = (tgtMode == TV_TP1) ? 1.0 : (tgtMode == TV_TP2 ? 2.0 : 3.0);
+         origRisk = MathAbs(tp - openPrice) / targetR;
+        }
+      if(origRisk <= _Point) continue;
+
+      // Optional partial close at +InpPartialCloseAtR (only before SL is moved to BE)
+      if(InpEnablePartialClose && slPreBe && !IsPartialDone(posId))
+        {
+         double partTrigger = isBuy ? (openPrice + origRisk * InpPartialCloseAtR)
+                                    : (openPrice - origRisk * InpPartialCloseAtR);
          bool hitPart = isBuy ? (bid >= partTrigger) : (ask <= partTrigger);
          if(hitPart)
            {
@@ -1815,8 +1872,11 @@ void ManageOpenPositionsAndPending(const datetime currentM5Time)
                if(g_trade.PositionClosePartial(ticket, closeVol))
                  {
                   MarkPartialDone(posId);
-                  double newSl = NormPrice(openPrice);
-                  if(isBuy ? (bid - newSl >= minStopDist) : (newSl - ask >= minStopDist))
+                  double newSl = ComputeBePlusSl(isBuy, openPrice);
+                  bool improves = isBuy ? (newSl > sl + _Point * 0.5) : (newSl < sl - _Point * 0.5);
+                  bool safeDist = isBuy ? (bid - newSl >= minStopDist) : (newSl - ask >= minStopDist);
+                  bool validVsTp = isBuy ? (newSl < tp - _Point) : (newSl > tp + _Point);
+                  if(improves && safeDist && validVsTp)
                      g_trade.PositionModify(ticket, newSl, tp);
                   continue;
                  }
@@ -1828,24 +1888,50 @@ void ManageOpenPositionsAndPending(const datetime currentM5Time)
            }
         }
 
-      // Auto Breakeven
+      if(tgtMode == TV_TP1) continue;
+
+      // Auto Breakeven Plus (covers spread/slippage and upgrades existing flat BE)
       bool useAutoBe = isSmc ? InpSmcAutoBE : InpSnrAutoBE;
-      double beMult  = isSmc ? MathMax(0.5, InpSmcBeTriggerR) : MathMax(0.5, InpSnrBeTriggerR);
-      ENUM_TV_TARGET_MODE tgtMode = isSmc ? InpSmcTargetMode : InpSnrTargetMode;
-      if(!useAutoBe || tgtMode == TV_TP1) continue;
-
-      if(isBuy && sl >= openPrice - _Point) continue;
-      if(!isBuy && sl <= openPrice + _Point) continue;
-
-      double beTrigger = isBuy ? (openPrice + risk * beMult) : (openPrice - risk * beMult);
-      bool hitTrigger = isBuy ? (bid >= beTrigger) : (ask <= beTrigger);
-
-      if(hitTrigger)
+      if(useAutoBe)
         {
-         double newSl = NormPrice(openPrice);
-         bool safeDist = isBuy ? (bid - newSl >= minStopDist) : (newSl - ask >= minStopDist);
-         if(safeDist)
-            g_trade.PositionModify(ticket, newSl, tp);
+         double beMult = isSmc ? MathMax(0.5, InpSmcBeTriggerR) : MathMax(0.5, InpSnrBeTriggerR);
+         double beSl   = ComputeBePlusSl(isBuy, openPrice);
+         bool needsBe  = isBuy ? (sl < beSl - _Point * 0.5) : (sl > beSl + _Point * 0.5);
+         bool alreadyAtOrPastEntry = !slPreBe;
+         double beTrigger = isBuy ? (openPrice + origRisk * beMult) : (openPrice - origRisk * beMult);
+         bool hitTrigger = isBuy ? (bid >= beTrigger) : (ask <= beTrigger);
+
+         if(needsBe && (hitTrigger || alreadyAtOrPastEntry))
+           {
+            bool safeDist  = isBuy ? (bid - beSl >= minStopDist) : (beSl - ask >= minStopDist);
+            bool validVsTp = isBuy ? (beSl < tp - _Point) : (beSl > tp + _Point);
+            if(safeDist && validVsTp)
+              {
+               g_trade.SetExpertMagicNumber(magic);
+               if(g_trade.PositionModify(ticket, beSl, tp))
+                  sl = beSl;
+              }
+           }
+        }
+
+      // Stage-2 Profit Lock (e.g. at +2.2R move SL to +1.5R)
+      if(InpEnableProfitLock2 &&
+         InpLock2TriggerR > 0.0 && InpLock2SlR > 0.0 && InpLock2SlR < InpLock2TriggerR)
+        {
+         double lock2Trig = isBuy ? (openPrice + origRisk * InpLock2TriggerR)
+                                  : (openPrice - origRisk * InpLock2TriggerR);
+         double lock2Sl   = NormPrice(isBuy ? (openPrice + origRisk * InpLock2SlR)
+                                            : (openPrice - origRisk * InpLock2SlR));
+         bool tpAllowsLock = isBuy ? (tp > lock2Sl + _Point) : (tp < lock2Sl - _Point);
+         bool hitLock2     = isBuy ? (bid >= lock2Trig) : (ask <= lock2Trig);
+         bool improvesSl   = isBuy ? (lock2Sl > sl + _Point * 0.5) : (lock2Sl < sl - _Point * 0.5);
+         bool safeDist     = isBuy ? (bid - lock2Sl >= minStopDist) : (lock2Sl - ask >= minStopDist);
+
+         if(tpAllowsLock && hitLock2 && improvesSl && safeDist)
+           {
+            g_trade.SetExpertMagicNumber(magic);
+            g_trade.PositionModify(ticket, lock2Sl, tp);
+           }
         }
      }
 
@@ -2403,7 +2489,7 @@ void RunSmcEngineStep(const MqlRates &m5[], const int m5Count,
    double tp1       = isBuy ? (execEntry + finalRisk * 1.0) : (execEntry - finalRisk * 1.0);
    double tp2       = isBuy ? (execEntry + finalRisk * 2.0) : (execEntry - finalRisk * 2.0);
    double tpMax     = isBuy ? (execEntry + finalRisk * 3.0) : (execEntry - finalRisk * 3.0);
-   double finalTp   = PickTargetPrice(tp1, tp2, tpMax, InpSmcTargetMode);
+   double finalTp   = ApplySellTpSpreadBuffer(isBuy, PickTargetPrice(tp1, tp2, tpMax, InpSmcTargetMode), execEntry);
 
    double lot = CalculateTradeLot(finalRisk, isBuy, execEntry);
    string tierName = (tier == 1) ? "A+" : (tier == 2 ? "B" : "HR");
@@ -2459,7 +2545,7 @@ void RunSmcEngineStep(const MqlRates &m5[], const int m5Count,
       tp1       = isBuy ? (execEntry + finalRisk * 1.0) : (execEntry - finalRisk * 1.0);
       tp2       = isBuy ? (execEntry + finalRisk * 2.0) : (execEntry - finalRisk * 2.0);
       tpMax     = isBuy ? (execEntry + finalRisk * 3.0) : (execEntry - finalRisk * 3.0);
-      finalTp   = PickTargetPrice(tp1, tp2, tpMax, InpSmcTargetMode);
+      finalTp   = ApplySellTpSpreadBuffer(isBuy, PickTargetPrice(tp1, tp2, tpMax, InpSmcTargetMode), execEntry);
      }
 
    if(MathAbs(livePx - finalSl) <= stopDist || MathAbs(finalTp - livePx) <= stopDist)
@@ -2639,7 +2725,7 @@ void RunSnrEngineStep(const MqlRates &m5[], const int m5Count,
 
    double tp2     = isBuy ? (entry + tp2Dist) : (entry - tp2Dist);
    double tpMax   = isBuy ? (entry + clampedRisk * 3.0) : (entry - clampedRisk * 3.0);
-   double finalTp = PickTargetPrice(tp1, tp2, tpMax, InpSnrTargetMode);
+   double finalTp = ApplySellTpSpreadBuffer(isBuy, PickTargetPrice(tp1, tp2, tpMax, InpSnrTargetMode), entry);
 
    double stopDist = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
    if(MathAbs(entry - finalSl) <= stopDist || MathAbs(finalTp - entry) <= stopDist)
