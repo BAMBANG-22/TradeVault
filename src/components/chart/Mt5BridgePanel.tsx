@@ -64,6 +64,9 @@ interface Mt5BridgePanelProps {
   onErrorChange: (msg: string | null) => void;
   isReplayActive: boolean;
   onManualSync: () => void;
+  drawingSyncEnabled: boolean;
+  onDrawingSyncChange: (enabled: boolean) => void;
+  onSyncDrawingsNow: () => void;
   chartWorkerSnapshot: ChartWorkerSettingsSnapshot;
 }
 
@@ -84,6 +87,9 @@ export const Mt5BridgePanel: React.FC<Mt5BridgePanelProps> = ({
   onErrorChange,
   isReplayActive,
   onManualSync,
+  drawingSyncEnabled,
+  onDrawingSyncChange,
+  onSyncDrawingsNow,
   chartWorkerSnapshot,
 }) => {
   const [draftToken, setDraftToken] = useState<string>(bridgeToken);
@@ -541,6 +547,41 @@ export const Mt5BridgePanel: React.FC<Mt5BridgePanelProps> = ({
                   ? tr('Aktif', 'On')
                   : tr('Mati', 'Off')}
             </button>
+          </div>
+
+          {/* Drawing Mirror Sync toggle (Vela -> MT5 Chart Objects) */}
+          <div className="flex items-center justify-between gap-2 text-[10.5px] text-[#526071] dark:text-[#929BA9]">
+            <span className="truncate">
+              {tr('Sinkron Drawing → MT5', 'Sync Drawings → MT5')}
+              {typeof status?.drawingsCount === 'number' && status.drawingsCount > 0 && (
+                <span className="ml-1 font-mono text-[9.5px] text-[#1769E8]">
+                  ({status.drawingsCount})
+                </span>
+              )}
+            </span>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                data-testid="vela-mt5-drawing-sync-push"
+                onClick={onSyncDrawingsNow}
+                title={tr('Kirim drawing chart aktif ke MT5 sekarang', 'Push active chart drawings to MT5 now')}
+                className="h-6 px-2 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#161A22] hover:bg-[#F4F4F5] dark:hover:bg-[#1D222C] text-[10px] font-medium text-[#0F172A] dark:text-[#F2F4F7] cursor-pointer"
+              >
+                {tr('Kirim', 'Push')}
+              </button>
+              <button
+                type="button"
+                data-testid="vela-mt5-drawing-sync-toggle"
+                onClick={() => onDrawingSyncChange(!drawingSyncEnabled)}
+                className={`h-6 px-2.5 rounded-lg border text-[10px] font-medium transition-colors cursor-pointer ${
+                  drawingSyncEnabled
+                    ? 'border-[#059669] bg-[#059669] text-white'
+                    : 'border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
+                }`}
+              >
+                {drawingSyncEnabled ? tr('Aktif', 'On') : tr('Mati', 'Off')}
+              </button>
+            </div>
           </div>
 
           {/* Server 24/7 Autopilot Section */}

@@ -443,7 +443,7 @@ int BarsElapsedSince(datetime pastBarTime)
   }
 
 //+------------------------------------------------------------------+
-//| Helper: Sync Today's UTC Daily Net R from MT5 History            |
+//| Helper: Sync Win Rate, Net Profit & Daily Net R from MT5 History |
 //+------------------------------------------------------------------+
 void SyncTodayDailyNetRFromHistory()
   {
@@ -452,10 +452,18 @@ void SyncTodayDailyNetRFromHistory()
    g_trackedUtcDay   = curDay;
    g_dailyNetR       = 0.0;
    g_dailyCapCounted = false;
+   g_wins            = 0;
+   g_losses          = 0;
+   g_bes             = 0;
+   g_netUsd          = 0.0;
+   g_netR            = 0.0;
 
-   datetime fromTime = TimeCurrent() - 48 * 3600;
-   if(!HistorySelect(fromTime, TimeCurrent() + 60)) return;
+   if(!HistorySelect(0, TimeCurrent() + 60)) return;
    int total = HistoryDealsTotal();
+   double tickVal  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   bool hasLast = false;
+
    for(int i = 0; i < total; i++)
      {
       ulong dticket = HistoryDealGetTicket(i);
@@ -465,21 +473,44 @@ void SyncTodayDailyNetRFromHistory()
       long entry = HistoryDealGetInteger(dticket, DEAL_ENTRY);
       if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_INOUT) continue;
 
-      datetime dealTime = (datetime)HistoryDealGetInteger(dticket, DEAL_TIME);
-      if(GetUtcDayKey(BrokerToUtc(dealTime)) != curDay) continue;
-
       double profit = HistoryDealGetDouble(dticket, DEAL_PROFIT)
                     + HistoryDealGetDouble(dticket, DEAL_SWAP)
                     + HistoryDealGetDouble(dticket, DEAL_COMMISSION);
       double vol = HistoryDealGetDouble(dticket, DEAL_VOLUME);
-      double tickVal  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
-      double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
       double estRiskUsd = (tickSize > 0.0 && tickVal > 0.0 && g_slDist > 0.0 && vol > 0.0)
                           ? (g_slDist / tickSize) * tickVal * vol
                           : 0.0;
-      if(estRiskUsd > 0.0)
-         g_dailyNetR += profit / estRiskUsd;
+      double tradeR = (estRiskUsd > 0.0) ? (profit / estRiskUsd) : 0.0;
+      double beTol  = MathMax(0.5, estRiskUsd * 0.08);
+
+      g_netUsd += profit;
+      g_netR   += tradeR;
+
+      if(profit > beTol)
+        {
+         g_wins++;
+         g_lastAction = "WIN +$" + DoubleToString(profit, 2);
+        }
+      else if(profit < -beTol)
+        {
+         g_losses++;
+         g_lastAction = "SL -$" + DoubleToString(MathAbs(profit), 2);
+        }
+      else
+        {
+         g_bes++;
+         g_lastAction = "BE " + (profit >= 0.0 ? "+$" : "-$") + DoubleToString(MathAbs(profit), 2);
+        }
+      hasLast = true;
+
+      datetime dealTime = (datetime)HistoryDealGetInteger(dticket, DEAL_TIME);
+      if(GetUtcDayKey(BrokerToUtc(dealTime)) == curDay)
+         g_dailyNetR += tradeR;
      }
+
+   if(!hasLast)
+      g_lastAction = "Initialized";
+
    if(g_maxDailyLossR > 0 && g_dailyNetR <= -(double)g_maxDailyLossR)
      {
       g_dailyCapCounted = true;
@@ -617,7 +648,7 @@ void UpdateHud()
       DeleteHud();
       return;
      }
-   int x = 14, y = 26, w = 278, h = 152;
+   int x = 14, y = 26, w = 344, h = 152;
    color bg     = C'12,15,20';
    color hdrBg  = C'22,26,34';
    color brd    = C'38,44,54';

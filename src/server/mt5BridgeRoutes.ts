@@ -57,6 +57,35 @@ interface StoredTokenAuth {
   updatedAtMs: number;
 }
 
+export type Mt5BridgeDrawingType =
+  | 'hline'
+  | 'vline'
+  | 'trendline'
+  | 'ray'
+  | 'extendedline'
+  | 'box'
+  | 'position'
+  | 'fibretracement';
+
+export interface Mt5BridgeDrawing {
+  id: string;
+  symbol: string;
+  type: Mt5BridgeDrawingType;
+  t1: number;
+  p1: number;
+  t2: number;
+  p2: number;
+  t3: number;
+  p3: number;
+  color: string;
+  fillColor: string;
+  lineWidth: number;
+  lineStyle: 'solid' | 'dashed' | 'dotted';
+  direction: '' | 'BUY' | 'SELL';
+  extendRight: boolean;
+  label: string;
+}
+
 interface Mt5BridgePersistedState {
   version: number;
   paused: boolean;
@@ -66,6 +95,8 @@ interface Mt5BridgePersistedState {
   lastMt5Symbol: string | null;
   seenIds: string[];
   signals: Mt5BridgeSignal[];
+  drawings: Mt5BridgeDrawing[];
+  drawingsUpdatedAtMs: number;
   workerConfig: Mt5BridgeWorkerConfig;
 }
 
@@ -83,6 +114,21 @@ const ALLOWED_ENGINES = new Set<string>(['SMC', 'SNR', 'STEP', 'CRYPTO']);
 const ALLOWED_DIRECTIONS = new Set<string>(['BUY', 'SELL']);
 const ALLOWED_ORDER_KINDS = new Set<string>(['MARKET', 'LIMIT']);
 const ALLOWED_ACK_STATUS = new Set<string>(['EXECUTED', 'SKIPPED', 'FAILED']);
+const MAX_DRAWINGS_PER_SYMBOL = 150;
+const MAX_DRAWING_SYMBOLS = 10;
+const DRAWING_ID_REGEX = /^[A-Za-z0-9._:-]{1,96}$/;
+const HEX_COLOR_REGEX = /^#[0-9A-Fa-f]{6}$/;
+const ALLOWED_DRAWING_TYPES = new Set<string>([
+  'hline',
+  'vline',
+  'trendline',
+  'ray',
+  'extendedline',
+  'box',
+  'position',
+  'fibretracement',
+]);
+const ALLOWED_LINE_STYLES = new Set<string>(['solid', 'dashed', 'dotted']);
 
 // Ephemeral fallback signing key in memory when MT5_BRIDGE_SESSION_SECRET env is unset.
 const IN_MEMORY_SESSION_SECRET = crypto.randomBytes(32);
@@ -178,6 +224,76 @@ function isFinitePositive(val: unknown): val is number {
   return typeof val === 'number' && Number.isFinite(val) && val > 0;
 }
 
+function sanitizeHexColor(raw: unknown, fallback: string): string {
+  const s = String(raw ?? '').trim();
+  return HEX_COLOR_REGEX.test(s) ? s.toUpperCase() : fallback;
+}
+
+function sanitizeEpochSec(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  // Convert ms to sec defensively if a caller sends epoch ms
+  const sec = n > 10_000_000_000 ? n / 1000 : n;
+  return Math.max(0, Math.min(4_102_444_800, Math.floor(sec)));
+}
+
+function sanitizeDrawingRecord(raw: unknown, fallbackSymbol: string): Mt5BridgeDrawing | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const id = String(obj.id ?? '').trim();
+  const symbol = sanitizeSymbol(obj.symbol || fallbackSymbol);
+  const type = String(obj.type ?? '').trim().toLowerCase();
+  if (!DRAWING_ID_REGEX.test(id) || !symbol || !ALLOWED_DRAWING_TYPES.has(type)) {
+    return null;
+  }
+
+  const p1 = Number(obj.p1);
+  const p2 = Number(obj.p2 ?? 0);
+  const p3 = Number(obj.p3 ?? 0);
+  if (!Number.isFinite(p1) || p1 <= 0) return null;
+  if (!Number.isFinite(p2) || p2 < 0) return null;
+  if (!Number.isFinite(p3) || p3 < 0) return null;
+
+  const t1 = sanitizeEpochSec(obj.t1);
+  const t2 = sanitizeEpochSec(obj.t2);
+  const t3 = sanitizeEpochSec(obj.t3);
+
+  const rawLineStyle = String(obj.lineStyle ?? 'solid').trim().toLowerCase();
+  const lineStyle: 'solid' | 'dashed' | 'dotted' = ALLOWED_LINE_STYLES.has(rawLineStyle)
+    ? (rawLineStyle as 'solid' | 'dashed' | 'dotted')
+    : 'solid';
+
+  const rawDir = String(obj.direction ?? '').trim().toUpperCase();
+  const direction: '' | 'BUY' | 'SELL' =
+    rawDir === 'BUY' || rawDir === 'SELL' ? rawDir : '';
+
+  const rawWidth = Number(obj.lineWidth);
+  const lineWidth = Number.isFinite(rawWidth) ? Math.max(1, Math.min(5, Math.round(rawWidth))) : 1;
+
+  const color = sanitizeHexColor(obj.color, '#2962FF');
+  const rawFill = String(obj.fillColor ?? '').trim();
+  const fillColor = rawFill ? sanitizeHexColor(rawFill, '') : '';
+
+  return {
+    id,
+    symbol,
+    type: type as Mt5BridgeDrawingType,
+    t1,
+    p1: Number(p1.toFixed(6)),
+    t2,
+    p2: Number(p2.toFixed(6)),
+    t3,
+    p3: Number(p3.toFixed(6)),
+    color,
+    fillColor,
+    lineWidth,
+    lineStyle,
+    direction,
+    extendRight: Boolean(obj.extendRight),
+    label: sanitizeShortText(obj.label ?? '', 48),
+  };
+}
+
 function isOriginAllowedForBridge(req: Request): boolean {
   const origin = req.headers.origin;
   if (!origin || typeof origin !== 'string') {
@@ -222,6 +338,8 @@ export function registerMt5BridgeRoutes(app: Express, baseDir: string): void {
     lastMt5Symbol: null,
     seenIds: [],
     signals: [],
+    drawings: [],
+    drawingsUpdatedAtMs: 0,
     workerConfig: createDefaultWorkerConfig(),
   });
 
@@ -230,6 +348,12 @@ export function registerMt5BridgeRoutes(app: Express, baseDir: string): void {
       if (!fs.existsSync(stateFilePath)) return createEmptyState();
       const raw = fs.readFileSync(stateFilePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<Mt5BridgePersistedState>;
+      const loadedDrawings: Mt5BridgeDrawing[] = Array.isArray(parsed.drawings)
+        ? parsed.drawings
+            .map((d) => sanitizeDrawingRecord(d, ''))
+            .filter((d): d is Mt5BridgeDrawing => d !== null)
+            .slice(-MAX_DRAWINGS_PER_SYMBOL * MAX_DRAWING_SYMBOLS)
+        : [];
       return {
         version: 1,
         paused: Boolean(parsed.paused),
@@ -253,6 +377,12 @@ export function registerMt5BridgeRoutes(app: Express, baseDir: string): void {
         signals: Array.isArray(parsed.signals)
           ? parsed.signals.slice(-MAX_SIGNALS_KEPT)
           : [],
+        drawings: loadedDrawings,
+        drawingsUpdatedAtMs:
+          typeof parsed.drawingsUpdatedAtMs === 'number' &&
+          Number.isFinite(parsed.drawingsUpdatedAtMs)
+            ? parsed.drawingsUpdatedAtMs
+            : 0,
         workerConfig: normalizeWorkerConfig(parsed.workerConfig),
       };
     } catch {
@@ -602,6 +732,8 @@ export function registerMt5BridgeRoutes(app: Express, baseDir: string): void {
         })),
       workerConfig: worker.getConfig(),
       workerStatus: worker.getStatus(),
+      drawingsCount: state.drawings.length,
+      drawingsUpdatedAtMs: state.drawingsUpdatedAtMs,
     };
   };
 
@@ -921,5 +1053,119 @@ export function registerMt5BridgeRoutes(app: Express, baseDir: string): void {
     state.lastMt5PollMs = Date.now();
     saveState();
     res.json({ success: true, id: target.id, status: target.status });
+  });
+
+  // Replace the synced Vela drawings snapshot for a given symbol (mirror only, never places orders)
+  app.post('/api/mt5-bridge/drawings/sync', (req: Request, res: Response) => {
+    if (!verifyBridgeRequest(req)) {
+      res.status(401).json({ success: false, error: 'Token bridge tidak valid.' });
+      return;
+    }
+    const symbol = sanitizeSymbol(req.body?.symbol);
+    if (!symbol) {
+      res.status(400).json({ success: false, error: 'Simbol drawing tidak valid.' });
+      return;
+    }
+    const rawList = Array.isArray(req.body?.drawings) ? req.body.drawings : [];
+    if (rawList.length > MAX_DRAWINGS_PER_SYMBOL) {
+      res.status(400).json({
+        success: false,
+        error: `Maksimal ${MAX_DRAWINGS_PER_SYMBOL} drawing per simbol.`,
+      });
+      return;
+    }
+
+    const sanitizedForSymbol: Mt5BridgeDrawing[] = [];
+    for (const item of rawList) {
+      const rec = sanitizeDrawingRecord(item, symbol);
+      if (rec) sanitizedForSymbol.push(rec);
+    }
+
+    // Keep drawings for other symbols, bounded to MAX_DRAWING_SYMBOLS
+    const others = state.drawings.filter((d) => d.symbol !== symbol);
+    const otherSymbols = Array.from(new Set(others.map((d) => d.symbol)));
+    const keptSymbols = new Set(otherSymbols.slice(-(MAX_DRAWING_SYMBOLS - 1)));
+    const keptOthers = others.filter((d) => keptSymbols.has(d.symbol));
+
+    state.drawings = [...keptOthers, ...sanitizedForSymbol];
+    state.drawingsUpdatedAtMs = Date.now();
+    saveState();
+
+    res.json({
+      success: true,
+      symbol,
+      syncedCount: sanitizedForSymbol.length,
+      ...buildPublicStatus(),
+    });
+  });
+
+  // MT5 Drawing Mirror polls this endpoint to paint Vela drawings directly on the MT5 chart
+  app.get('/api/mt5-bridge/drawings', (req: Request, res: Response) => {
+    if (!verifyBridgeRequest(req)) {
+      const fmt = String(req.query.format || 'json').toLowerCase();
+      if (fmt === 'tsv') {
+        res.status(401).send('ERR|UNAUTHORIZED');
+        return;
+      }
+      res.status(401).json({ success: false, error: 'Token bridge tidak valid.' });
+      return;
+    }
+
+    const now = Date.now();
+    const reqSymbol = sanitizeSymbol(req.query.symbol);
+    const accountTag = sanitizeShortText(req.query.account || '', 64);
+
+    if (accountTag || reqSymbol) {
+      state.lastMt5PollMs = now;
+      if (accountTag) state.lastMt5Account = accountTag;
+      if (reqSymbol) state.lastMt5Symbol = reqSymbol;
+    }
+
+    const matchSymbol = (drawSym: string): boolean => {
+      if (!reqSymbol) return true;
+      return (
+        reqSymbol === drawSym || reqSymbol.startsWith(drawSym) || drawSym.startsWith(reqSymbol)
+      );
+    };
+
+    const matched = state.drawings.filter((d) => matchSymbol(d.symbol));
+    const fmt = String(req.query.format || 'json').toLowerCase();
+
+    if (fmt === 'tsv') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      const lines = [`REV|${state.drawingsUpdatedAtMs}`];
+      for (const d of matched) {
+        lines.push(
+          [
+            'DRW',
+            d.id,
+            d.symbol,
+            d.type,
+            String(d.t1),
+            d.p1.toFixed(5),
+            String(d.t2),
+            d.p2.toFixed(5),
+            String(d.t3),
+            d.p3.toFixed(5),
+            d.color,
+            d.fillColor,
+            String(d.lineWidth),
+            d.lineStyle,
+            d.direction,
+            d.extendRight ? '1' : '0',
+            d.label,
+          ].join('|')
+        );
+      }
+      res.send(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    res.json({
+      success: true,
+      symbol: reqSymbol || null,
+      drawingsUpdatedAtMs: state.drawingsUpdatedAtMs,
+      drawings: matched,
+    });
   });
 }

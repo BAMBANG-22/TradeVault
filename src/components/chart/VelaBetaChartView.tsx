@@ -46,12 +46,16 @@ import {
 } from '../../utils/apiConfig';
 import {
   collectFreshBridgeSignals,
+  extractSyncableVelaDrawings,
   fetchMt5BridgeConfig,
   fetchMt5BridgeStatus,
   loadMt5BridgeAutoSend,
+  loadMt5BridgeDrawingSync,
   Mt5BridgeHttpError,
   publishMt5BridgeSignals,
   saveMt5BridgeAutoSend,
+  saveMt5BridgeDrawingSync,
+  syncMt5BridgeDrawings,
   type Mt5BridgeConfigInfo,
   type Mt5BridgeStatusPayload,
 } from '../../utils/mt5BridgeClient';
@@ -774,14 +778,90 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
   const [mt5BridgeAutoSend, setMt5BridgeAutoSend] = useState<boolean>(() =>
     loadMt5BridgeAutoSend()
   );
+  const [mt5BridgeDrawingSync, setMt5BridgeDrawingSync] = useState<boolean>(() =>
+    loadMt5BridgeDrawingSync()
+  );
   const [mt5BridgeStatus, setMt5BridgeStatus] = useState<Mt5BridgeStatusPayload | null>(null);
   const [mt5BridgeError, setMt5BridgeError] = useState<string | null>(null);
   const mt5BridgeSentIdsRef = useRef<Set<string>>(new Set());
+  const mt5DrawingSyncEnabledRef = useRef<boolean>(mt5BridgeDrawingSync);
+  mt5DrawingSyncEnabledRef.current = mt5BridgeDrawingSync;
+  const mt5BridgeConnectedRef = useRef<boolean>(mt5BridgeConnected);
+  mt5BridgeConnectedRef.current = mt5BridgeConnected;
+  const mt5BridgeTokenRef = useRef<string>(mt5BridgeToken);
+  mt5BridgeTokenRef.current = mt5BridgeToken;
+  const mt5DrawingSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const pushActiveVelaDrawingsToMt5 = useCallback(
+    async (explicitSymbol?: string) => {
+      const token = mt5BridgeTokenRef.current.trim();
+      if (!mt5BridgeConnectedRef.current && !token) return;
+      const activeChart = workspaceRef.current?.active?.chart;
+      if (!activeChart?.drawings) return;
+      const rawSymbol =
+        explicitSymbol || activeChart.market?.symbol || chartTicker || 'XAUUSD';
+      const symbol = normalizeVelaTickerKey(rawSymbol);
+      if (!symbol) return;
+
+      try {
+        const doc = activeChart.drawings.toJSON();
+        const items = extractSyncableVelaDrawings(doc, symbol);
+        const res = await syncMt5BridgeDrawings(symbol, items, token || undefined);
+        if (!res.success) {
+          setMt5BridgeError(res.error || 'Gagal menyinkronkan drawing ke MT5.');
+          return;
+        }
+        if (res.status) {
+          setMt5BridgeStatus(res.status);
+        }
+        setMt5BridgeError(null);
+      } catch (err) {
+        setMt5BridgeError(
+          err instanceof Error ? err.message : 'Gagal menyinkronkan drawing ke MT5.'
+        );
+      }
+    },
+    [chartTicker]
+  );
+
+  const scheduleVelaDrawingSyncRef = useRef<(sym?: string) => void>(() => {});
+  scheduleVelaDrawingSyncRef.current = (sym?: string) => {
+    if (!mt5DrawingSyncEnabledRef.current) return;
+    if (!mt5BridgeConnectedRef.current && !mt5BridgeTokenRef.current.trim()) return;
+    if (mt5DrawingSyncTimerRef.current) {
+      clearTimeout(mt5DrawingSyncTimerRef.current);
+    }
+    mt5DrawingSyncTimerRef.current = setTimeout(() => {
+      mt5DrawingSyncTimerRef.current = null;
+      void pushActiveVelaDrawingsToMt5(sym);
+    }, 400);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (mt5DrawingSyncTimerRef.current) {
+        clearTimeout(mt5DrawingSyncTimerRef.current);
+        mt5DrawingSyncTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleMt5AutoSendChange = useCallback((enabled: boolean) => {
     const saved = saveMt5BridgeAutoSend(enabled);
     setMt5BridgeAutoSend(saved);
   }, []);
+
+  const handleMt5DrawingSyncChange = useCallback(
+    (enabled: boolean) => {
+      const saved = saveMt5BridgeDrawingSync(enabled);
+      setMt5BridgeDrawingSync(saved);
+      mt5DrawingSyncEnabledRef.current = saved;
+      if (saved) {
+        void pushActiveVelaDrawingsToMt5();
+      }
+    },
+    [pushActiveVelaDrawingsToMt5]
+  );
 
   const refreshMt5BridgeConfig = useCallback(async () => {
     setMt5BridgeConfigLoading(true);
@@ -2544,6 +2624,22 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
           cellChart.on('indicator:removed', syncToolbarStatesFromChart)
         );
 
+        const onDrawingChanged = () => {
+          if (disposed) return;
+          const activeCellChart = workspaceRef.current?.active?.chart;
+          if (!activeCellChart || activeCellChart === cellChart || workspace.cells().length === 1) {
+            scheduleVelaDrawingSyncRef.current(cellChart.market?.symbol);
+          }
+        };
+
+        unsubs.push(
+          cellChart.on('drawing:created', onDrawingChanged),
+          cellChart.on('drawing:edited', onDrawingChanged),
+          cellChart.on('drawing:removed', onDrawingChanged),
+          cellChart.on('drawing:replaced', onDrawingChanged),
+          cellChart.on('drawing:history', onDrawingChanged)
+        );
+
         unsubs.push(
           cellChart.on('market:changed', () => {
             if (disposed) return;
@@ -2551,6 +2647,7 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
             const activeCellChart = workspaceRef.current?.active?.chart;
             if (!activeCellChart || activeCellChart === cellChart || workspace.cells().length === 1) {
               syncActiveTickerFromChart(cellChart.market?.symbol);
+              scheduleVelaDrawingSyncRef.current(cellChart.market?.symbol);
             }
             const tf = cellChart.market?.timeframe ?? '5';
             if (tf !== '5') {
@@ -4035,6 +4132,9 @@ const VelaBetaChartView: React.FC<VelaBetaChartViewProps> = ({
                     microStepSnapshot?.isReplay
                 )}
                 onManualSync={() => void runMt5BridgeSync()}
+                drawingSyncEnabled={mt5BridgeDrawingSync}
+                onDrawingSyncChange={handleMt5DrawingSyncChange}
+                onSyncDrawingsNow={() => void pushActiveVelaDrawingsToMt5()}
                 chartWorkerSnapshot={{
                   ticker: chartTicker || 'XAUUSD',
                   feedPreference,

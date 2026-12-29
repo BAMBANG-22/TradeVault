@@ -113,7 +113,38 @@ export interface Mt5BridgeStatusPayload {
   recentSignals: Mt5BridgeSignalSummary[];
   workerConfig?: Mt5BridgeWorkerConfigInfo;
   workerStatus?: Mt5BridgeWorkerStatusInfo;
+  drawingsCount?: number;
+  drawingsUpdatedAtMs?: number;
   error?: string;
+}
+
+export type Mt5BridgeDrawingType =
+  | 'hline'
+  | 'vline'
+  | 'trendline'
+  | 'ray'
+  | 'extendedline'
+  | 'box'
+  | 'position'
+  | 'fibretracement';
+
+export interface Mt5BridgeDrawingItem {
+  id: string;
+  symbol: string;
+  type: Mt5BridgeDrawingType;
+  t1: number;
+  p1: number;
+  t2: number;
+  p2: number;
+  t3: number;
+  p3: number;
+  color: string;
+  fillColor: string;
+  lineWidth: number;
+  lineStyle: 'solid' | 'dashed' | 'dotted';
+  direction: '' | 'BUY' | 'SELL';
+  extendRight: boolean;
+  label: string;
 }
 
 export interface Mt5BridgeOutboundSignal {
@@ -143,6 +174,7 @@ export interface Mt5BridgeOutboundSignal {
 const MAX_PUBLISH_AGE_MS = 18 * 60_000;
 const BRIDGE_SERVER_URL_STORAGE_KEY = 'tradevault_mt5_bridge_server_url_v1';
 const BRIDGE_AUTO_SEND_STORAGE_KEY = 'tradevault_mt5_bridge_auto_send_v1';
+const BRIDGE_DRAWING_SYNC_STORAGE_KEY = 'tradevault_mt5_bridge_drawing_sync_v1';
 
 export function sanitizeBridgeServerUrl(rawUrl: string | null | undefined): string {
   const base = sanitizeBackendBaseUrl(rawUrl);
@@ -199,6 +231,27 @@ export function saveMt5BridgeAutoSend(enabled: boolean): boolean {
   if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
     try {
       window.localStorage.setItem(BRIDGE_AUTO_SEND_STORAGE_KEY, val ? 'true' : 'false');
+    } catch {
+      // ignore
+    }
+  }
+  return val;
+}
+
+export function loadMt5BridgeDrawingSync(): boolean {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(BRIDGE_DRAWING_SYNC_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function saveMt5BridgeDrawingSync(enabled: boolean): boolean {
+  const val = Boolean(enabled);
+  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+    try {
+      window.localStorage.setItem(BRIDGE_DRAWING_SYNC_STORAGE_KEY, val ? 'true' : 'false');
     } catch {
       // ignore
     }
@@ -531,6 +584,196 @@ export async function publishMt5BridgeSignals(
       acceptedIds: [],
       skippedIds: [],
       error: err instanceof Error ? err.message : 'Gagal mengirim sinyal ke bridge MT5.',
+    };
+  }
+}
+
+function normalizeColorToHex6(raw: unknown, fallback: string): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return fallback;
+  if (/^#[0-9A-Fa-f]{6}$/.test(s)) return s.toUpperCase();
+  if (/^#[0-9A-Fa-f]{8}$/.test(s)) return s.slice(0, 7).toUpperCase();
+  if (/^#[0-9A-Fa-f]{3}$/.test(s)) {
+    const r = s[1];
+    const g = s[2];
+    const b = s[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
+  }
+  const rgbaMatch = s.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (rgbaMatch) {
+    const toHex = (v: string) =>
+      Math.max(0, Math.min(255, Number(v) || 0))
+        .toString(16)
+        .padStart(2, '0');
+    return `#${toHex(rgbaMatch[1])}${toHex(rgbaMatch[2])}${toHex(rgbaMatch[3])}`.toUpperCase();
+  }
+  return fallback;
+}
+
+function toEpochSec(rawTime: unknown): number {
+  const n = Number(rawTime);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.floor(n > 10_000_000_000 ? n / 1000 : n);
+}
+
+function sanitizeClientDrawingLabel(raw: unknown, maxLen = 48): string {
+  return String(raw ?? '')
+    .replace(/[\r\n\t|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+/**
+ * Converts a Vela `chart.drawings.toJSON()` document into MT5-mirrorable drawing records.
+ */
+export function extractSyncableVelaDrawings(
+  doc: unknown,
+  rawSymbol: string
+): Mt5BridgeDrawingItem[] {
+  const symbol = normalizeVelaTickerKey(rawSymbol);
+  if (!symbol || !doc || typeof doc !== 'object') return [];
+  const rawDrawings = Array.isArray((doc as { drawings?: unknown }).drawings)
+    ? (doc as { drawings: Array<Record<string, unknown>> }).drawings
+    : [];
+
+  const out: Mt5BridgeDrawingItem[] = [];
+  for (const d of rawDrawings) {
+    if (!d || typeof d !== 'object') continue;
+    if (d.visible === false) continue;
+
+    const id = String(d.id ?? '').trim();
+    if (!id) continue;
+    const rawType = String(d.type ?? '').trim().toLowerCase();
+
+    let mappedType: Mt5BridgeDrawingType | null = null;
+    if (
+      rawType === 'hline' ||
+      rawType === 'vline' ||
+      rawType === 'trendline' ||
+      rawType === 'ray' ||
+      rawType === 'extendedline' ||
+      rawType === 'box' ||
+      rawType === 'position' ||
+      rawType === 'fibretracement'
+    ) {
+      mappedType = rawType;
+    } else if (rawType === 'orderblock' || rawType === 'fairvaluegap' || rawType === 'liquidity') {
+      mappedType = 'box';
+    }
+    if (!mappedType) continue;
+
+    const anchors = Array.isArray(d.anchors)
+      ? (d.anchors as Array<{ time?: number; price?: number }>)
+      : [];
+    const a1 = anchors[0];
+    const a2 = anchors[1];
+    const a3 = anchors[2];
+    const p1 = Number(a1?.price);
+    if (!Number.isFinite(p1) || p1 <= 0) continue;
+
+    const t1 = toEpochSec(a1?.time);
+    const t2 = toEpochSec(a2?.time);
+    const t3 = toEpochSec(a3?.time);
+    const p2 = Number.isFinite(Number(a2?.price)) && Number(a2?.price) > 0 ? Number(a2?.price) : 0;
+    const p3 = Number.isFinite(Number(a3?.price)) && Number(a3?.price) > 0 ? Number(a3?.price) : 0;
+
+    const style = (d.style && typeof d.style === 'object' ? d.style : {}) as Record<string, unknown>;
+    const props = (d.props && typeof d.props === 'object' ? d.props : {}) as Record<string, unknown>;
+    const textObj = (d.text && typeof d.text === 'object' ? d.text : {}) as Record<string, unknown>;
+
+    const rawLineStyle = String(style.lineStyle ?? 'solid').toLowerCase();
+    const lineStyle: 'solid' | 'dashed' | 'dotted' =
+      rawLineStyle === 'dashed' || rawLineStyle === 'dotted' ? rawLineStyle : 'solid';
+    const rawWidth = Number(style.lineWidth);
+    const lineWidth = Number.isFinite(rawWidth) ? Math.max(1, Math.min(5, Math.round(rawWidth))) : 1;
+
+    let color = normalizeColorToHex6(style.lineColor, '#2962FF');
+    let fillColor = style.fillColor ? normalizeColorToHex6(style.fillColor, color) : '';
+    let direction: '' | 'BUY' | 'SELL' = '';
+    let label = sanitizeClientDrawingLabel(textObj.value ?? props.label ?? '');
+    let extendRight = Boolean(style.extendRight) || mappedType === 'ray' || mappedType === 'extendedline';
+
+    if (mappedType === 'position') {
+      if (p2 <= 0 || p3 <= 0) continue;
+      direction = p3 >= p1 ? 'BUY' : 'SELL';
+      color = normalizeColorToHex6(props.profitColor, '#059669');
+      fillColor = normalizeColorToHex6(props.lossColor, '#E11D48');
+      const risk = Math.abs(p1 - p2);
+      const reward = Math.abs(p3 - p1);
+      const rrText = risk > 1e-9 ? (reward / risk).toFixed(2) : '0';
+      if (!label) {
+        label = `${direction} 1:${rrText}`;
+      }
+      extendRight = false;
+    } else if (mappedType === 'box') {
+      if (p2 <= 0) continue;
+      if (!fillColor) fillColor = color;
+      if (!label && rawType !== 'box') {
+        label = rawType === 'orderblock' ? 'OB' : rawType === 'fairvaluegap' ? 'FVG' : 'LIQ';
+      }
+    } else if (
+      mappedType === 'trendline' ||
+      mappedType === 'ray' ||
+      mappedType === 'extendedline' ||
+      mappedType === 'fibretracement'
+    ) {
+      if (p2 <= 0 || t2 <= 0) continue;
+    }
+
+    out.push({
+      id: id.replace(/[^A-Za-z0-9._:-]/g, '_').slice(0, 96),
+      symbol,
+      type: mappedType,
+      t1,
+      p1,
+      t2,
+      p2,
+      t3,
+      p3,
+      color,
+      fillColor,
+      lineWidth,
+      lineStyle,
+      direction,
+      extendRight,
+      label,
+    });
+  }
+
+  return out.slice(-150);
+}
+
+export async function syncMt5BridgeDrawings(
+  symbol: string,
+  drawings: Mt5BridgeDrawingItem[],
+  token?: string
+): Promise<{
+  success: boolean;
+  syncedCount: number;
+  status?: Mt5BridgeStatusPayload;
+  error?: string;
+}> {
+  try {
+    const cleanSymbol = normalizeVelaTickerKey(symbol);
+    const data = await bridgeRequest<Mt5BridgeStatusPayload & { syncedCount?: number }>(
+      '/drawings/sync',
+      {
+        method: 'POST',
+        token,
+        body: { symbol: cleanSymbol, drawings },
+      }
+    );
+    return {
+      success: true,
+      syncedCount: Number(data.syncedCount ?? drawings.length),
+      status: data,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      syncedCount: 0,
+      error: err instanceof Error ? err.message : 'Gagal menyinkronkan drawing ke bridge MT5.',
     };
   }
 }
